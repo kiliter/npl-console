@@ -8,6 +8,7 @@ import '../core/breakpoints.dart';
 import '../core/contracts.dart';
 import '../core/maintenance_controller.dart';
 import '../core/secure_links.dart';
+import '../core/update_check.dart';
 import 'file_preview.dart';
 import 'image_gallery.dart';
 import 'listenable_selector.dart';
@@ -110,6 +111,10 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
 
   /// 单据修复与批量修复都是整页工具，顶栏与底部导航的处理相同。
   bool get toolTab => editorTab || batchTab;
+  late final Future<String?> _appVersion = readAppVersion().then<String?>(
+    (v) => v,
+    onError: (_, _) => null,
+  );
   late final editorSession = widget.editorSession ?? PdfEditSession();
   bool get mobile => isMobileWidth(MediaQuery.sizeOf(context).width);
   @override
@@ -723,25 +728,35 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 6,
-                        vertical: 1.5,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xffeaf2ff),
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(color: const Color(0xffbfd6ff)),
-                      ),
-                      child: const Text(
-                        'v1.6.2',
-                        style: TextStyle(
-                          fontFamily: 'Menlo',
-                          fontSize: 10,
-                          fontWeight: FontWeight.w600,
-                          color: blue,
-                        ),
-                      ),
+                    FutureBuilder<String?>(
+                      future: _appVersion,
+                      builder: (_, snapshot) {
+                        final version = snapshot.data;
+                        if (version == null || version.isEmpty) {
+                          return const SizedBox.shrink();
+                        }
+                        return Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 1.5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xffeaf2ff),
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: const Color(0xffbfd6ff)),
+                          ),
+                          child: Text(
+                            'v$version',
+                            key: const ValueKey('header-app-version'),
+                            style: const TextStyle(
+                              fontFamily: 'Menlo',
+                              fontSize: 10,
+                              fontWeight: FontWeight.w600,
+                              color: blue,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ],
                 ),

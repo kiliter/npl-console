@@ -188,6 +188,7 @@ void main() {
       await tester.pumpWidget(MaintenanceApp(controller: c));
       await tester.pumpAndSettle();
 
+      expect(find.text('v1.6.2'), findsNothing);
       expect(
         find.byKey(const ValueKey('work-repair-check-20261203000102')),
         findsNothing,
