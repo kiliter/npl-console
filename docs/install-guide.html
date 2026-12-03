@@ -1,0 +1,2065 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>无纸化维护中心 (NPL Console) · 安装与配置指南</title>
+  <style>
+    :root {
+      --canvas: #eef3fa;
+      --paper: #ffffff;
+      --well: #f5f8fd;
+      --well-hover: #ebf2fc;
+      --ink: #0c1b33;
+      --ink-body: #243652;
+      --ink-muted: #5a6d87;
+      --ink-faint: #899bb4;
+      --line: #dbe5f2;
+      --line-strong: #c2d2e8;
+
+      --cobalt: #2563eb;
+      --cobalt-deep: #1742a8;
+      --cobalt-soft: #eaf2ff;
+      --cobalt-tint: #f3f7ff;
+      --cobalt-border: #b9d3ff;
+
+      --emerald: #047857;
+      --emerald-bg: #ecfdf5;
+      --emerald-border: #a7f3d0;
+
+      --amber: #b45309;
+      --amber-bg: #fffbeb;
+      --amber-border: #fde68a;
+
+      --crimson: #b91c1c;
+      --crimson-bg: #fef2f2;
+      --crimson-border: #fecaca;
+
+      --radius-lg: 16px;
+      --radius-md: 12px;
+      --radius-sm: 8px;
+
+      --shadow-card: 0 1px 3px rgba(12, 27, 51, 0.04), 0 8px 24px rgba(12, 27, 51, 0.045);
+      --shadow-dialog: 0 18px 50px rgba(12, 27, 51, 0.12), 0 2px 10px rgba(12, 27, 51, 0.05);
+
+      --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", "Menlo", "Consolas", "Liberation Mono", monospace;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      html {
+        scroll-behavior: auto;
+      }
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.68;
+      color: var(--ink-body);
+      background-color: var(--canvas);
+      background-image:
+        radial-gradient(960px 460px at 12% -6%, rgba(37, 99, 235, 0.08), transparent 65%),
+        radial-gradient(760px 420px at 92% 4%, rgba(4, 120, 87, 0.05), transparent 60%);
+    }
+
+    a {
+      color: var(--cobalt);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    code, kbd, samp {
+      font-family: var(--font-mono);
+    }
+
+    .inline-code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--well);
+      border: 1px solid var(--line);
+      color: var(--ink);
+      overflow-wrap: break-word;
+    }
+
+    .tag-ok,
+    .tag-bad {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 1px 6px;
+      border-radius: 4px;
+      margin-right: 4px;
+      vertical-align: 1px;
+    }
+
+    .tag-ok {
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-border);
+      color: var(--emerald);
+    }
+
+    .tag-bad {
+      background: var(--crimson-bg);
+      border: 1px solid var(--crimson-border);
+      color: var(--crimson);
+    }
+
+    .ico {
+      width: 15px;
+      height: 15px;
+      flex-shrink: 0;
+      vertical-align: -2px;
+    }
+
+    button:focus-visible,
+    a:focus-visible,
+    input:focus-visible,
+    summary:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--cobalt);
+      outline-offset: 2px;
+    }
+
+    /* Sticky Top Navigation */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--line);
+    }
+
+    .topbar-inner {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 10px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      color: var(--ink);
+      text-decoration: none;
+    }
+
+    .brand:hover {
+      text-decoration: none;
+    }
+
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      flex-shrink: 0;
+      box-shadow: 0 3px 8px rgba(37, 99, 235, 0.24);
+    }
+
+    .brand-title {
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: -0.015em;
+      line-height: 1.2;
+    }
+
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .nav-link {
+      padding: 6px 11px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-body);
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .nav-link:hover {
+      background: var(--cobalt-soft);
+      color: var(--cobalt-deep);
+      text-decoration: none;
+    }
+
+    .nav-release-btn {
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 700;
+      background: var(--cobalt);
+      color: #ffffff;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .nav-release-btn:hover {
+      background: var(--cobalt-deep);
+      text-decoration: none;
+    }
+
+    /* Main Container */
+    .page-wrap {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 32px 24px 72px;
+    }
+
+    /* Section Headers */
+    .section-block {
+      margin-top: 52px;
+      scroll-margin-top: 76px;
+    }
+
+    .section-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--cobalt);
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      margin-bottom: 6px;
+    }
+
+    .section-heading {
+      margin: 0 0 8px;
+      font-size: 24px;
+      font-weight: 800;
+      color: var(--ink);
+      letter-spacing: -0.02em;
+      line-height: 1.3;
+    }
+
+    .section-lead {
+      margin: 0 0 22px;
+      color: var(--ink-muted);
+      font-size: 14.5px;
+      max-width: 720px;
+    }
+
+    /* Hero + OS Installation Workbench */
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    .hero-intro {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 28px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .version-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--cobalt-soft);
+      border: 1px solid var(--cobalt-border);
+      color: var(--cobalt-deep);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 14px;
+    }
+
+    .version-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--cobalt);
+    }
+
+    .hero-title {
+      margin: 0 0 12px;
+      font-size: 28px;
+      font-weight: 800;
+      color: var(--ink);
+      letter-spacing: -0.025em;
+      line-height: 1.25;
+    }
+
+    .hero-desc {
+      margin: 0 0 20px;
+      color: var(--ink-muted);
+      font-size: 14.5px;
+    }
+
+    .prep-box {
+      background: var(--well);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      margin-bottom: 20px;
+    }
+
+    .prep-title {
+      margin: 0 0 10px;
+      font-size: 13px;
+      font-weight: 800;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .prep-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .prep-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 9px;
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+
+    .prep-check {
+      width: 18px;
+      height: 18px;
+      border-radius: 5px;
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-border);
+      color: var(--emerald);
+      font-size: 11px;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 2px;
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+
+    .btn-primary {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 10px;
+      background: var(--cobalt);
+      color: #ffffff;
+      font-size: 14px;
+      font-weight: 700;
+      border: none;
+      cursor: pointer;
+      transition: background-color 0.15s ease;
+    }
+
+    .btn-primary:hover {
+      background: var(--cobalt-deep);
+      text-decoration: none;
+    }
+
+    .btn-secondary {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 10px 15px;
+      border-radius: 10px;
+      background: #ffffff;
+      color: var(--ink);
+      font-size: 13.5px;
+      font-weight: 700;
+      border: 1px solid var(--line-strong);
+      cursor: pointer;
+    }
+
+    .btn-secondary:hover {
+      background: var(--well);
+      text-decoration: none;
+    }
+
+    .security-footnote {
+      margin: 14px 0 0;
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    /* Right: Platform Switcher Card */
+    .os-card {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      box-shadow: var(--shadow-card);
+      overflow: hidden;
+    }
+
+    .os-tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      background: var(--well);
+      border-bottom: 1px solid var(--line);
+      padding: 6px;
+      gap: 6px;
+    }
+
+    .os-tab {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      padding: 9px 8px;
+      border-radius: 9px;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink-muted);
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+
+    .os-tab:hover {
+      color: var(--ink);
+      background: rgba(255, 255, 255, 0.65);
+    }
+
+    .os-tab[aria-selected="true"] {
+      background: var(--paper);
+      color: var(--cobalt-deep);
+      border-color: var(--cobalt-border);
+      box-shadow: 0 1px 4px rgba(37, 99, 235, 0.08);
+    }
+
+    .os-tab-sub {
+      font-size: 10.5px;
+      font-family: var(--font-mono);
+      font-weight: 500;
+      color: var(--ink-faint);
+    }
+
+    .os-tab[aria-selected="true"] .os-tab-sub {
+      color: var(--cobalt);
+    }
+
+    .os-panel {
+      padding: 22px 24px 24px;
+    }
+
+    .os-panel[hidden] {
+      display: none;
+    }
+
+    .pkg-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--cobalt-tint);
+      border: 1px solid var(--cobalt-border);
+      margin-bottom: 16px;
+    }
+
+    .pkg-label {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      margin-bottom: 2px;
+    }
+
+    .pkg-name {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink);
+      word-break: break-all;
+    }
+
+    .pkg-tag {
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: #ffffff;
+      border: 1px solid var(--cobalt-border);
+      color: var(--cobalt-deep);
+      white-space: nowrap;
+    }
+
+    .step-ol {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .step-li {
+      display: grid;
+      grid-template-columns: 24px minmax(0, 1fr);
+      gap: 11px;
+      align-items: start;
+      font-size: 14px;
+    }
+
+    .step-num {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--ink);
+      color: #ffffff;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 1px;
+    }
+
+    .step-body strong {
+      color: var(--ink);
+    }
+
+    .callout {
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      line-height: 1.58;
+    }
+
+    .callout-amber {
+      background: var(--amber-bg);
+      border: 1px solid var(--amber-border);
+      color: #78350f;
+    }
+
+    .callout-crimson {
+      background: var(--crimson-bg);
+      border: 1px solid var(--crimson-border);
+      color: #7f1d1d;
+    }
+
+    .callout-emerald {
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-border);
+      color: #064e3b;
+    }
+
+    .callout-title {
+      font-weight: 800;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .cmd-bar {
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px 8px 12px;
+      border-radius: 8px;
+      background: #0f1e36;
+      color: #e2e8f0;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      overflow-x: auto;
+    }
+
+    .copy-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(255, 255, 255, 0.1);
+      color: #ffffff;
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .copy-btn:hover {
+      background: rgba(255, 255, 255, 0.2);
+    }
+
+    /* Entry Bar: Desktop vs Mobile how to open settings */
+    .entry-strip {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+
+    .entry-card {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 16px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .entry-meta {
+      font-size: 13.5px;
+    }
+
+    .entry-meta strong {
+      display: block;
+      color: var(--ink);
+      font-size: 14.5px;
+      margin-bottom: 3px;
+    }
+
+    .mock-ui-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--line-strong);
+      background: var(--well);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--ink);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    /* SIGNATURE ELEMENT: 1:1 Interactive Settings Simulator + Inspector */
+    .sim-workbench {
+      display: grid;
+      grid-template-columns: minmax(0, 1.12fr) minmax(0, 0.88fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    .sim-dialog {
+      background: var(--paper);
+      border: 1px solid #dde6f1;
+      border-radius: 16px;
+      box-shadow: var(--shadow-dialog);
+      overflow: hidden;
+    }
+
+    .sim-dialog-head {
+      padding: 16px 20px 12px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      border-bottom: 1px solid #eef3f9;
+    }
+
+    .sim-tune-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      background: var(--cobalt-soft);
+      border: 1px solid #bfdbfe;
+      color: var(--cobalt);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 800;
+      flex-shrink: 0;
+    }
+
+    .sim-dialog-title {
+      font-size: 16px;
+      font-weight: 800;
+      color: var(--ink);
+      line-height: 1.25;
+    }
+
+    .sim-dialog-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    .sim-hint-badge {
+      margin-left: auto;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: var(--cobalt-soft);
+      color: var(--cobalt-deep);
+      white-space: nowrap;
+    }
+
+    .sim-dialog-body {
+      padding: 14px 20px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .sim-zone {
+      padding: 13px 14px;
+      border-radius: 12px;
+      background: #f8fafd;
+      border: 1.5px solid #e4ecf6;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .sim-zone:hover {
+      border-color: #b9d3ff;
+    }
+
+    .sim-zone.is-active {
+      background: #f2f7ff;
+      border-color: var(--cobalt);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
+    }
+
+    .sim-zone-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .sim-zone-title {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sim-zone-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--cobalt);
+    }
+
+    .sim-mini-action {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--cobalt);
+    }
+
+    .sim-status-chip {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-border);
+      color: var(--emerald);
+    }
+
+    .sim-env-box {
+      display: grid;
+      grid-template-columns: 24px minmax(0, 1fr);
+      gap: 8px;
+      align-items: start;
+      padding: 10px 10px 8px 6px;
+      background: #ffffff;
+      border: 1.4px solid var(--cobalt);
+      border-radius: 10px;
+    }
+
+    .sim-radio {
+      width: 18px;
+      height: 18px;
+      border-radius: 50%;
+      border: 5px solid var(--cobalt);
+      margin-top: 8px;
+      justify-self: center;
+    }
+
+    .sim-row-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .sim-field {
+      margin-bottom: 8px;
+    }
+
+    .sim-field:last-child {
+      margin-bottom: 0;
+    }
+
+    .sim-label {
+      display: block;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--ink-muted);
+      margin-bottom: 3px;
+    }
+
+    .sim-input {
+      width: 100%;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--ink);
+      background: #ffffff;
+      border: 1px solid #cbd7e8;
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+
+    .sim-input:focus {
+      border-color: var(--cobalt);
+      outline: none;
+    }
+
+    .sim-key-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid #bfdbfe;
+      background: #ffffff;
+      color: var(--cobalt);
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 10px;
+      cursor: pointer;
+    }
+
+    .sim-note {
+      font-size: 11px;
+      color: var(--ink-muted);
+      line-height: 1.5;
+      margin-top: 6px;
+    }
+
+    .url-check-result {
+      margin-top: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 10px;
+      border-radius: 7px;
+    }
+
+    .url-ok {
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-border);
+      color: var(--emerald);
+    }
+
+    .url-warn {
+      background: var(--amber-bg);
+      border: 1px solid var(--amber-border);
+      color: var(--amber);
+    }
+
+    .url-err {
+      background: var(--crimson-bg);
+      border: 1px solid var(--crimson-border);
+      color: var(--crimson);
+    }
+
+    .sim-dialog-foot {
+      padding: 10px 20px 14px;
+      border-top: 1px solid #eef3f9;
+      display: flex;
+      justify-content: flex-end;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .sim-cancel {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--ink-muted);
+    }
+
+    .sim-save-pill {
+      padding: 8px 16px;
+      border-radius: 9px;
+      background: var(--cobalt);
+      color: #ffffff;
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+
+    /* Right: Field Inspector Panel */
+    .inspector {
+      position: sticky;
+      top: 78px;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-lg);
+      padding: 24px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .inspector-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 18px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .inspector-pill {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: var(--well);
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 700;
+      padding: 5px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .inspector-pill[aria-selected="true"] {
+      background: var(--cobalt);
+      border-color: var(--cobalt);
+      color: #ffffff;
+    }
+
+    .inspector-pane[hidden] {
+      display: none;
+    }
+
+    .inspector-title {
+      margin: 0 0 8px;
+      font-size: 18px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .inspector-summary {
+      margin: 0 0 14px;
+      font-size: 14px;
+      color: var(--ink-muted);
+    }
+
+    .rule-table {
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+      font-size: 13px;
+      margin-bottom: 14px;
+    }
+
+    .rule-table th,
+    .rule-table td {
+      text-align: left;
+      vertical-align: top;
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--line);
+      overflow-wrap: break-word;
+    }
+
+    .rule-table th {
+      width: 108px;
+      color: var(--ink);
+      font-weight: 700;
+      background: var(--well);
+    }
+
+    /* Section 3: First Query Verification Cards */
+    .verify-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .verify-card {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      padding: 20px;
+      box-shadow: var(--shadow-card);
+    }
+
+    .verify-step-tag {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--cobalt);
+      margin-bottom: 6px;
+    }
+
+    .verify-card h3 {
+      margin: 0 0 8px;
+      font-size: 16px;
+      font-weight: 800;
+      color: var(--ink);
+    }
+
+    .verify-card p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--ink-body);
+    }
+
+    /* Section 4: FAQ & Troubleshooting */
+    .faq-toolbar {
+      margin-bottom: 16px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+
+    .faq-search {
+      flex: 1;
+      min-width: 240px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--line-strong);
+      background: var(--paper);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      color: var(--ink);
+    }
+
+    .faq-list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .faq-item {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+    }
+
+    .faq-item[hidden] {
+      display: none;
+    }
+
+    .faq-q {
+      padding: 15px 18px;
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink);
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .faq-q::-webkit-details-marker {
+      display: none;
+    }
+
+    .faq-q::after {
+      content: "+";
+      font-family: var(--font-mono);
+      font-size: 18px;
+      font-weight: 600;
+      color: var(--cobalt);
+      flex-shrink: 0;
+    }
+
+    .faq-item[open] .faq-q::after {
+      content: "−";
+    }
+
+    .faq-a {
+      padding: 0 18px 16px;
+      font-size: 14px;
+      color: var(--ink-body);
+      border-top: 1px solid #f1f5fb;
+      padding-top: 12px;
+    }
+
+    .faq-a p {
+      margin: 0 0 8px;
+    }
+
+    .faq-a p:last-child {
+      margin-bottom: 0;
+    }
+
+    /* Footer */
+    .page-footer {
+      margin-top: 56px;
+      padding-top: 20px;
+      border-top: 1px solid var(--line);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Copy Toast */
+    .toast {
+      position: fixed;
+      bottom: 22px;
+      right: 22px;
+      z-index: 60;
+      padding: 10px 16px;
+      border-radius: 9px;
+      background: var(--ink);
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 700;
+      box-shadow: 0 10px 28px rgba(12, 27, 51, 0.24);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }
+
+    .toast.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
+    /* Responsive */
+    @media (max-width: 980px) {
+      .hero-grid,
+      .sim-workbench,
+      .verify-grid,
+      .entry-strip {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .inspector {
+        position: static;
+      }
+    }
+
+    @media (max-width: 600px) {
+      .topbar-inner {
+        padding: 10px 16px;
+      }
+
+      .nav-links {
+        display: none;
+      }
+
+      .page-wrap {
+        padding: 20px 16px 56px;
+      }
+
+      .hero-intro,
+      .os-panel,
+      .inspector {
+        padding: 18px;
+      }
+
+      .hero-title {
+        font-size: 23px;
+      }
+
+      .os-tabs {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .sim-row-2 {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .sim-dialog-head {
+        flex-wrap: wrap;
+        padding: 14px 16px 12px;
+      }
+
+      .sim-hint-badge {
+        margin-left: 0;
+      }
+
+      .sim-dialog-body {
+        padding: 12px 14px 14px;
+      }
+
+      .sim-zone-head {
+        flex-wrap: wrap;
+      }
+
+      .entry-card {
+        flex-direction: column;
+        align-items: flex-start;
+      }
+
+      .mock-ui-pill {
+        white-space: normal;
+      }
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 顶部导航栏 -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#top">
+        <svg class="brand-icon" viewBox="0 0 64 64" aria-hidden="true">
+          <defs>
+            <linearGradient id="nplBg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#1947b8"/>
+              <stop offset="100%" stop-color="#2b6ef2"/>
+            </linearGradient>
+          </defs>
+          <rect width="64" height="64" rx="14" fill="url(#nplBg)"/>
+          <path d="M17 13h20l10 10v28a3 3 0 0 1-3 3H17a3 3 0 0 1-3-3V16a3 3 0 0 1 3-3z" fill="#ffffff"/>
+          <path d="M37 13v8a2 2 0 0 0 2 2h8z" fill="#bfd6ff"/>
+          <rect x="21" y="27" width="16" height="3.2" rx="1.6" fill="#2563eb"/>
+          <rect x="21" y="34" width="13" height="3.2" rx="1.6" fill="#2563eb"/>
+          <rect x="21" y="41" width="10" height="3.2" rx="1.6" fill="#60a5fa"/>
+          <circle cx="42" cy="43" r="7.5" fill="#eaf2ff" stroke="#1d4ed8" stroke-width="3"/>
+          <path d="M47.5 48.5L53 54" stroke="#ffffff" stroke-width="4.2" stroke-linecap="round"/>
+          <path d="M47.5 48.5L53 54" stroke="#1d4ed8" stroke-width="2.6" stroke-linecap="round"/>
+        </svg>
+        <div>
+          <div class="brand-title">无纸化维护中心 · NPL Console</div>
+          <div class="brand-sub">安装、系统放行与密钥配置手册</div>
+        </div>
+      </a>
+      <nav class="nav-links" aria-label="页面章节">
+        <a class="nav-link" href="#install">1. 下载与安装</a>
+        <a class="nav-link" href="#settings">2. 连接与密钥配置</a>
+        <a class="nav-link" href="#verify">3. 首次查询验证</a>
+        <a class="nav-link" href="#faq">4. 常见问题排障</a>
+        <a class="nav-release-btn" href="https://github.com/kiliter/npl-console/releases" target="_blank" rel="noopener">前往 Releases 下载 ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page-wrap" id="top">
+
+    <!-- 第一部分：准备清单 + 四端分平台安装说明 -->
+    <section class="hero-grid" id="install" aria-labelledby="hero-heading">
+      <div class="hero-intro">
+        <div class="version-pill">
+          <span class="version-dot"></span>
+          <span>当前文档适配 v1.7.x · 四端原生直连</span>
+        </div>
+        <h1 class="hero-title" id="hero-heading">3 分钟完成安装与首次连接配置</h1>
+        <p class="hero-desc">
+          NPL Console 支持 Windows、macOS、Android 与 iOS。安装包<strong>不内置任何业务地址、私钥或工号</strong>，安装后只需配置一次环境与签名密钥即可长期使用。
+        </p>
+
+        <div class="prep-box">
+          <h2 class="prep-title">开始前请向维护组准备好以下 3 项材料：</h2>
+          <ul class="prep-list">
+            <li class="prep-item">
+              <span class="prep-check">1</span>
+              <span><strong>后台服务地址</strong>（含部署上下文路径，例如 <code class="inline-code">https://host/context</code>）</span>
+            </li>
+            <li class="prep-item">
+              <span class="prep-check">2</span>
+              <span><strong>业务签名密钥文件</strong>（<code class="inline-code">.jks</code> / <code class="inline-code">.keystore</code> 密钥库及密码，或 <code class="inline-code">PKCS#8 PEM</code> 私钥）</span>
+            </li>
+            <li class="prep-item">
+              <span class="prep-check">3</span>
+              <span><strong>授权鉴权参数</strong>（本人的 <strong>JWT 工号</strong> 与对应的 <strong>JWT 渠道</strong> 编码）</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="cta-row">
+          <a class="btn-primary" href="https://github.com/kiliter/npl-console/releases" target="_blank" rel="noopener" id="primary-dl-btn">
+            下载最新正式版安装包 ↗
+          </a>
+          <a class="btn-secondary" href="#settings">
+            已安装？直接看配置步骤 ↓
+          </a>
+        </div>
+        <p class="security-footnote">
+          提示：若内网访问 GitHub 较慢，可让同事转发对应安装包，装好后在设置中填入「GitHub 加速站」即可在应用内一键升级后续版本。
+        </p>
+      </div>
+
+      <!-- 右侧：四端安装选项卡 -->
+      <div class="os-card">
+        <div class="os-tabs" role="tablist" aria-label="选择你的操作系统">
+          <button class="os-tab" role="tab" id="tab-windows" aria-selected="true" aria-controls="panel-windows" data-os="windows">
+            <span>Windows</span>
+            <span class="os-tab-sub">x64 ZIP</span>
+          </button>
+          <button class="os-tab" role="tab" id="tab-macos" aria-selected="false" aria-controls="panel-macos" data-os="macos">
+            <span>macOS</span>
+            <span class="os-tab-sub">Apple / Intel</span>
+          </button>
+          <button class="os-tab" role="tab" id="tab-android" aria-selected="false" aria-controls="panel-android" data-os="android">
+            <span>Android</span>
+            <span class="os-tab-sub">Release APK</span>
+          </button>
+          <button class="os-tab" role="tab" id="tab-ios" aria-selected="false" aria-controls="panel-ios" data-os="ios">
+            <span>iOS 真机</span>
+            <span class="os-tab-sub">未签名 IPA</span>
+          </button>
+        </div>
+
+        <!-- Windows 面板 -->
+        <div class="os-panel" id="panel-windows" role="tabpanel" aria-labelledby="tab-windows">
+          <div class="pkg-banner">
+            <div>
+              <div class="pkg-label">下载 Release 附件</div>
+              <div class="pkg-name">NPL-Console-vX.Y.Z-windows-x64-selfsigned.zip</div>
+            </div>
+            <span class="pkg-tag">免安装便携版</span>
+          </div>
+          <ol class="step-ol">
+            <li class="step-li">
+              <span class="step-num">1</span>
+              <div class="step-body"><strong>完整解压整个 ZIP 压缩包</strong>到任意固定目录（如 <code class="inline-code">D:\Tools\NPL-Console\</code>）。<strong>切勿直接在压缩软件内双击</strong>，也不要单独把 <code class="inline-code">npl_maintenance.exe</code> 拖出来运行（需同级 DLL 与 <code class="inline-code">data</code> 目录）。</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">2</span>
+              <div class="step-body">双击运行解压目录中的 <strong><code class="inline-code">npl_maintenance.exe</code></strong>（可右键发送到桌面快捷方式）。</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">3</span>
+              <div class="step-body">若弹出蓝色 <strong>“Windows 已保护你的电脑 (SmartScreen)”</strong> 拦截框：点击文字链接 <strong>「更多信息」</strong>，再点击底部按钮 <strong>「仍要运行」</strong> 即可正常进入。</div>
+            </li>
+          </ol>
+          <div class="callout callout-amber">
+            <div class="callout-title">关于压缩包内的 NPL-Console-Publisher.cer 证书</div>
+            该证书由 GitHub 构建机自动生成，仅供安全审计核对 EXE 签名指纹。<strong>不需要双击导入 Windows 系统信任根</strong>，也不要把它当作业务密钥导入到 App 设置里。
+          </div>
+        </div>
+
+        <!-- macOS 面板 -->
+        <div class="os-panel" id="panel-macos" role="tabpanel" aria-labelledby="tab-macos" hidden>
+          <div class="pkg-banner">
+            <div>
+              <div class="pkg-label">首次安装下载 DMG（后续应用内更新自动走 PKG）</div>
+              <div class="pkg-name">NPL-Console-vX.Y.Z-macos-universal.dmg</div>
+            </div>
+            <span class="pkg-tag">M 系列 &amp; Intel 通用</span>
+          </div>
+          <ol class="step-ol">
+            <li class="step-li">
+              <span class="step-num">1</span>
+              <div class="step-body">双击打开 <code class="inline-code">.dmg</code> 磁盘映像，将 <strong><code class="inline-code">NPL Maintenance.app</code></strong> 拖入右侧 <strong>「Applications（应用程序）」</strong> 文件夹。</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">2</span>
+              <div class="step-body">因安装包采用 CI 临时签名（未购买 Apple 公证），首次打开若提示 <strong>“无法打开，因为无法验证开发者 / 未打开”</strong>，任选以下一种方式放行：</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">3</span>
+              <div class="step-body">
+                <strong>方式 A（系统设置放行）</strong>：先点弹框的「完成/取消」，打开 <strong>系统设置 → 隐私与安全性</strong>，拉到底部安全性区域，点击 <strong>「仍要打开」</strong> 并验证锁屏密码。<br>
+                <strong>方式 B（终端一行命令秒开，推荐）</strong>：打开「终端 (Terminal)」粘贴执行：
+                <div class="cmd-bar">
+                  <code>xattr -cr "/Applications/NPL Maintenance.app"</code>
+                  <button type="button" class="copy-btn" data-copy='xattr -cr "/Applications/NPL Maintenance.app"'>复制命令</button>
+                </div>
+              </div>
+            </li>
+          </ol>
+          <div class="callout callout-emerald">
+            <div class="callout-title">升级提示：后续无需再次拖入 DMG</div>
+            配置完成后，后续升级直接在应用「设置 → 检查更新」点击下载，macOS 会自动拉起 <code class="inline-code">.pkg</code> 安装器覆盖旧版，原有配置与业务密钥自动保留。
+          </div>
+        </div>
+
+        <!-- Android 面板 -->
+        <div class="os-panel" id="panel-android" role="tabpanel" aria-labelledby="tab-android" hidden>
+          <div class="pkg-banner">
+            <div>
+              <div class="pkg-label">下载 Release 附件</div>
+              <div class="pkg-name">NPL-Console-vX.Y.Z-android-release.apk</div>
+            </div>
+            <span class="pkg-tag">支持 arm64 / armv7 / x86_64</span>
+          </div>
+          <ol class="step-ol">
+            <li class="step-li">
+              <span class="step-num">1</span>
+              <div class="step-body">将 <code class="inline-code">.apk</code> 下载到手机，在浏览器下载记录或系统「文件管理」中点击安装包。</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">2</span>
+              <div class="step-body">按系统提示开启浏览器或文件管理器的 <strong>「允许安装未知应用」</strong> 权限（华为鸿蒙若开启“纯净模式”，请先在设置中关闭增强防护或验证锁屏密码继续安装）。</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">3</span>
+              <div class="step-body">提前将业务密钥文件（<code class="inline-code">.jks</code> 或 <code class="inline-code">.pem</code>）保存到手机「下载 (Download)」或「文档」目录，方便稍后在 App 文件选择器中直接点选。</div>
+            </li>
+          </ol>
+          <div class="callout callout-crimson">
+            <div class="callout-title">早期内测旧版用户必读（签名冲突说明）</div>
+            正式版 APK 使用独立 RSA 发布密钥签名。若手机上装有早期 <strong>Debug 签名旧版</strong>，系统会提示“签名不一致，无法覆盖安装”。<strong>卸载旧版前，请务必确认手头留有业务密钥原文件与密码</strong>，卸载重装后重新导入一次即可；此后正式版之间均可直接覆盖升级。
+          </div>
+        </div>
+
+        <!-- iOS 面板 -->
+        <div class="os-panel" id="panel-ios" role="tabpanel" aria-labelledby="tab-ios" hidden>
+          <div class="pkg-banner">
+            <div>
+              <div class="pkg-label">下载 Release 附件（真机 arm64 构建）</div>
+              <div class="pkg-name">NPL-Console-vX.Y.Z-ios-unsigned.ipa</div>
+            </div>
+            <span class="pkg-tag">未签名 · 需自签名安装</span>
+          </div>
+          <ol class="step-ol">
+            <li class="step-li">
+              <span class="step-num">1</span>
+              <div class="step-body">该 IPA 为<strong>未签名真机 Release 包</strong>（非模拟器包），在 iPhone Safari 中直接点击无法安装。</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">2</span>
+              <div class="step-body">请使用你自己的 <strong>Apple 开发者证书 + 设备描述文件 (Provisioning Profile)</strong> 对 IPA 重签名后安装（常用方式：<code class="inline-code">iOS App Signer</code> + Xcode Devices、AltStore / SideStore 或企业签名工具）。</div>
+            </li>
+            <li class="step-li">
+              <span class="step-num">3</span>
+              <div class="step-body">若使用个人免费 Apple ID 自签，首次启动前请前往 iPhone <strong>设置 → 通用 → VPN 与设备管理</strong>，点击开发者账号并选择 <strong>「信任」</strong>；并将密钥文件放入系统「文件 (Files)」App 的“我的 iPhone”中以便导入。</div>
+            </li>
+          </ol>
+          <div class="callout callout-amber">
+            <div class="callout-title">注意：iOS 端不支持应用内直接拉起更新</div>
+            升级新版本时，请从 Releases 下载新版 <code class="inline-code">ios-unsigned.ipa</code> 并使用<strong>相同 Bundle ID 与证书</strong>重签名覆盖安装，即可保留应用内已有配置与密钥。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第二部分：交互式 1:1 连接与密钥配置指南 -->
+    <section class="section-block" id="settings" aria-labelledby="settings-heading">
+      <div class="section-eyebrow">STEP 02 · CONFIGURATION</div>
+      <h2 class="section-heading" id="settings-heading">如何配置「连接与密钥设置」</h2>
+      <p class="section-lead">
+        打开应用后先进入设置弹窗。点击下方左侧仿真界面中的<strong>任意分组区块</strong>，右侧将同步展示该字段的填写规则与正误示例；你也可以直接在 <code class="inline-code">baseUrl</code> 输入框中粘贴地址预先校验格式。
+      </p>
+
+      <!-- 双端入口对照 -->
+      <div class="entry-strip">
+        <div class="entry-card">
+          <div class="entry-meta">
+            <strong>桌面端入口（Windows / macOS）</strong>
+            点击窗口右上角顶栏的「设置」按钮；多环境保存后可在它左侧图标一键切换。
+          </div>
+          <span class="mock-ui-pill">
+            <svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+              <path d="M3 6h14M3 14h14"/>
+              <circle cx="7" cy="6" r="2.2" fill="#ffffff"/>
+              <circle cx="13" cy="14" r="2.2" fill="#ffffff"/>
+            </svg>
+            <span>设置</span>
+          </span>
+        </div>
+        <div class="entry-card">
+          <div class="entry-meta">
+            <strong>手机端入口（Android / iOS）</strong>
+            点击屏幕右上角三点「更多操作」菜单，在弹出列表中选择「连接与密钥设置」。
+          </div>
+          <span class="mock-ui-pill">
+            <svg class="ico" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+              <circle cx="10" cy="4.2" r="1.6"/>
+              <circle cx="10" cy="10" r="1.6"/>
+              <circle cx="10" cy="15.8" r="1.6"/>
+            </svg>
+            <span>更多操作 → 连接与密钥设置</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- 1:1 交互式配置工作台 -->
+      <div class="sim-workbench">
+        <!-- 左侧：还原真实 SettingsDialog -->
+        <div class="sim-dialog" aria-label="连接与密钥设置交互演示面板">
+          <div class="sim-dialog-head">
+            <span class="sim-tune-icon" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                <path d="M3 6h14M3 14h14"/>
+                <circle cx="7" cy="6" r="2.2" fill="#eaf2ff"/>
+                <circle cx="13" cy="14" r="2.2" fill="#eaf2ff"/>
+              </svg>
+            </span>
+            <div>
+              <div class="sim-dialog-title">连接与密钥设置</div>
+              <div class="sim-dialog-sub">原生直连后台 · 所有接口仅用于查询</div>
+            </div>
+            <span class="sim-hint-badge">点击各区块查看填写说明 →</span>
+          </div>
+
+          <div class="sim-dialog-body">
+            <!-- 区块 1：环境 -->
+            <div class="sim-zone is-active" data-zone="env" tabindex="0" role="button" aria-label="查看环境配置说明">
+              <div class="sim-zone-head">
+                <span class="sim-zone-title"><span class="sim-zone-dot"></span>① 环境（可配置多套）</span>
+                <span class="sim-mini-action">+ 新增环境</span>
+              </div>
+              <div class="sim-env-box">
+                <span class="sim-radio" title="圆点选中的为当前生效环境"></span>
+                <div>
+                  <div class="sim-field">
+                    <label class="sim-label" for="demo-env-name">环境名称（必填，不可重名）</label>
+                    <input class="sim-input" id="demo-env-name" type="text" value="生产环境" readonly>
+                  </div>
+                  <div class="sim-field">
+                    <label class="sim-label" for="demo-base-url">服务地址 baseUrl（可在此输入你的真实地址测试格式）</label>
+                    <input class="sim-input" id="demo-base-url" type="text" value="https://npl.example.com/npl-service" placeholder="https://服务地址/上下文" spellcheck="false">
+                    <div id="url-check-feedback" class="url-check-result url-ok">
+                      格式合法：包含协议与上下文路径，且未多余拼接 /api（校验仅在浏览器本地执行）
+                    </div>
+                  </div>
+                  <div class="sim-field">
+                    <label class="sim-label" for="demo-web-url">web 地址（可选，仅日志文件功能使用）</label>
+                    <input class="sim-input" id="demo-web-url" type="text" value="" placeholder="https://web地址/上下文（不查 web 容器日志可留空）" readonly>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 区块 2：鉴权与存储参数 -->
+            <div class="sim-zone" data-zone="auth" tabindex="0" role="button" aria-label="查看鉴权与存储参数说明">
+              <div class="sim-zone-head">
+                <span class="sim-zone-title"><span class="sim-zone-dot"></span>② 鉴权与存储参数（所有环境共用）</span>
+              </div>
+              <div class="sim-row-2">
+                <div class="sim-field">
+                  <label class="sim-label" for="demo-login">JWT 工号（必填）</label>
+                  <input class="sim-input" id="demo-login" type="text" value="AI001234" readonly>
+                </div>
+                <div class="sim-field">
+                  <label class="sim-label" for="demo-channel">JWT 渠道（必填）</label>
+                  <input class="sim-input" id="demo-channel" type="text" value="npl_maint" readonly>
+                </div>
+              </div>
+              <div class="sim-field" style="margin-top:8px">
+                <label class="sim-label" for="demo-bucket">OBS 桶覆盖（可选）</label>
+                <input class="sim-input" id="demo-bucket" type="text" value="" placeholder="留空按 receipt + regionCode 自动推导" readonly>
+              </div>
+            </div>
+
+            <!-- 区块 3：密钥库与签名证书 -->
+            <div class="sim-zone" data-zone="key" tabindex="0" role="button" aria-label="查看密钥库与签名证书说明">
+              <div class="sim-zone-head">
+                <span class="sim-zone-title"><span class="sim-zone-dot"></span>③ 密钥库与签名证书</span>
+                <span class="sim-status-chip">已安全保存：business-jwt</span>
+              </div>
+              <span class="sim-key-btn">
+                <svg class="ico" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="7" cy="10" r="3.6"/>
+                  <path d="M10.6 10H17M14.5 10v2.5M16.8 10v2"/>
+                </svg>
+                <span>选择密钥文件（JKS / PEM）</span>
+              </span>
+              <div class="sim-row-2">
+                <div class="sim-field">
+                  <label class="sim-label" for="demo-jks-pwd">JKS 密钥库密码</label>
+                  <input class="sim-input" id="demo-jks-pwd" type="password" value="••••••••••" readonly>
+                </div>
+                <div class="sim-field">
+                  <label class="sim-label" for="demo-key-pwd">私钥密码（相同时留空）</label>
+                  <input class="sim-input" id="demo-key-pwd" type="text" value="" placeholder="与库密码相同请留空" readonly>
+                </div>
+              </div>
+              <div class="sim-field" style="margin-top:8px">
+                <label class="sim-label" for="demo-alias">私钥别名（单个私钥时留空）</label>
+                <input class="sim-input" id="demo-alias" type="text" value="" placeholder="仅多私钥 JKS 需填写 alias" readonly>
+              </div>
+              <div class="sim-note">
+                配置和业务密钥保存在本机 <code class="inline-code">.config/npl-maintenance</code> 目录，下次启动直接恢复，不保存导入密码。
+              </div>
+            </div>
+
+            <!-- 区块 4：更新与网络加速 -->
+            <div class="sim-zone" data-zone="update" tabindex="0" role="button" aria-label="查看更新与网络加速说明">
+              <div class="sim-zone-head">
+                <span class="sim-zone-title"><span class="sim-zone-dot"></span>④ 更新与网络加速</span>
+                <span class="sim-mini-action">当前版本 v1.7.1 · 检查更新</span>
+              </div>
+              <div class="sim-field">
+                <label class="sim-label" for="demo-proxy">GitHub 加速站（可选，输入即自动保存）</label>
+                <input class="sim-input" id="demo-proxy" type="text" value="https://ghproxy.net/" readonly>
+              </div>
+            </div>
+          </div>
+
+          <div class="sim-dialog-foot">
+            <span class="sim-cancel">取消</span>
+            <span class="sim-save-pill">保存设置</span>
+          </div>
+        </div>
+
+        <!-- 右侧：同步字段详解面板 -->
+        <aside class="inspector" aria-live="polite">
+          <div class="inspector-pills" role="tablist" aria-label="配置分组切换">
+            <button type="button" class="inspector-pill" role="tab" aria-selected="true" data-target="env">① 环境地址</button>
+            <button type="button" class="inspector-pill" role="tab" aria-selected="false" data-target="auth">② 工号渠道与桶</button>
+            <button type="button" class="inspector-pill" role="tab" aria-selected="false" data-target="key">③ 业务密钥导入</button>
+            <button type="button" class="inspector-pill" role="tab" aria-selected="false" data-target="update">④ 更新与加速站</button>
+          </div>
+
+          <!-- 详解 1：环境 -->
+          <div class="inspector-pane" data-pane="env">
+            <h3 class="inspector-title">① 环境与服务地址填写规范</h3>
+            <p class="inspector-summary">
+              支持同时保存「生产」「灰度」「测试」多套环境，点击每行左侧<strong>蓝色单选圆点</strong>指定当前激活环境。
+            </p>
+            <table class="rule-table">
+              <tbody>
+                <tr>
+                  <th>环境名称</th>
+                  <td>必填且不能重名，例如 <code class="inline-code">生产环境</code>、<code class="inline-code">联调环境</code>。保存后可在主界面顶栏一键切换。</td>
+                </tr>
+                <tr>
+                  <th>服务地址<br>baseUrl</th>
+                  <td>
+                    <strong>必填</strong>。填写到后端服务的实际部署上下文根路径即可：<br>
+                    <span class="tag-ok">正确</span><code class="inline-code">https://10.x.x.x:8443/npl</code> 或 <code class="inline-code">https://domain.com</code><br>
+                    <span class="tag-bad">错误</span><code class="inline-code">https://domain.com/npl/api</code>（<strong>切勿额外拼上 <code class="inline-code">/api</code></strong>，客户端会自动拼接 <code class="inline-code">/api/wo/queryList</code> 等接口路径）<br>
+                    <span class="tag-bad">禁止</span>包含账号密码（<code class="inline-code">user@</code>）、查询参数（<code class="inline-code">?a=1</code>）或锚点（<code class="inline-code">#</code>）。
+                  </td>
+                </tr>
+                <tr>
+                  <th>web 地址</th>
+                  <td><strong>选填</strong>。仅当你使用「日志文件」功能拉取 <code class="inline-code">npl-web</code> 副本的 <code class="inline-code">/usr/local/logs</code> 时才需填写；日常查工单、看 PDF、修单据直接留空即可。</td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="callout callout-amber">
+              <div class="callout-title">环境切换须知</div>
+              在顶栏或手机菜单切换环境时，应用会自动清空当前查询结果与内存缓存，避免不同环境的工单数据混用。
+            </div>
+          </div>
+
+          <!-- 详解 2：鉴权与存储参数 -->
+          <div class="inspector-pane" data-pane="auth" hidden>
+            <h3 class="inspector-title">② 鉴权与存储参数（全局生效）</h3>
+            <p class="inspector-summary">
+              这三项参数对所有已配置的环境共用，客户端每次发起请求时会在本地签发有效期 20 分钟的 RS256 JWT（通过 <code class="inline-code">kkk</code> 与 <code class="inline-code">agAuthorization</code> 请求头发送）。
+            </p>
+            <table class="rule-table">
+              <tbody>
+                <tr>
+                  <th>JWT 工号</th>
+                  <td><strong>必填</strong>。对应 JWT 载荷中的 <code class="inline-code">loginNo</code> 字段，请填写已获后台授权的维护工号。</td>
+                </tr>
+                <tr>
+                  <th>JWT 渠道</th>
+                  <td><strong>必填</strong>。对应 JWT 载荷中的 <code class="inline-code">channelCode</code> 与 <code class="inline-code">iss</code>，须与服务端白名单配置一致。</td>
+                </tr>
+                <tr>
+                  <th>OBS 桶覆盖</th>
+                  <td><strong>日常请保持留空！</strong>留空时客户端自动按工单地市拼接标准桶名（<code class="inline-code">receipt + regionCode</code>）。仅在特殊测试环境桶名非标时才手动指定。</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 详解 3：密钥库与签名证书 -->
+          <div class="inspector-pane" data-pane="key" hidden>
+            <h3 class="inspector-title">③ 业务签名密钥导入指南</h3>
+            <p class="inspector-summary">
+              客户端内置纯原生 JKS 与 PKCS#8 解析器（无需本机安装 Java），导入成功后右上角徽标会变为绿色 <strong>「已安全保存：别名」</strong>。
+            </p>
+            <table class="rule-table">
+              <tbody>
+                <tr>
+                  <th>支持的文件格式</th>
+                  <td>
+                    1. Java 密钥库：<code class="inline-code">.keystore</code> / <code class="inline-code">.jks</code><br>
+                    2. 私钥文件：<strong>PKCS#8</strong> 格式的 <code class="inline-code">.pem</code>（首行为 <code class="inline-code">-----BEGIN PRIVATE KEY-----</code>）或二进制 DER。
+                  </td>
+                </tr>
+                <tr>
+                  <th>三个密码/别名框怎么填？</th>
+                  <td>
+                    • <strong>导入 JKS 时</strong>：填「JKS 密钥库密码」；若私钥密码与库密码相同，「私钥密码」留空；库内只有一把私钥时「私钥别名」也留空。<br>
+                    • <strong>导入无密码 PEM 时</strong>：选择文件后，下方三个输入框<strong>全部留空</strong>，直接点「保存设置」。
+                  </td>
+                </tr>
+                <tr>
+                  <th>安全存储位置</th>
+                  <td>
+                    保存在本机 <code class="inline-code">~/.config/npl-maintenance/signing-key.json</code>（手机端位于应用私有目录，macOS 权限强制 <code class="inline-code">600</code>）。<strong>以后改地址无需重复选密钥文件</strong>，除非右上角显示“尚未加载密钥”。
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="callout callout-amber">
+              <div class="callout-title">如果手头的 PEM 首行是 BEGIN RSA PRIVATE KEY（PKCS#1）怎么办？</div>
+              应用仅接收标准 PKCS#8 PEM。可用下述命令在本地转为 PKCS#8 后再导入：
+              <div class="cmd-bar">
+                <code>openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt -in old.pem -out pkcs8.pem</code>
+                <button type="button" class="copy-btn" data-copy="openssl pkcs8 -topk8 -inform PEM -outform PEM -nocrypt -in old.pem -out pkcs8.pem">复制</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 详解 4：更新与网络加速 -->
+          <div class="inspector-pane" data-pane="update" hidden>
+            <h3 class="inspector-title">④ 应用内更新与 GitHub 加速站</h3>
+            <p class="inspector-summary">
+              Windows、macOS、Android 均支持在设置窗口右上角点击「检查更新」直接下载新版安装包并拉起安装器。
+            </p>
+            <table class="rule-table">
+              <tbody>
+                <tr>
+                  <th>GitHub 加速站</th>
+                  <td>
+                    <strong>选填，输入即实时保存</strong>（无需点保存按钮）。当直连 GitHub 下载 Release 附件缓慢或超时，可填入可用的加速前缀（如 <code class="inline-code">https://ghproxy.net/</code>）。<br>
+                    <strong>安全边界</strong>：加速站<strong>仅用于拼接 GitHub 安装包下载链接</strong>，绝不会代理任何业务查询接口或携带业务凭据。
+                  </td>
+                </tr>
+                <tr>
+                  <th>各端更新行为</th>
+                  <td>
+                    • <strong>macOS</strong>：自动下载并打开 <code class="inline-code">.pkg</code> 安装器覆盖旧版。<br>
+                    • <strong>Windows</strong>：自动解压到下载目录的 <code class="inline-code">*_extracted</code> 文件夹并打开资源管理器，关闭旧程序后运行新 EXE 即可。<br>
+                    • <strong>Android</strong>：下载完成后自动调起系统 APK 安装器覆盖升级。
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 第三部分：首次查询验证 -->
+    <section class="section-block" id="verify" aria-labelledby="verify-heading">
+      <div class="section-eyebrow">STEP 03 · FIRST RUN CHECK</div>
+      <h2 class="section-heading" id="verify-heading">保存后：3 步验证配置是否连通</h2>
+      <p class="section-lead">
+        点击「保存设置」且未弹出红色报错条后，按以下顺序做一次只读查询即可确认环境、工号与密钥全部正确。
+      </p>
+
+      <div class="verify-grid">
+        <article class="verify-card">
+          <div class="verify-step-tag">VERIFY 01 · 发起工单查询</div>
+          <h3>用单据号或手机号试查一笔</h3>
+          <p>
+            点击顶栏搜索框（手机端点击右上角放大镜图标），选择 <strong>「单据号」</strong>、<strong>「手机号码」</strong> 或 <strong>「受理流水」</strong>。手机号/流水默认查单月，也可开启月份范围（最多跨 12 个月）。
+          </p>
+        </article>
+
+        <article class="verify-card">
+          <div class="verify-step-tag">VERIFY 02 · 核对 PDF 与关联文件</div>
+          <h3>点选结果查看 PDF、报文与签字</h3>
+          <p>
+            从左侧列表选中工单后，依次切换查看单据字段、原生 PDF 预览、JSON/XML 报文解析及签字图片画廊。若 PDF 与图片正常加载，说明 OBS 读取链路也已打通。
+          </p>
+        </article>
+
+        <article class="verify-card">
+          <div class="verify-step-tag">VERIFY 03 · 查看接口记录定位异常</div>
+          <h3>报错时先看「接口记录」</h3>
+          <p>
+            若查询提示 HTTP 401/403/404 或网络异常，点击顶栏 <strong>「接口记录」</strong>（手机端在「更多操作」内），即可看到真实请求 URL、状态码与响应原文（不含认证头与私钥），一眼定位是地址拼错还是工号未授权。
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- 第四部分：常见问题与日志排障速查 -->
+    <section class="section-block" id="faq" aria-labelledby="faq-heading">
+      <div class="section-eyebrow">STEP 04 · TROUBLESHOOTING</div>
+      <h2 class="section-heading" id="faq-heading">常见问题与排障速查</h2>
+      <p class="section-lead">
+        遇到安装拦截、保存报错或加载异常时，可输入关键词快速检索处理办法。
+      </p>
+
+      <div class="faq-toolbar">
+        <input type="search" class="faq-search" id="faq-search" placeholder="搜索问题关键词，例如：404、SmartScreen、无法验证开发者、签名不一致、日志路径…" aria-label="搜索常见问题">
+      </div>
+
+      <div class="faq-list" id="faq-list">
+        <details class="faq-item" open>
+          <summary class="faq-q">查询返回 HTTP 404，但浏览器里能打开后台地址？</summary>
+          <div class="faq-a">
+            <p>90% 是因为 <strong><code class="inline-code">服务地址 baseUrl</code> 末尾多填了 <code class="inline-code">/api</code></strong>，或者漏掉了部署上下文路径（如 <code class="inline-code">/npl-service</code>）。</p>
+            <p>打开「接口记录」查看实际请求的完整 URL：若看到类似 <code class="inline-code">.../api/api/wo/queryList</code>，回到设置把末尾的 <code class="inline-code">/api</code> 删掉并保存即可。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary class="faq-q">查询返回 401 / 403 或提示鉴权失败、Token 无效？</summary>
+          <div class="faq-a">
+            <p>请依次核对三项：① <strong>电脑或手机系统时间是否准确</strong>（RS256 JWT 含 <code class="inline-code">iat</code>/<code class="inline-code">exp</code> 时间戳，本机时钟偏差过大会被服务端拒绝）；② <strong>导入的密钥是否与当前环境匹配</strong>（测试环境与生产环境通常使用不同密钥库）；③ <strong>JWT 工号与 JWT 渠道</strong> 是否已在对应后台授权。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary class="faq-q">导入密钥时提示「请选择 PKCS#8 PEM（BEGIN PRIVATE KEY）或 JKS 文件」或密码错误？</summary>
+          <div class="faq-a">
+            <p>1. <strong>不要误选 Windows 压缩包自带的 <code class="inline-code">NPL-Console-Publisher.cer</code></strong>，那是安装包公钥证书，不含业务私钥。</p>
+            <p>2. 若使用 <code class="inline-code">.keystore</code> / <code class="inline-code">.p12</code> 文件报格式错误，可能该文件实际是 <strong>PKCS#12</strong> 容器而非 Java JKS 格式，可用 <code class="inline-code">openssl pkcs12</code> 导出为 PKCS#8 PEM 后再导入。</p>
+            <p>3. 若 JKS 中私钥单独设了不同于库密码的口令，需同时填写「私钥密码」；若包含多把私钥，需准确填写「私钥别名」。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary class="faq-q">「内置内网/外网门户」或「批量修复」在哪里打开？有什么条件？</summary>
+          <div class="faq-a">
+            <p>• <strong>内网 / 外网门户</strong>：链接以公钥加密内置在客户端中，<strong>必须先成功导入对应的业务私钥</strong>后，点击顶栏地球图标（手机端「更多操作 → 内网门户 / 外网门户」）才能解密并在应用内打开。</p>
+            <p>• <strong>单据批量修复</strong>：目前仅在桌面端（<strong>Windows 与 macOS</strong>，v1.7.0+）提供；上传生产前会强制执行线上原件备份与口令手动确认，文件输出在系统 <code class="inline-code">下载/单据批量修复/</code> 目录。</p>
+          </div>
+        </details>
+
+        <details class="faq-item">
+          <summary class="faq-q">遇到疑难问题需要反馈给维护者时，去哪里取日志文件？</summary>
+          <div class="faq-a">
+            <p>无需手动翻找隐藏目录：直接打开应用内的 <strong>「接口记录」</strong> 弹窗，顶部会展示可一键复制的完整路径：</p>
+            <p>• <strong>接口调用日志</strong>：<code class="inline-code">request-logs/requests-*.jsonl</code>（记录接口请求与响应，自动脱敏认证头与密钥）<br>
+               • <strong>程序运行与 PDF 诊断日志</strong>：<code class="inline-code">runtime-logs/runtime-*.jsonl</code>（记录启动环境、异常栈与 PDF 渲染阶段耗时）<br>
+               • <strong>本地配置文件目录</strong>：桌面端为 <code class="inline-code">~/.config/npl-maintenance</code>（Windows 位于 <code class="inline-code">%USERPROFILE%\.config\npl-maintenance</code>）。</p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <footer class="page-footer">
+      <div>无纸化维护中心 · NPL Console 用户安装与配置指南（离线单文件版，可直接转发分享）</div>
+      <div>发布仓库：<a href="https://github.com/kiliter/npl-console/releases" target="_blank" rel="noopener">github.com/kiliter/npl-console</a></div>
+    </footer>
+  </main>
+
+  <div class="toast" id="toast" role="status" aria-live="polite">已复制到剪贴板</div>
+
+  <script>
+    (function () {
+      // 1. 操作系统选项卡切换 + 根据访问设备自动选中对应系统
+      const osTabs = Array.from(document.querySelectorAll('.os-tab'));
+      const osPanels = Array.from(document.querySelectorAll('.os-panel'));
+      const primaryBtn = document.getElementById('primary-dl-btn');
+      const osLabels = {
+        windows: '前往 Releases 下载 Windows 版 ↗',
+        macos: '前往 Releases 下载 macOS 版 ↗',
+        android: '前往 Releases 下载 Android APK ↗',
+        ios: '前往 Releases 获取 iOS IPA ↗'
+      };
+
+      function selectOs(os) {
+        osTabs.forEach(function (tab) {
+          const matched = tab.dataset.os === os;
+          tab.setAttribute('aria-selected', matched ? 'true' : 'false');
+        });
+        osPanels.forEach(function (panel) {
+          panel.hidden = panel.id !== 'panel-' + os;
+        });
+        if (primaryBtn && osLabels[os]) {
+          primaryBtn.textContent = osLabels[os];
+        }
+      }
+
+      osTabs.forEach(function (tab) {
+        tab.addEventListener('click', function () {
+          selectOs(tab.dataset.os);
+        });
+      });
+
+      const ua = navigator.userAgent || '';
+      if (/Android/i.test(ua)) {
+        selectOs('android');
+      } else if (/iPhone|iPad|iPod/i.test(ua)) {
+        selectOs('ios');
+      } else if (/Mac OS X|Macintosh/i.test(ua)) {
+        selectOs('macos');
+      } else {
+        selectOs('windows');
+      }
+
+      // 2. 交互式「连接与密钥设置」区块联动右侧详解面板
+      const zones = Array.from(document.querySelectorAll('.sim-zone'));
+      const pills = Array.from(document.querySelectorAll('.inspector-pill'));
+      const panes = Array.from(document.querySelectorAll('.inspector-pane'));
+
+      function activateZone(key) {
+        zones.forEach(function (z) {
+          z.classList.toggle('is-active', z.dataset.zone === key);
+        });
+        pills.forEach(function (p) {
+          p.setAttribute('aria-selected', p.dataset.target === key ? 'true' : 'false');
+        });
+        panes.forEach(function (pane) {
+          pane.hidden = pane.dataset.pane !== key;
+        });
+      }
+
+      zones.forEach(function (zone) {
+        zone.addEventListener('click', function () {
+          activateZone(zone.dataset.zone);
+        });
+        zone.addEventListener('keydown', function (e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            if (document.activeElement && document.activeElement.tagName === 'INPUT') return;
+            e.preventDefault();
+            activateZone(zone.dataset.zone);
+          }
+        });
+      });
+
+      pills.forEach(function (pill) {
+        pill.addEventListener('click', function () {
+          activateZone(pill.dataset.target);
+        });
+      });
+
+      // 3. 与客户端 ConnectionSettings._checkUrl 完全一致的本地 baseUrl 实时格式校验器
+      const urlInput = document.getElementById('demo-base-url');
+      const urlFeedback = document.getElementById('url-check-feedback');
+
+      function validateBaseUrl(raw) {
+        const value = raw.trim().replace(/\/+$/, '');
+        if (!value) {
+          return { cls: 'url-err', msg: '格式不合法：服务地址不能为空，请输入以 http:// 或 https:// 开头的完整地址' };
+        }
+        let parsed;
+        try {
+          parsed = new URL(value);
+        } catch (_) {
+          return { cls: 'url-err', msg: '格式不合法：不是有效的 URL，请确认包含 http:// 或 https:// 协议头' };
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { cls: 'url-err', msg: '格式不合法：协议必须是 http:// 或 https://' };
+        }
+        if (!parsed.hostname) {
+          return { cls: 'url-err', msg: '格式不合法：缺少主机名或 IP 地址' };
+        }
+        if (parsed.username || parsed.password) {
+          return { cls: 'url-err', msg: '格式不合法：地址中不能包含用户名或密码（user:pass@），保存时会被应用拒绝' };
+        }
+        if (raw.includes('?') || parsed.search) {
+          return { cls: 'url-err', msg: '格式不合法：地址中不能包含 ? 查询参数，保存时会被应用拒绝' };
+        }
+        if (raw.includes('#') || parsed.hash) {
+          return { cls: 'url-err', msg: '格式不合法：地址中不能包含 # 片段标识，保存时会被应用拒绝' };
+        }
+        if (/\/(api|agapi)$/i.test(parsed.pathname)) {
+          const fixed = value.replace(/\/(api|agapi)$/i, '');
+          return {
+            cls: 'url-warn',
+            msg: '注意：检测到末尾带有 ' + parsed.pathname.match(/\/(api|agapi)$/i)[0] + '，客户端会自动拼接接口路径，请改为：' + fixed
+          };
+        }
+        return {
+          cls: 'url-ok',
+          msg: '格式合法：客户端将请求如 ' + value + '/api/wo/queryList（仅本地校验，未发送任何网络请求）'
+        };
+      }
+
+      if (urlInput && urlFeedback) {
+        urlInput.addEventListener('focus', function () {
+          activateZone('env');
+        });
+        urlInput.addEventListener('input', function () {
+          const res = validateBaseUrl(urlInput.value);
+          urlFeedback.className = 'url-check-result ' + res.cls;
+          urlFeedback.textContent = res.msg;
+        });
+      }
+
+      // 4. 常见问题实时过滤
+      const faqSearch = document.getElementById('faq-search');
+      const faqItems = Array.from(document.querySelectorAll('.faq-item'));
+      if (faqSearch) {
+        faqSearch.addEventListener('input', function () {
+          const q = faqSearch.value.trim().toLowerCase();
+          faqItems.forEach(function (item) {
+            if (!q) {
+              item.hidden = false;
+              return;
+            }
+            const matched = item.textContent.toLowerCase().includes(q);
+            item.hidden = !matched;
+            if (matched) item.open = true;
+          });
+        });
+      }
+
+      // 5. 命令行一键复制反馈
+      const toast = document.getElementById('toast');
+      let toastTimer = null;
+      function showToast(text) {
+        if (!toast) return;
+        toast.textContent = text;
+        toast.classList.add('is-visible');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () {
+          toast.classList.remove('is-visible');
+        }, 1800);
+      }
+
+      document.querySelectorAll('[data-copy]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          const text = btn.getAttribute('data-copy') || '';
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(function () {
+              showToast('已复制命令到剪贴板');
+            });
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            showToast('已复制命令到剪贴板');
+          }
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

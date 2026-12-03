@@ -351,6 +351,76 @@ class Asset {
   }
 }
 
+/// 关联图片记录（WO_PIC_INFO）对应的 OBS 上传目标。
+class PicObsTarget {
+  final String bucketName;
+  final String objectName;
+  final String ext8;
+  final String picPath;
+  final bool isObsComposite;
+  final bool isBesdate;
+  final bool bucketOverridden;
+
+  const PicObsTarget({
+    required this.bucketName,
+    required this.objectName,
+    required this.ext8,
+    required this.picPath,
+    required this.isObsComposite,
+    required this.isBesdate,
+    required this.bucketOverridden,
+  });
+}
+
+/// 按 npl-js OBS 加载规则解析图片记录对应的 OBS 桶、对象名和加密标识。
+PicObsTarget resolvePicObsTarget(
+  Record picRecord,
+  Record work,
+  ConnectionSettings settings,
+) {
+  final picPath = '${picRecord['picPath'] ?? ''}'.trim();
+  if (picPath.isEmpty) {
+    throw const FormatException('图片记录缺少 picPath，无法确定 OBS 目标');
+  }
+  final bucketOverridden = settings.bucket.isNotEmpty;
+  final isBesdate = picPath.startsWith('/besdate');
+  if (picPath.contains('&')) {
+    final index = picPath.indexOf('&');
+    final rawBucket = picPath.substring(0, index).trim();
+    final rawObject = picPath.substring(index + 1).trim();
+    if (rawBucket.isEmpty || rawObject.isEmpty || rawObject.contains('&')) {
+      throw const FormatException('图片 picPath 格式无效，无法解析 OBS 桶与对象名');
+    }
+    return PicObsTarget(
+      bucketName: bucketOverridden ? settings.bucket : rawBucket,
+      objectName: rawObject,
+      ext8: '0',
+      picPath: picPath,
+      isObsComposite: true,
+      isBesdate: isBesdate,
+      bucketOverridden: bucketOverridden,
+    );
+  }
+  final objectName = picPath.replaceAll('\\', '/').split('/').last.trim();
+  if (objectName.isEmpty) {
+    throw const FormatException('无法从 picPath 解析文件名');
+  }
+  final region = '${work['regionCode'] ?? ''}'.trim();
+  if (!bucketOverridden && region.isEmpty) {
+    throw const FormatException('工单缺少 regionCode，无法确定 OBS 桶');
+  }
+  final rawExt8 = '${work['ext8'] ?? ''}'.trim();
+  return PicObsTarget(
+    bucketName: bucketOverridden ? settings.bucket : 'receipt$region',
+    objectName: objectName,
+    ext8: rawExt8.isEmpty ? '0' : rawExt8,
+    picPath: picPath,
+    isObsComposite: false,
+    isBesdate: isBesdate,
+    bucketOverridden: bucketOverridden,
+  );
+}
+
 /// 文件类型基于实际字节判断，避免把服务错误页显示成正常影像。
 String detectType(Uint8List bytes, String expected) {
   bool starts(List<int> prefix) =>

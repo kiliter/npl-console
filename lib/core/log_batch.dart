@@ -93,9 +93,9 @@ Future<LogBatchResult> downloadLogBatch(
   final sep = Platform.pathSeparator;
   for (var i = 0; i < targets.length; i++) {
     final target = targets[i];
-    // 用列表中的相对路径命名：同一 Pod 内唯一；下载中被轮转改名也仍对应用户所选文件。
+    // 用列表中的相对路径命名：双中心带上中心前缀，同一 Pod 内唯一；下载中被轮转改名也仍对应用户所选文件。
     final relative = [
-      safeLogName(target.instance.title),
+      safeLogName(target.instance.filePrefix),
       ...target.entry.path.split('/').map(safeLogName),
     ].join(sep);
     try {
@@ -110,7 +110,9 @@ Future<LogBatchResult> downloadLogBatch(
       rethrow;
     } catch (e) {
       final reason = e is FormatException ? e.message : '${e.runtimeType}';
-      failures.add('${target.instance.title} / ${target.entry.path}：$reason');
+      failures.add(
+        '${target.instance.displayTitle} / ${target.entry.path}：$reason',
+      );
     }
   }
   if (failures.isNotEmpty) {

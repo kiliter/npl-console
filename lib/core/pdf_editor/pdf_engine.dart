@@ -365,6 +365,31 @@ class PdfEditEngine {
     );
   }
 
+  /// 仅提取指定页的图片对象（不渲染位图、不解析文字层），供单据 PDF 阅读器点选图片。
+  Future<List<PdfEditObject>> pageImages(
+    Uint8List bytes,
+    int pageIndex, {
+    bool low = false,
+    bool Function()? isNeeded,
+  }) => _scheduled(
+    low: low,
+    isNeeded: isNeeded,
+    () => _read(bytes, _pageImagesTask(pageIndex)),
+  );
+
+  /// 一次后台调用批量提取多个有效页码的图片对象（不渲染位图、不解析文字层、不计算几何基向量），
+  /// 避免逐页发送 isolate 消息与排队等待。
+  Future<Map<int, List<PdfEditObject>>> pageImagesBatch(
+    Uint8List bytes,
+    List<int> pageIndices, {
+    bool low = false,
+    bool Function()? isNeeded,
+  }) => _scheduled(
+    low: low,
+    isNeeded: isNeeded,
+    () => _read(bytes, _pageImagesBatchTask(List<int>.unmodifiable(pageIndices))),
+  );
+
   // 发往后台的任务必须在静态上下文中创建：实例方法里的闭包会连同 this
   // （含缓存与 Future）一起被复制，无法跨 isolate 发送。
 
@@ -380,6 +405,48 @@ class PdfEditEngine {
         final objects = _pageObjects(a, page, textPage);
         return _classify(a, page, textPage, objects).index;
       });
+
+  static List<PdfEditObject> Function(native.PDFium, native.FPDF_DOCUMENT)
+  _pageImagesTask(int index) =>
+      (a, pdf) => _withPage(
+        a,
+        pdf,
+        index,
+        text: false,
+        (page, _) => _pageObjects(
+          a,
+          page,
+          ffi.nullptr,
+          imagesOnly: true,
+          includeBasis: false,
+        ),
+      );
+
+  static Map<int, List<PdfEditObject>> Function(
+    native.PDFium,
+    native.FPDF_DOCUMENT,
+  )
+  _pageImagesBatchTask(List<int> indices) => (a, pdf) {
+    final count = a.FPDF_GetPageCount(pdf);
+    final result = <int, List<PdfEditObject>>{};
+    for (final index in indices) {
+      if (index < 0 || index >= count || result.containsKey(index)) continue;
+      result[index] = _withPage(
+        a,
+        pdf,
+        index,
+        text: false,
+        (page, _) => _pageObjects(
+          a,
+          page,
+          ffi.nullptr,
+          imagesOnly: true,
+          includeBasis: false,
+        ),
+      );
+    }
+    return result;
+  };
 
   static _RawBitmap Function(native.PDFium, native.FPDF_DOCUMENT)
   _thumbnailTask(int index) =>
@@ -594,14 +661,16 @@ class PdfEditEngine {
     return matchesAcceptanceTitle(gray, band.width, band.height);
   }
 
-  /// 预览图快速编码：压缩等级 1、不做行过滤。实测 1071×1515 的扫描单据页
-  /// 编码由约 90 ms 降到约 20 ms，体积与默认参数相当；预览图不写入 PDF，画质无损。
+  /// PNG 编码走多核并行池。预览图默认 [fast] 为 true（压缩等级 1、不做行过滤，
+  /// 1071×1515 的扫描单据页编码由约 90 ms 降到约 20 ms）；提取单图上传时用
+  /// `fast: false` 保持完整压缩。
   static Future<Uint8List> _encode(
     Uint8List pixels,
     int width,
     int height, {
     int? stride,
     int format = 4,
+    bool fast = true,
   }) => _encoders.run(
     () => compute(_encodePreview, (
       pixels: pixels,
@@ -609,6 +678,7 @@ class PdfEditEngine {
       height: height,
       stride: stride ?? width * 4,
       format: format,
+      fast: fast,
     )),
   );
 
@@ -616,31 +686,34 @@ class PdfEditEngine {
   static List<PdfEditObject> _pageObjects(
     native.PDFium a,
     native.FPDF_PAGE page,
-    native.FPDF_TEXTPAGE textPage,
-  ) {
+    native.FPDF_TEXTPAGE textPage, {
+    bool imagesOnly = false,
+    bool includeBasis = true,
+  }) {
     final found = <PdfEditObject>[];
-    void walk(
-      native.FPDF_PAGEOBJECT? parent,
-      List<int> prefix,
-      _Matrix transform,
-      int depth,
-    ) {
-      if (depth > 16) return;
-      final count = parent == null
-          ? a.FPDFPage_CountObjects(page)
-          : a.FPDFFormObj_CountObjects(parent);
-      for (var i = 0; i < count; i++) {
-        final object = parent == null
-            ? a.FPDFPage_GetObject(page, i)
-            : a.FPDFFormObj_GetObject(parent, i);
-        final type = a.FPDFPageObj_GetType(object), path = [...prefix, i];
-        if (type == 5) {
-          walk(object, path, transform * _matrix(a, object), depth + 1);
-          continue;
-        }
-        if (type != 1 && type != 3) continue;
-        final points = calloc<ffi.Float>(4);
-        try {
+    final points = calloc<ffi.Float>(4);
+    final devOut = calloc<ffi.Int>(2);
+    try {
+      void walk(
+        native.FPDF_PAGEOBJECT? parent,
+        List<int> prefix,
+        _Matrix transform,
+        int depth,
+      ) {
+        if (depth > 16) return;
+        final count = parent == null
+            ? a.FPDFPage_CountObjects(page)
+            : a.FPDFFormObj_CountObjects(parent);
+        for (var i = 0; i < count; i++) {
+          final object = parent == null
+              ? a.FPDFPage_GetObject(page, i)
+              : a.FPDFFormObj_GetObject(parent, i);
+          final type = a.FPDFPageObj_GetType(object), path = [...prefix, i];
+          if (type == 5) {
+            walk(object, path, transform * _matrix(a, object), depth + 1);
+            continue;
+          }
+          if (imagesOnly ? type != 3 : (type != 1 && type != 3)) continue;
           if (a.FPDFPageObj_GetBounds(
                 object,
                 points,
@@ -662,7 +735,10 @@ class PdfEditEngine {
             bounds.topRight,
             bounds.bottomLeft,
             bounds.bottomRight,
-          ].map(transform.apply).map((p) => _toDisplay(a, page, p)).toList();
+          ]
+              .map(transform.apply)
+              .map((p) => _toDisplayInto(a, page, p, devOut))
+              .toList();
           final display = _box(corners);
           if (display.isEmpty) continue;
           var text = '', fontSize = 12.0;
@@ -693,6 +769,20 @@ class PdfEditEngine {
               calloc.free(size);
             }
           }
+          List<Offset>? basis;
+          if (type == 3 && includeBasis) {
+            final objMatrix = transform * _matrix(a, object);
+            basis = [
+              const Offset(0, 0),
+              const Offset(1, 0),
+              const Offset(0, 1),
+            ]
+                .map(
+                  (point) =>
+                      _toDisplayInto(a, page, objMatrix.apply(point), devOut),
+                )
+                .toList();
+          }
           found.add(
             PdfEditObject(
               List.unmodifiable(path),
@@ -700,49 +790,40 @@ class PdfEditEngine {
               display,
               text: text,
               fontSize: fontSize,
-              basis: type == 3
-                  ? [const Offset(0, 0), const Offset(1, 0), const Offset(0, 1)]
-                        .map(
-                          (point) => _toDisplay(
-                            a,
-                            page,
-                            (transform * _matrix(a, object)).apply(point),
-                          ),
-                        )
-                        .toList()
-                  : null,
+              basis: basis,
             ),
           );
-        } finally {
-          calloc.free(points);
         }
       }
-    }
 
-    walk(null, [], const _Matrix(), 0);
-    return found;
+      walk(null, [], const _Matrix(), 0);
+      return found;
+    } finally {
+      calloc.free(points);
+      calloc.free(devOut);
+    }
   }
 
   Future<Uint8List> extractImage(
     Uint8List bytes,
     int index,
     PdfEditObject selected,
-  ) {
+  ) async {
     if (selected.kind != PdfObjectKind.image) {
       throw const FormatException('请选择图片对象');
     }
-    return _native(bytes, (a, pdf) {
+    final raw = await _native(bytes, (a, pdf) {
       if ((a.FPDF_GetDocPermissions(pdf) & 16) == 0) {
         throw const FormatException('此 PDF 不允许提取图片');
       }
       final page = a.FPDF_LoadPage(pdf, index);
       try {
         final object = _find(a, page, selected.path);
-        final raw = a.FPDFImageObj_GetBitmap(object);
-        if (raw != ffi.nullptr) {
+        final rawBitmap = a.FPDFImageObj_GetBitmap(object);
+        if (rawBitmap != ffi.nullptr) {
           try {
-            final w = a.FPDFBitmap_GetWidth(raw),
-                h = a.FPDFBitmap_GetHeight(raw);
+            final w = a.FPDFBitmap_GetWidth(rawBitmap),
+                h = a.FPDFBitmap_GetHeight(rawBitmap);
             if (w <= 0 || h <= 0 || w * h > 40000000) {
               throw const FormatException('图片尺寸过大');
             }
@@ -752,7 +833,7 @@ class PdfEditEngine {
               _Matrix(w.toDouble(), 0, 0, h.toDouble(), 0, 0),
             );
           } finally {
-            a.FPDFBitmap_Destroy(raw);
+            a.FPDFBitmap_Destroy(rawBitmap);
           }
         }
         // Render only this image object (not a screenshot of the page), respecting its alpha mask.
@@ -768,7 +849,13 @@ class PdfEditEngine {
           final pixels = a.FPDFBitmap_GetBuffer(
             bitmap,
           ).cast<ffi.Uint8>().asTypedList(stride * h);
-          return _png(pixels, w, h, stride, a.FPDFBitmap_GetFormat(bitmap));
+          return (
+            pixels: TransferableTypedData.fromList([pixels]),
+            width: w,
+            height: h,
+            stride: stride,
+            format: a.FPDFBitmap_GetFormat(bitmap),
+          );
         } finally {
           a.FPDFBitmap_Destroy(bitmap);
         }
@@ -776,6 +863,14 @@ class PdfEditEngine {
         a.FPDF_ClosePage(page);
       }
     });
+    return _encode(
+      raw.pixels.materialize().asUint8List(),
+      raw.width,
+      raw.height,
+      stride: raw.stride,
+      format: raw.format,
+      fast: false,
+    );
   }
 
   Future<Uint8List> _write(
@@ -1402,25 +1497,34 @@ class PdfEditEngine {
     }
   }
 
+  static Offset _toDisplayInto(
+    native.PDFium a,
+    native.FPDF_PAGE page,
+    Offset p,
+    ffi.Pointer<ffi.Int> out,
+  ) {
+    if (a.FPDF_PageToDevice(
+          page,
+          0,
+          0,
+          1000000,
+          1000000,
+          0,
+          p.dx,
+          p.dy,
+          out,
+          out + 1,
+        ) ==
+        0) {
+      throw const FormatException('页面坐标转换失败');
+    }
+    return Offset(out[0] / 1000000, out[1] / 1000000);
+  }
+
   static Offset _toDisplay(native.PDFium a, native.FPDF_PAGE page, Offset p) {
     final out = calloc<ffi.Int>(2);
     try {
-      if (a.FPDF_PageToDevice(
-            page,
-            0,
-            0,
-            1000000,
-            1000000,
-            0,
-            p.dx,
-            p.dy,
-            out,
-            out + 1,
-          ) ==
-          0) {
-        throw const FormatException('页面坐标转换失败');
-      }
-      return Offset(out[0] / 1000000, out[1] / 1000000);
+      return _toDisplayInto(a, page, p, out);
     } finally {
       calloc.free(out);
     }
@@ -1653,12 +1757,20 @@ Uint8List _saveNative(native.PDFium a, native.FPDF_DOCUMENT pdf) {
 }
 
 Uint8List _encodePreview(
-  ({Uint8List pixels, int width, int height, int stride, int format}) data,
+  ({
+    Uint8List pixels,
+    int width,
+    int height,
+    int stride,
+    int format,
+    bool fast,
+  })
+  data,
 ) => PdfEditEngine._png(
   data.pixels,
   data.width,
   data.height,
   data.stride,
   data.format,
-  fast: true,
+  fast: data.fast,
 );

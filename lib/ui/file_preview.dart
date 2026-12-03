@@ -69,6 +69,11 @@ class FilePreview extends StatefulWidget {
 
   /// 上传修复入口（危险操作），仅在「单据 PDF」页由上层传入。
   final VoidCallback? onUpload;
+
+  /// PDF 中选中图片后上传至 picPath 关联 OBS 的入口。
+  final void Function(BuildContext context, PdfSelectedImage selection)?
+  onUploadPdfImage;
+
   final int initialPage;
   const FilePreview({
     super.key,
@@ -80,6 +85,7 @@ class FilePreview extends StatefulWidget {
     this.onDownload,
     this.onRefresh,
     this.onUpload,
+    this.onUploadPdfImage,
     this.initialPage = 1,
   });
   @override
@@ -185,6 +191,7 @@ class _FilePreviewState extends State<FilePreview> {
                       onDownload: widget.onDownload,
                       onRefresh: widget.onRefresh,
                       onUpload: widget.onUpload,
+                      onUploadPdfImage: widget.onUploadPdfImage,
                       initialPage: pdfPage,
                     ),
                   );
@@ -206,6 +213,7 @@ class _FilePreviewState extends State<FilePreview> {
         name: widget.name,
         initialPage: pdfPage,
         onPageChanged: (page) => pdfPage = page,
+        onUploadImage: widget.onUploadPdfImage,
       );
     }
     if (widget.type == 'image') {

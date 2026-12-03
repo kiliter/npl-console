@@ -688,8 +688,9 @@ class MaintenanceController extends ChangeNotifier {
     Uint8List bytes,
     String bucketName,
     String objectName,
-    String ext8,
-  ) async {
+    String ext8, {
+    bool keepView = false,
+  }) async {
     if (bytes.isEmpty) throw const FormatException('所选文件为空，无法上传');
     if (bucketName.trim().isEmpty || objectName.trim().isEmpty) {
       throw const FormatException('OBS 桶与对象名不能为空');
@@ -700,15 +701,23 @@ class MaintenanceController extends ChangeNotifier {
         throw const FormatException('请先导入密钥库');
       }
     } on FormatException catch (exception) {
-      _fail(exception);
+      if (keepView) {
+        error = true;
+        message = _errorText(exception);
+        notifyListeners();
+      } else {
+        _fail(exception);
+      }
       rethrow;
     }
     final ticket = _generation;
-    _client ??= clientFactory();
-    busy = true;
-    error = false;
-    message = '正在上传 $fileName 到 OBS…';
-    notifyListeners();
+    if (!keepView) {
+      _client ??= clientFactory();
+      busy = true;
+      error = false;
+      message = '正在上传 $fileName 到 OBS…';
+      notifyListeners();
+    }
     final token =
         testToken?.call() ?? signer!.token(settings.loginNo, settings.channel);
     final uri = Uri.parse(
@@ -728,7 +737,8 @@ class MaintenanceController extends ChangeNotifier {
     final elapsed = Stopwatch()..start();
     _addLog(log);
     notifyListeners();
-    final client = _client!;
+    final detachedClient = keepView ? clientFactory() : null;
+    final client = detachedClient ?? _client!;
     try {
       final request = http.MultipartRequest('POST', uri)
         ..followRedirects = false
@@ -746,7 +756,7 @@ class MaintenanceController extends ChangeNotifier {
       ).timeout(const Duration(seconds: 60));
       log.status = response.statusCode;
       log.response = utf8.decode(response.bodyBytes, allowMalformed: true);
-      if (ticket != _generation) throw const _Cancelled();
+      if (!keepView && ticket != _generation) throw const _Cancelled();
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw FormatException(
           'HTTP ${response.statusCode}：$obsUploadEndpoint，请查看接口记录',
@@ -757,21 +767,75 @@ class MaintenanceController extends ChangeNotifier {
         throw const FormatException('服务端拒绝上传（返回 false），请检查鉴权配置或查看接口记录');
       }
       log.state = '成功';
-      busy = false;
+      cache.remove(
+        _cacheKey(obsEndpoint, {
+          'bucketName': bucketName,
+          'objectName': objectName,
+          'ext8': ext8,
+        }, true),
+      );
+      if (!keepView) busy = false;
       error = false;
-      message =
-          '上传成功 · $objectName · ${(bytes.length / 1024).toStringAsFixed(1)} KB';
+      message = keepView
+          ? '上传成功 · $bucketName / $objectName · ${(bytes.length / 1024).toStringAsFixed(1)} KB'
+          : '上传成功 · $objectName · ${(bytes.length / 1024).toStringAsFixed(1)} KB';
       notifyListeners();
     } catch (exception) {
-      log.state = ticket != _generation ? '已取消' : '失败';
+      log.state = !keepView && ticket != _generation ? '已取消' : '失败';
       if (log.response.isEmpty) log.response = '请求未完成：${exception.runtimeType}';
-      if (ticket != _generation) throw const _Cancelled();
-      _fail(exception);
+      if (!keepView && ticket != _generation) throw const _Cancelled();
+      if (keepView) {
+        error = true;
+        message = _errorText(exception);
+        notifyListeners();
+      } else {
+        _fail(exception);
+      }
       throw FormatException(_errorText(exception));
     } finally {
+      detachedClient?.close();
       elapsed.stop();
       await _persist(log, elapsed.elapsedMilliseconds, 'multipart/form-data');
       notifyListeners();
+    }
+  }
+
+  /// 查询工单关联的图片记录（WO_PIC_INFO）；不改变主界面 busy/bytes/asset 状态，
+  /// 避免弹窗期间卸载当前 PDF 阅读器或重置页码。
+  Future<List<Record>> fetchWorkPictures(
+    Record selectedWork, {
+    bool forceRefresh = false,
+  }) async {
+    _ensureCredentials();
+    final caseNo = '${selectedWork['caseNo'] ?? ''}'.trim();
+    if (caseNo.isEmpty) {
+      throw const FormatException('工单缺少单据号，无法查询关联图片');
+    }
+    final opMonth = '${selectedWork['opMonth'] ?? ''}'.trim();
+    final body = <String, dynamic>{
+      'caseNo': caseNo,
+      if (opMonth.isNotEmpty) 'opMonth': opMonth,
+    };
+    final key = _cacheKey(Category.picture.endpoint, body, false);
+    if (forceRefresh) cache.remove(key);
+    final saved = forceRefresh ? null : cache.get(key);
+    if (saved != null) {
+      cacheHits++;
+      return _decodeRecords(saved.bodyBytes);
+    }
+    final client = clientFactory();
+    try {
+      final response = await _networkRequest(
+        Category.picture.endpoint,
+        body,
+        _generation,
+        detached: client,
+      );
+      final records = await _decodeRecords(response.bodyBytes);
+      cache.put(key, response);
+      return records;
+    } finally {
+      client.close();
     }
   }
 

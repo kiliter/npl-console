@@ -18,6 +18,8 @@ import 'table_query_sheet.dart';
 import 'web_page.dart';
 import 'work_details.dart';
 import 'logs_dialog.dart';
+import 'pdf_image_obs_upload_dialog.dart';
+import 'repair_upload_dialogs.dart';
 import 'pdf_editor/pdf_editor_screen.dart';
 import 'batch_repair/batch_repair_screen.dart';
 import '../core/pdf_editor/edit_session.dart';
@@ -26,6 +28,49 @@ const ink = Color(0xff0f1e36),
     muted = Color(0xff7f91ab),
     blue = Color(0xff2563eb),
     line = Color(0xffdde6f1);
+
+final _caseNoTokenPattern = RegExp(r'\d+|\D+');
+
+/// 按单据号自然顺序比较大小：纯数字按数值比较，混合文本按数字/非数字分段自然比较。
+int compareCaseNo(String first, String second) {
+  final a = first.trim();
+  final b = second.trim();
+  if (a == b) return 0;
+  final aInt = BigInt.tryParse(a);
+  final bInt = BigInt.tryParse(b);
+  if (aInt != null && bInt != null) {
+    final cmp = aInt.compareTo(bInt);
+    return cmp != 0 ? cmp : a.compareTo(b);
+  }
+  final aParts = _caseNoTokenPattern.allMatches(a).map((m) => m.group(0)!).toList();
+  final bParts = _caseNoTokenPattern.allMatches(b).map((m) => m.group(0)!).toList();
+  final minLen = math.min(aParts.length, bParts.length);
+  for (var i = 0; i < minLen; i++) {
+    final ap = aParts[i];
+    final bp = bParts[i];
+    if (ap == bp) continue;
+    final ai = BigInt.tryParse(ap);
+    final bi = BigInt.tryParse(bp);
+    if (ai != null && bi != null) {
+      final cmp = ai.compareTo(bi);
+      if (cmp != 0) return cmp;
+    }
+    return ap.compareTo(bp);
+  }
+  return aParts.length.compareTo(bParts.length);
+}
+
+/// 根据两个单据号大小自动判定新老单据：caseNo 大的为新单据，小的为旧单据。
+({String oldCaseNo, String newCaseNo}) resolveRepairCasePair(
+  String first,
+  String second,
+) {
+  final a = first.trim();
+  final b = second.trim();
+  return compareCaseNo(a, b) <= 0
+      ? (oldCaseNo: a, newCaseNo: b)
+      : (oldCaseNo: b, newCaseNo: a);
+}
 const sections = ['单据信息', '单据 PDF', '报文信息', '签字信息', '图片信息'];
 const sectionIcons = [
   Icons.article_outlined,
@@ -55,6 +100,9 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
   String filter = '';
   int section = 0;
   bool editorTab = false, editorOpened = false;
+  final List<String> repairPicked = <String>[];
+  final GlobalKey<PdfEditorScreenState> editorKey =
+      GlobalKey<PdfEditorScreenState>();
 
   /// 批量修复只在桌面端（Windows、macOS）提供。
   bool batchTab = false, batchOpened = false;
@@ -94,6 +142,7 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
 
   /// 单据修复页实例常驻：整页骨架重建时 Flutter 直接复用，不触发编辑器重建。
   late final Widget editorScreen = PdfEditorScreen(
+    key: editorKey,
     controller: c,
     session: editorSession,
   );
@@ -278,7 +327,7 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
               side: const BorderSide(color: line),
             ),
             child: SizedBox(
-              width: 840,
+              width: math.min(980, MediaQuery.sizeOf(context).width - 48),
               height: MediaQuery.sizeOf(context).height * .82,
               child: LogFilesSheet(controller: c),
             ),
@@ -847,50 +896,52 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
       ),
     );
   }
-  Widget searchLaunch() => InkWell(
-    onTap: openSearch,
-    borderRadius: BorderRadius.circular(11),
-    child: Container(
-      padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-      decoration: BoxDecoration(
-        color: const Color(0xfff4f7fb),
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(color: line),
-      ),
-      child: Row(
-        children: [
-          const Icon(Icons.search, size: 18, color: blue),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Text(
-              draft.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12, color: Color(0xff4a5d78)),
-            ),
-          ),
-          if (!mobile && MediaQuery.sizeOf(context).width >= 1100) ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(5),
-                border: Border.all(color: line),
+  Widget searchLaunch() => LayoutBuilder(
+    builder: (context, box) => InkWell(
+      onTap: openSearch,
+      borderRadius: BorderRadius.circular(11),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xfff4f7fb),
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(color: line),
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.search, size: 18, color: blue),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                draft.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12, color: Color(0xff4a5d78)),
               ),
-              child: const Text(
-                '⌘K',
-                style: TextStyle(
-                  fontFamily: 'Menlo',
-                  fontSize: 10,
-                  fontWeight: FontWeight.w600,
-                  color: muted,
+            ),
+            if (!mobile && box.maxWidth >= 150) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(5),
+                  border: Border.all(color: line),
+                ),
+                child: const Text(
+                  '⌘K',
+                  style: TextStyle(
+                    fontFamily: 'Menlo',
+                    fontSize: 10,
+                    fontWeight: FontWeight.w600,
+                    color: muted,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: 8),
+              const SizedBox(width: 8),
+            ],
+            const Icon(Icons.tune, size: 17, color: muted),
           ],
-          const Icon(Icons.tune, size: 17, color: muted),
-        ],
+        ),
       ),
     ),
   );
@@ -1042,6 +1093,71 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     child: child,
   );
 
+  List<String> _activeRepairPicked() {
+    if (repairPicked.isEmpty || c.works.length < 2) return const [];
+    final available = <String>{
+      for (final row in c.works)
+        if ('${row['caseNo'] ?? ''}'.trim().isNotEmpty)
+          '${row['caseNo']}'.trim(),
+    };
+    return [
+      for (final item in repairPicked)
+        if (available.contains(item)) item,
+    ];
+  }
+
+  void _toggleRepairPick(String caseNo) {
+    final trimmed = caseNo.trim();
+    if (trimmed.isEmpty) return;
+    final active = _activeRepairPicked();
+    if (active.contains(trimmed)) {
+      setState(() {
+        repairPicked
+          ..clear()
+          ..addAll(active.where((item) => item != trimmed));
+      });
+      return;
+    }
+    if (active.length >= 2) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('单据图片修复最多选择 2 个单据，请先取消一个'),
+            duration: Duration(seconds: 2),
+          ),
+        );
+      return;
+    }
+    setState(() {
+      repairPicked
+        ..clear()
+        ..addAll(active)
+        ..add(trimmed);
+    });
+  }
+
+  void _clearRepairPicked() {
+    if (repairPicked.isEmpty) return;
+    setState(() => repairPicked.clear());
+  }
+
+  void _sendPickedToRepair(String oldCaseNo, String newCaseNo) {
+    setState(() {
+      editorTab = true;
+      editorOpened = true;
+      batchTab = false;
+      repairPicked.clear();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      editorKey.currentState?.loadPair(
+        oldCaseNo: oldCaseNo,
+        newCaseNo: newCaseNo,
+      );
+    });
+  }
+
   /// 全部工单连续展示，不按窗口高度截断；卡片与当前选中项始终同步。
   /// 查询期间工单原地追加，按列表身份与长度判定变化。
   Widget results({bool compact = false}) => watch(
@@ -1054,6 +1170,11 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     final rows = keyword.isEmpty
         ? c.works
         : c.works.where((w) => _searchText(w).contains(keyword)).toList();
+    final multiRepairEnabled = c.works.length >= 2;
+    final picked = _activeRepairPicked();
+    final pair = picked.length == 2
+        ? resolveRepairCasePair(picked[0], picked[1])
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -1081,12 +1202,126 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
         ),
         if (c.works.isNotEmpty)
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
             child: TextField(
               onChanged: (v) => setState(() => filter = v),
               decoration: const InputDecoration(
                 hintText: '在结果中筛选（业务名 / 单据号 / 工号）',
                 prefixIcon: Icon(Icons.search, size: 17),
+              ),
+            ),
+          ),
+        if (multiRepairEnabled && picked.isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 0, 14, 8),
+            child: Text(
+              '勾选或 ${Platform.isMacOS ? '⌘' : 'Ctrl'} + 点击 2 个单据可送入图片修复（大号为新、小号为旧）',
+              style: const TextStyle(fontSize: 11, color: muted),
+            ),
+          ),
+        if (multiRepairEnabled && picked.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 8),
+            child: Container(
+              key: const ValueKey('work-repair-bar'),
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+              decoration: BoxDecoration(
+                color: const Color(0xffeff6ff),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xffbfdbfe)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.edit_document, size: 14, color: blue),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          pair == null
+                              ? '已选 1/2 个单据（再选 1 个可送入图片修复）'
+                              : '已选 2 个单据（自动按单据号区分新旧）',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xff1e3a8a),
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      InkWell(
+                        key: const ValueKey('work-repair-clear'),
+                        onTap: _clearRepairPicked,
+                        borderRadius: BorderRadius.circular(5),
+                        child: const Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          child: Text(
+                            '清空',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xff4a5d78),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (pair != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      '旧：${pair.oldCaseNo}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: 'Menlo',
+                        fontSize: 10.5,
+                        color: Color(0xff0f766e),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '新：${pair.newCaseNo}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontFamily: 'Menlo',
+                        fontSize: 10.5,
+                        color: blue,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 32,
+                      child: FilledButton.icon(
+                        key: const ValueKey('work-send-to-repair'),
+                        onPressed: () => _sendPickedToRepair(
+                          pair.oldCaseNo,
+                          pair.newCaseNo,
+                        ),
+                        style: FilledButton.styleFrom(
+                          backgroundColor: blue,
+                          foregroundColor: Colors.white,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          textStyle: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        icon: const Icon(Icons.edit_document, size: 14),
+                        label: const Text('送入图片修复'),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
@@ -1106,8 +1341,13 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
                   padding: const EdgeInsets.fromLTRB(10, 2, 10, 12),
                   itemCount: rows.length,
                   separatorBuilder: (_, i) => const SizedBox(height: 8),
-                  itemBuilder: (context, index) =>
-                      workCard(rows[index], compact),
+                  itemBuilder: (context, index) => workCard(
+                    rows[index],
+                    compact,
+                    multiRepairEnabled: multiRepairEnabled,
+                    picked: picked,
+                    pair: pair,
+                  ),
                 ),
         ),
         if (compact)
@@ -1156,8 +1396,25 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     );
   }
 
-  Widget workCard(Record row, bool compact) {
+  Widget workCard(
+    Record row,
+    bool compact, {
+    required bool multiRepairEnabled,
+    required List<String> picked,
+    required ({String oldCaseNo, String newCaseNo})? pair,
+  }) {
     final selected = identical(c.work, row);
+    final caseNo = '${row['caseNo'] ?? ''}'.trim();
+    final canPick = multiRepairEnabled && caseNo.isNotEmpty;
+    final checked = canPick && picked.contains(caseNo);
+    final roleLabel = !checked
+        ? null
+        : pair == null
+        ? '已选'
+        : pair.newCaseNo == caseNo
+        ? '新单据'
+        : '旧单据';
+    final isNewRole = roleLabel == '新单据';
     final subLeft = row['regionName'] ?? row['phoneNo'] ?? '—';
     final subRight = row['groupName'] ?? row['sysAccept'] ?? '—';
     return AnimatedContainer(
@@ -1166,11 +1423,19 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
           : const Duration(milliseconds: 180),
       clipBehavior: Clip.antiAlias,
       decoration: BoxDecoration(
-        color: selected ? const Color(0xfff2f7ff) : Colors.white,
+        color: selected
+            ? const Color(0xfff2f7ff)
+            : checked
+            ? const Color(0xfff7faff)
+            : Colors.white,
         borderRadius: BorderRadius.circular(11),
         border: Border.all(
-          color: selected ? blue : line,
-          width: selected ? 1.3 : 1,
+          color: selected
+              ? blue
+              : checked
+              ? const Color(0xff93c5fd)
+              : line,
+          width: selected || checked ? 1.3 : 1,
         ),
         boxShadow: selected
             ? const [
@@ -1196,7 +1461,16 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
             color: Colors.transparent,
             child: InkWell(
               borderRadius: BorderRadius.circular(11),
-              onTap: () => choose(row),
+              onTap: () {
+                final modifierPressed =
+                    HardwareKeyboard.instance.isMetaPressed ||
+                    HardwareKeyboard.instance.isControlPressed;
+                if (canPick && modifierPressed) {
+                  _toggleRepairPick(caseNo);
+                  return;
+                }
+                choose(row);
+              },
               child: Padding(
                 padding: EdgeInsets.fromLTRB(selected ? 13 : 12, 11, 11, 10),
                 child: Column(
@@ -1204,6 +1478,24 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
                   children: [
                     Row(
                       children: [
+                        if (canPick) ...[
+                          Checkbox(
+                            key: ValueKey('work-repair-check-$caseNo'),
+                            value: checked,
+                            onChanged: (_) => _toggleRepairPick(caseNo),
+                            visualDensity: VisualDensity.compact,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                            side: const BorderSide(
+                              color: Color(0xff94a3b8),
+                              width: 1.4,
+                            ),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                        ],
                         Expanded(
                           child: Text(
                             '${row['opName'] ?? '业务工单'}',
@@ -1216,11 +1508,41 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
                             overflow: TextOverflow.ellipsis,
                           ),
                         ),
-                        Icon(
-                          Icons.chevron_right,
-                          size: 16,
-                          color: selected ? blue : muted,
-                        ),
+                        if (roleLabel != null) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: isNewRole
+                                  ? const Color(0xffeaf2ff)
+                                  : const Color(0xffecfdf5),
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(
+                                color: isNewRole
+                                    ? const Color(0xffbfdbfe)
+                                    : const Color(0xffa7f3d0),
+                              ),
+                            ),
+                            child: Text(
+                              roleLabel,
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                color: isNewRole
+                                    ? blue
+                                    : const Color(0xff0f766e),
+                              ),
+                            ),
+                          ),
+                        ] else
+                          Icon(
+                            Icons.chevron_right,
+                            size: 16,
+                            color: selected ? blue : muted,
+                          ),
                       ],
                     ),
                     const SizedBox(height: 5),
@@ -1308,7 +1630,7 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     final wide = MediaQuery.sizeOf(context).width >= 1150;
     return Column(
       children: [
-        // 工单头部第 1 行：标题 + 状态胶囊 + 右侧快捷操作按钮（送入图片修复 / 复制单据号 / 导出 JSON）
+        // 工单头部第 1 行：标题 + 状态胶囊 + 右侧快捷操作按钮（复制单据号 / 导出 JSON）
         Padding(
           padding: EdgeInsets.fromLTRB(
             mobile ? 16 : 20,
@@ -1334,31 +1656,6 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
               badge('${w['stsDesc'] ?? w['sts'] ?? '状态未提供'}'),
               if (!mobile) ...[
                 const Spacer(),
-                TextButton.icon(
-                  onPressed: () => setState(() {
-                    editorTab = true;
-                    editorOpened = true;
-                    batchTab = false;
-                  }),
-                  style: TextButton.styleFrom(
-                    foregroundColor: blue,
-                    backgroundColor: const Color(0xffeaf2ff),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 6,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(8),
-                      side: const BorderSide(color: Color(0xffbfd6ff)),
-                    ),
-                  ),
-                  icon: const Icon(Icons.edit_document, size: 15),
-                  label: const Text(
-                    '送入图片修复',
-                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
-                  ),
-                ),
-                const SizedBox(width: 6),
                 OutlinedButton.icon(
                   onPressed: () {
                     Clipboard.setData(
@@ -1670,6 +1967,19 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
         onUpload: section == 1 && c.asset != null && c.work != null
             ? uploadRepair
             : null,
+        onUploadPdfImage:
+            section == 1 &&
+                c.work != null &&
+                c.bytes != null &&
+                c.contentType == 'pdf'
+            ? (ctx, selection) => showPdfImageObsUploadDialog(
+                ctx,
+                controller: c,
+                work: c.work!,
+                pdfBytes: c.bytes!,
+                selection: selection,
+              )
+            : null,
       );
     }
     return empty(
@@ -1793,7 +2103,11 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     }
     // 第二步：先弹内部备份提示，用户点击「保存备份文件」才调系统保存框；
     // 未成功保存或取消都终止流程，绝不继续上传。
-    final backup = await promptBackup(selectedAsset.name, currentBytes);
+    final backup = await promptRepairBackup(
+      context,
+      selectedAsset.name,
+      currentBytes,
+    );
     if (!mounted) return;
     if (backup == null) {
       c.status('已取消备份，上传终止。', isError: true);
@@ -1810,6 +2124,7 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     if (!mounted) return;
     // 第一级确认：核对单据号、CRM 流水号（受理流水）与业务月份，确认目标参数。
     final target = await confirmRepairTarget(
+      context,
       selectedWork,
       file.name,
       newBytes.length,
@@ -1817,10 +2132,10 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     );
     if (!mounted || target == null) return;
     // 第二级确认：确认当前单据已备份到本地。
-    final backupOk = await confirmRepairBackup(backup);
+    final backupOk = await confirmRepairBackup(context, backup);
     if (!mounted || !backupOk) return;
     // 第三级确认：最终确认执行修复（上传覆盖同名对象）。
-    final repairOk = await confirmRepair(file.name, target);
+    final repairOk = await confirmRepairFinal(context, file.name, target);
     if (!mounted || !repairOk) return;
     try {
       await c.uploadFile(
@@ -1837,250 +2152,6 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     if (!mounted) return;
     // 上传成功后重新走下载接口读取 OBS，预览最新的 PDF。
     await c.loadAsset(selectedAsset, forceRefresh: true);
-  }
-
-  /// 上传前的内部备份提示：用户主动点击「保存备份文件」才弹出系统保存框，
-  /// 保存成功后点「已备份，继续」进入后续确认；任何取消都返回 null 终止上传。
-  Future<String?> promptBackup(String assetName, Uint8List bytes) async {
-    String? savedPath;
-    final confirmed = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setState) => AlertDialog(
-          title: const Text('备份当前单据（上传前必做）'),
-          content: SizedBox(
-            width: 520,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('上传修复文件前，请先把当前单据 PDF 保存到本地留存，以便上传异常时恢复。'),
-                if (savedPath != null) ...[
-                  const SizedBox(height: 10),
-                  const Text(
-                    '已保存到：',
-                    style: TextStyle(fontSize: 12, color: muted),
-                  ),
-                  SelectableText(
-                    savedPath!,
-                    style: const TextStyle(fontFamily: 'Menlo', fontSize: 12),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('取消上传'),
-            ),
-            if (savedPath == null)
-              FilledButton.icon(
-                onPressed: () async {
-                  final path = await FilePicker.saveFile(
-                    fileName: assetName.replaceAll(
-                      RegExp(r'[\\/:*?"<>|]'),
-                      '_',
-                    ),
-                    bytes: bytes,
-                    dialogTitle: '备份当前单据 PDF（上传前必做）',
-                  );
-                  if (path != null) setState(() => savedPath = '$path');
-                },
-                icon: const Icon(Icons.save_alt, size: 18),
-                label: const Text('保存备份文件'),
-              )
-            else
-              FilledButton(
-                onPressed: () => Navigator.pop(dialogContext, true),
-                child: const Text('已备份，继续'),
-              ),
-          ],
-        ),
-      ),
-    );
-    return confirmed == true ? savedPath : null;
-  }
-
-  /// 第一级确认：展示单据号、CRM 流水号（受理流水）、业务月份与修复文件，
-  /// 目标 OBS 参数按当前文件预填、允许修改；返回确认后的目标参数，取消返回 null。
-  Future<Record?> confirmRepairTarget(
-    Record work,
-    String fileName,
-    int fileSize,
-    Record preset,
-  ) {
-    final bucket = TextEditingController(text: '${preset['bucketName']}');
-    final object = TextEditingController(text: '${preset['objectName']}');
-    final ext8 = TextEditingController(text: '${preset['ext8']}');
-    // 控制器不手动 dispose：关闭动画期间 TextField 仍在树中，
-    // 提前释放会触发 use-after-dispose；该弹窗为低频手动操作，影响可忽略。
-    return showDialog<Record>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('确认单据信息（1 / 3）'),
-        content: SizedBox(
-          width: 520,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('单据号：${work['caseNo'] ?? '—'}'),
-                const SizedBox(height: 6),
-                Text('CRM 流水号（受理流水）：${work['sysAccept'] ?? '—'}'),
-                const SizedBox(height: 6),
-                Text('业务月份：${work['opMonth'] ?? '—'}'),
-                const Divider(height: 28),
-                Text(
-                  '修复文件：$fileName · ${(fileSize / 1024).toStringAsFixed(1)} KB',
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: bucket,
-                  decoration: const InputDecoration(
-                    labelText: 'OBS 桶 bucketName',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: object,
-                  decoration: const InputDecoration(
-                    labelText: '对象名 objectName',
-                    isDense: true,
-                  ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: ext8,
-                  decoration: const InputDecoration(
-                    labelText: '加密标识 ext8',
-                    isDense: true,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              if (bucket.text.trim().isEmpty || object.text.trim().isEmpty) {
-                return;
-              }
-              Navigator.pop(dialogContext, {
-                'bucketName': bucket.text.trim(),
-                'objectName': object.text.trim(),
-                'ext8': ext8.text.trim().isEmpty ? '0' : ext8.text.trim(),
-              });
-            },
-            child: const Text('确认无误，继续'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// 第二级确认：展示备份保存路径，必须勾选确认已备份才能继续。
-  Future<bool> confirmRepairBackup(String backupPath) async {
-    var checked = false;
-    final result = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setState) => AlertDialog(
-          title: const Text('确认备份（2 / 3）'),
-          content: SizedBox(
-            width: 520,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('当前单据 PDF 已备份到：'),
-                const SizedBox(height: 6),
-                SelectableText(
-                  backupPath,
-                  style: const TextStyle(fontFamily: 'Menlo', fontSize: 12),
-                ),
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  value: checked,
-                  onChanged: (value) =>
-                      setState(() => checked = value ?? false),
-                  title: const Text('我确认当前单据已备份到本地留存'),
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(dialogContext, false),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: checked
-                  ? () => Navigator.pop(dialogContext, true)
-                  : null,
-              child: const Text('已备份，继续'),
-            ),
-          ],
-        ),
-      ),
-    );
-    return result ?? false;
-  }
-
-  /// 第三级确认：红色警示的最终确认，点击「确认修复」才真正发起上传。
-  Future<bool> confirmRepair(String fileName, Record target) async {
-    final result = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('确认修复（3 / 3）'),
-        content: SizedBox(
-          width: 520,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '即将用「$fileName」覆盖 OBS 中的同名对象，此操作不可撤销！',
-                style: const TextStyle(
-                  color: Colors.red,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text('OBS 桶：${target['bucketName']}'),
-              const SizedBox(height: 6),
-              Text('对象名：${target['objectName']}'),
-              const SizedBox(height: 6),
-              Text('加密标识 ext8：${target['ext8']}'),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () => Navigator.pop(dialogContext, true),
-            child: const Text('确认修复'),
-          ),
-        ],
-      ),
-    );
-    return result ?? false;
   }
 
   void showText(String title, String value) => showDialog<void>(

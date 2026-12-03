@@ -242,5 +242,8 @@ void main() {
     expect(s.error, isNull);
     expect(await images(s, 0), 0);
     expect(await images(s, 1), 1);
+    expect(s.optimization, isNotNull);
+    expect(s.optimization!.fits, isTrue);
+    expect(s.syncStatus, contains('已应用，可保存到本地'));
   });
 }

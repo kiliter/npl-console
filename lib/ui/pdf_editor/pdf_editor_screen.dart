@@ -7,9 +7,12 @@ import 'package:flutter/gestures.dart' show DragStartBehavior;
 import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:file_picker/file_picker.dart';
+import '../../core/batch_repair/pdf_optimizer.dart';
+import '../../core/contracts.dart';
 import '../../core/maintenance_controller.dart';
 import '../../core/pdf_editor/edit_session.dart';
 import '../listenable_selector.dart';
+import '../repair_upload_dialogs.dart';
 import 'editor_canvas.dart';
 import 'repair_preview.dart';
 
@@ -18,10 +21,10 @@ class PdfEditorScreen extends StatefulWidget {
   final PdfEditSession? session;
   const PdfEditorScreen({super.key, required this.controller, this.session});
   @override
-  State<PdfEditorScreen> createState() => _PdfEditorScreenState();
+  State<PdfEditorScreen> createState() => PdfEditorScreenState();
 }
 
-class _PdfEditorScreenState extends State<PdfEditorScreen> {
+class PdfEditorScreenState extends State<PdfEditorScreen> {
   late final PdfEditSession session = widget.session ?? PdfEditSession();
   final oldNo = TextEditingController(), newNo = TextEditingController();
   final connections = RepairConnections();
@@ -39,12 +42,12 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
   static const defaultSplit = (left: .5, shared: 184.0);
   static const minCanvasWidth = 260.0, minShared = 140.0, maxShared = 420.0;
   static const handleWidth = 8.0;
-  bool loading = false, saving = false, showSource = true;
+  bool loading = false, saving = false, uploading = false, showSource = true;
   String? loadError;
   late String connection = jsonEncode(widget.controller.settings.toJson());
   late Object _settings = widget.controller.settings;
   int loadRevision = 0;
-  bool get busy => session.busy || loading || saving;
+  bool get busy => session.busy || loading || saving || uploading;
 
   @override
   void initState() {
@@ -189,7 +192,24 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
         false;
   }
 
-  Future<void> load() async {
+  /// 从工单查询页直接送入一对新老单据号并自动开始加载。
+  Future<void> loadPair({
+    required String oldCaseNo,
+    required String newCaseNo,
+  }) async {
+    if (busy) return;
+    final sourceNo = oldCaseNo.trim(), targetNo = newCaseNo.trim();
+    if (sourceNo.isEmpty || targetNo.isEmpty || sourceNo == targetNo) {
+      setState(() => loadError = '请选择两个不同的单据号');
+      return;
+    }
+    if (!await confirmDiscard() || !mounted) return;
+    oldNo.text = sourceNo;
+    newNo.text = targetNo;
+    await load(skipConfirm: true);
+  }
+
+  Future<void> load({bool skipConfirm = false}) async {
     if (busy) return;
     final targetNo = newNo.text.trim(), sourceNo = oldNo.text.trim();
     if (targetNo.isEmpty || sourceNo.isEmpty) {
@@ -200,7 +220,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
       setState(() => loadError = '新老单据号不能相同');
       return;
     }
-    if (!await confirmDiscard() || !mounted) return;
+    if (!skipConfirm && (!await confirmDiscard() || !mounted)) return;
     final revision = ++loadRevision;
     setState(() {
       loading = true;
@@ -222,6 +242,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
         target.bytes,
         sourceNo: sourceNo,
         sourceBytes: source.bytes,
+        targetWork: target.work,
       );
       if (!mounted || revision != loadRevision) return;
       selection.value = {};
@@ -270,15 +291,114 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
       );
       if (!mounted || result == null || revision != loadRevision) return;
       session.markSaved(bytes);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('修复后的单据已保存到本地')));
+      final opt = session.optimization;
+      final sizeText = bytes.length >= 1048576
+          ? '${(bytes.length / 1048576).toStringAsFixed(2)} MB'
+          : '${(bytes.length / 1024).toStringAsFixed(0)} KB';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            opt == null
+                ? '修复后的单据已保存到本地（$sizeText）'
+                : '修复后的单据已保存到本地（$sizeText · ${opt.label}）',
+          ),
+        ),
+      );
     } catch (e) {
       if (mounted) {
         setState(() => loadError = '保存失败（${e.runtimeType}），修复结果仍保留，可重试');
       }
     } finally {
       if (mounted) setState(() => saving = false);
+    }
+  }
+
+  /// 一键上传到 OBS：使用新单据号对应的 OBS 路径，先备份原始单据再经三级确认覆盖上传。
+  Future<void> uploadToObs() async {
+    final doc = session.target, work = session.targetWork;
+    if (doc == null || work == null || busy || !doc.edited || session.needsSync) {
+      return;
+    }
+    final bytes = Uint8List.fromList(doc.bytes);
+    if (bytes.isEmpty) {
+      setState(() => loadError = '修复后的单据为空，无法上传');
+      return;
+    }
+    if (bytes.length > fileLimit) {
+      setState(
+        () => loadError =
+            '当前单据 ${(bytes.length / 1048576).toStringAsFixed(2)} MB，超过上传接口 2MB 限制，无法上传',
+      );
+      return;
+    }
+    final Asset asset;
+    final Record preset;
+    try {
+      asset = Asset.fromRecords(Category.work, [], work).single;
+      preset = asset.obsBody(work, widget.controller.settings);
+    } on FormatException catch (e) {
+      setState(() => loadError = e.message);
+      return;
+    }
+    final uploadFileName =
+        '${doc.caseNo.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_')}_修复.pdf';
+    final revision = loadRevision;
+    setState(() => loadError = null);
+
+    // 备份新单据原始 PDF，未备份或取消立即终止。
+    final backup = await promptRepairBackup(context, asset.name, doc.original);
+    if (!mounted || revision != loadRevision) return;
+    if (backup == null) {
+      setState(() => loadError = '已取消备份，上传终止。');
+      return;
+    }
+    // 第一级确认：核对单据信息与目标 OBS 路径。
+    final target = await confirmRepairTarget(
+      context,
+      work,
+      uploadFileName,
+      bytes.length,
+      preset,
+    );
+    if (!mounted || revision != loadRevision || target == null) return;
+    // 第二级确认：确认原始单据已备份。
+    final backupOk = await confirmRepairBackup(context, backup);
+    if (!mounted || revision != loadRevision || !backupOk) return;
+    // 第三级确认：最终确认覆盖 OBS 对象。
+    final repairOk = await confirmRepairFinal(context, uploadFileName, target);
+    if (!mounted || revision != loadRevision || !repairOk) return;
+
+    setState(() {
+      uploading = true;
+      loadError = null;
+    });
+    try {
+      await widget.controller.uploadFile(
+        uploadFileName,
+        bytes,
+        '${target['bucketName']}',
+        '${target['objectName']}',
+        '${target['ext8']}',
+        keepView: true,
+      );
+      if (!mounted || revision != loadRevision) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '已上传到 OBS：${target['bucketName']} / ${target['objectName']}',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (mounted && revision == loadRevision) {
+        setState(
+          () => loadError = e is FormatException
+              ? e.message
+              : '上传失败（${e.runtimeType}）',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => uploading = false);
     }
   }
 
@@ -793,6 +913,18 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
         icon: const Icon(Icons.save_alt, size: 16),
         label: Text(saving ? '保存中…' : '保存到本地'),
       ),
+      OutlinedButton.icon(
+        key: const ValueKey('repair-upload-obs'),
+        onPressed:
+            busy ||
+                session.target?.edited != true ||
+                session.needsSync ||
+                session.targetWork == null
+            ? null
+            : uploadToObs,
+        icon: const Icon(Icons.cloud_upload_outlined, size: 16),
+        label: Text(uploading ? '上传中…' : '上传到 OBS'),
+      ),
       zoomControls(),
     ],
   );
@@ -913,6 +1045,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
                       () => (
                         busy,
                         session.target,
+                        session.targetWork,
                         session.target?.bytes,
                         session.target?.saved,
                         session.needsSync,
@@ -922,6 +1055,60 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
                   ),
                 ],
               ),
+            ),
+            watch(
+              () => session.signatureAlign,
+              () {
+                final align = session.signatureAlign;
+                if (align == null) return const SizedBox.shrink();
+                return Container(
+                  key: const ValueKey('repair-signature-align-banner'),
+                  margin: const EdgeInsets.fromLTRB(12, 0, 12, 6),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: align.paddedOld
+                        ? const Color(0xffeff6ff)
+                        : const Color(0xffecfdf5),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: align.paddedOld
+                          ? const Color(0xffbfdbfe)
+                          : const Color(0xffa7f3d0),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        align.paddedOld
+                            ? Icons.flip_rounded
+                            : Icons.auto_fix_high_rounded,
+                        size: 15,
+                        color: align.paddedOld
+                            ? const Color(0xff2563eb)
+                            : const Color(0xff0d8a6a),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          align.summary,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: align.paddedOld
+                                ? const Color(0xff1e3a8a)
+                                : const Color(0xff065f46),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
             watch(
               () => (
@@ -976,30 +1163,43 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
                   : const SizedBox.shrink(),
             ),
             watch(
-              () => (session.error, session.syncStatus),
-              () =>
-                  loadError == null &&
-                      session.error == null &&
-                      session.syncStatus == null
-                  ? const SizedBox.shrink()
-                  : Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 4,
-                      ),
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          loadError ?? session.error ?? session.syncStatus!,
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: loadError != null || session.error != null
-                                ? Colors.red.shade700
-                                : const Color(0xff2869e8),
+              () => (
+                session.error,
+                session.syncStatus,
+                session.optimization,
+                session.target?.bytes.length,
+                session.needsSync,
+              ),
+              () {
+                final overLimit =
+                    !session.needsSync &&
+                    session.target != null &&
+                    session.target!.bytes.length > fileLimit;
+                return loadError == null &&
+                        session.error == null &&
+                        session.syncStatus == null
+                    ? const SizedBox.shrink()
+                    : Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 4,
+                        ),
+                        child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            loadError ?? session.error ?? session.syncStatus!,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: loadError != null || session.error != null
+                                  ? Colors.red.shade700
+                                  : overLimit
+                                  ? const Color(0xffc66908)
+                                  : const Color(0xff2869e8),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
+                      );
+              },
             ),
             if (compact)
               Padding(
@@ -1030,7 +1230,7 @@ class _PdfEditorScreenState extends State<PdfEditorScreen> {
   );
 }
 
-extension on _PdfEditorScreenState {
+extension on PdfEditorScreenState {
   /// 可拖动调整宽度的三栏：旧单据 | 共享区 | 新单据。
   /// 三栏组件在外部创建一次传入，拖动时 Flutter 复用同一实例，只做布局。
   Widget _splitView(Widget left, Widget middle, Widget right) => LayoutBuilder(
@@ -1047,7 +1247,7 @@ extension on _PdfEditorScreenState {
             _SplitHandle(
               key: const ValueKey('repair-split-left'),
               onDrag: (dx) => _dragLeft(box.maxWidth, dx),
-              onReset: () => split.value = _PdfEditorScreenState.defaultSplit,
+              onReset: () => split.value = PdfEditorScreenState.defaultSplit,
             ),
             SizedBox(
               key: const ValueKey('repair-shared-column'),
@@ -1057,7 +1257,7 @@ extension on _PdfEditorScreenState {
             _SplitHandle(
               key: const ValueKey('repair-split-right'),
               onDrag: (dx) => _dragShared(box.maxWidth, dx),
-              onReset: () => split.value = _PdfEditorScreenState.defaultSplit,
+              onReset: () => split.value = PdfEditorScreenState.defaultSplit,
             ),
             SizedBox(width: rightWidth, child: right),
           ],
@@ -1071,12 +1271,12 @@ extension on _PdfEditorScreenState {
     double total,
     ({double left, double shared}) value,
   ) {
-    const min = _PdfEditorScreenState.minCanvasWidth;
-    final free = math.max(0.0, total - 2 * _PdfEditorScreenState.handleWidth);
+    const min = PdfEditorScreenState.minCanvasWidth;
+    final free = math.max(0.0, total - 2 * PdfEditorScreenState.handleWidth);
     final shared = value.shared
         .clamp(
-          _PdfEditorScreenState.minShared,
-          math.max(_PdfEditorScreenState.minShared, free - 2 * min),
+          PdfEditorScreenState.minShared,
+          math.max(PdfEditorScreenState.minShared, free - 2 * min),
         )
         .toDouble();
     final canvases = math.max(0.0, free - shared);
@@ -1102,12 +1302,12 @@ extension on _PdfEditorScreenState {
     final current = _widths(total, split.value);
     final shared = (current.sharedWidth + dx)
         .clamp(
-          _PdfEditorScreenState.minShared,
+          PdfEditorScreenState.minShared,
           math.min(
-            _PdfEditorScreenState.maxShared,
+            PdfEditorScreenState.maxShared,
             current.sharedWidth +
                 current.rightWidth -
-                _PdfEditorScreenState.minCanvasWidth,
+                PdfEditorScreenState.minCanvasWidth,
           ),
         )
         .toDouble();
@@ -1150,7 +1350,7 @@ class _SplitHandleState extends State<_SplitHandle> {
         onHorizontalDragEnd: (_) => highlight(false),
         onDoubleTap: widget.onReset,
         child: SizedBox(
-          width: _PdfEditorScreenState.handleWidth,
+          width: PdfEditorScreenState.handleWidth,
           child: Center(
             child: Container(
               width: active ? 3 : 1,

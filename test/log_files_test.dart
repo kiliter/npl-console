@@ -77,34 +77,66 @@ void main() {
     ],
   };
 
-  test('web 列表走 web 地址，带 kkk 鉴权；副本状态逐个解析', () async {
+  test('web 列表走 web 地址，并发请求双中心 centerflag=N/Y 且带 kkk 鉴权', () async {
     final requests = <http.Request>[];
     final c = controller(
       MockClient((request) async {
         requests.add(request);
-        return json(listBody('app.log', 'k1'), 200);
+        final center = request.url.queryParameters['centerflag'];
+        return json(listBody('app-$center.log', 'k-$center'), 200);
       }),
     );
     final result = await LogFileClient(c, LogApp.web).list('');
     expect(
-      requests.single.url.toString(),
-      'https://web.invalid/nplweb/log-file/list',
+      requests.map((r) => r.url.toString()).toList(),
+      [
+        'https://web.invalid/nplweb/log-file/list?centerflag=N',
+        'https://web.invalid/nplweb/log-file/list?centerflag=Y',
+      ],
     );
-    expect(requests.single.headers['kkk'], 'temporary-test-token');
-    expect(jsonDecode(requests.single.body), {'dir': ''});
-    expect(result.first.ok, isTrue);
-    expect(result.first.entries.single.fileKey, 'k1');
-    expect(result.last.ok, isFalse);
-    expect(c.logs.single.label, '日志文件列表');
+    for (final req in requests) {
+      expect(req.headers['kkk'], 'temporary-test-token');
+      expect(jsonDecode(req.body), {'dir': ''});
+    }
+    expect(result.length, 4);
+    expect(result[0].centerFlag, 'N');
+    expect(result[0].ok, isTrue);
+    expect(result[0].entries.single.fileKey, 'k-N');
+    expect(result[1].centerFlag, 'N');
+    expect(result[1].ok, isFalse);
+    expect(result[2].centerFlag, 'Y');
+    expect(result[2].ok, isTrue);
+    expect(result[2].entries.single.fileKey, 'k-Y');
+    expect(c.logs.length, 2);
+    expect(c.logs.first.label, '日志文件列表');
     c.dispose();
   });
 
-  test('按 offset 循环下载分片并拼接，只取到首片的文件大小为止', () async {
+  test('单个中心列表失败时保留另一中心结果，并追加失败中心占位副本', () async {
+    final c = controller(
+      MockClient((request) async {
+        if (request.url.queryParameters['centerflag'] == 'Y') {
+          return json({'resultCode': '500', 'resultDesc': '中心 Y 网关不可达'}, 500);
+        }
+        return json(listBody('app.log', 'k1'), 200);
+      }),
+    );
+    final result = await LogFileClient(c, LogApp.server).list('');
+    expect(result.where((item) => item.ok).length, 1);
+    expect(result.first.centerFlag, 'N');
+    expect(result.last.centerFlag, 'Y');
+    expect(result.last.ok, isFalse);
+    expect(result.last.message, contains('中心 Y 网关不可达'));
+    c.dispose();
+  });
+
+  test('按 offset 循环下载分片并拼接，透传副本所属 centerflag，只取到首片文件大小为止', () async {
     final content = utf8.encode('0123456789');
     final offsets = <String>[];
     final c = controller(
       MockClient((request) async {
         expect(request.url.path, '/npl/log-file/download');
+        expect(request.url.queryParameters['centerflag'], 'Y');
         final offset = int.parse(request.url.queryParameters['offset']!);
         offsets.add('$offset');
         expect(request.url.queryParameters['fileKey'], 'k1');
@@ -116,6 +148,7 @@ void main() {
     );
     final instance = LogInstance.fromJson(
       (listBody('app.log', 'k1')['instances'] as List).first as Map,
+      centerFlag: 'Y',
     );
     final progress = <int>[];
     final target = File('${directory.path}/out/app.log');
@@ -134,18 +167,19 @@ void main() {
     c.dispose();
   });
 
-  test('文件轮转返回 409 时按 fileKey 重新定位后从当前 offset 续传', () async {
+  test('文件轮转返回 409 时仅在原中心按 fileKey 重新定位后从当前 offset 续传', () async {
     final content = utf8.encode('0123456789');
     final calls = <String>[];
     final c = controller(
       MockClient((request) async {
+        final center = request.url.queryParameters['centerflag'];
         if (request.url.path.endsWith('/log-file/list')) {
-          calls.add('list ${jsonDecode(request.body)['dir']}');
+          calls.add('list $center ${jsonDecode(request.body)['dir']}');
           return json(listBody('biz/app.log.1', 'k1'), 200);
         }
         final path = request.url.queryParameters['path']!;
         final offset = int.parse(request.url.queryParameters['offset']!);
-        calls.add('download $path $offset');
+        calls.add('download $center $path $offset');
         if (path == 'biz/app.log' && offset > 0) {
           return json({'resultCode': '409', 'resultDesc': '文件已轮转'}, 409);
         }
@@ -155,6 +189,7 @@ void main() {
     );
     final instance = LogInstance.fromJson(
       (listBody('biz/app.log', 'k1')['instances'] as List).first as Map,
+      centerFlag: 'N',
     );
     final result = await LogFileClient(c, LogApp.server).download(
       instance,
@@ -162,10 +197,10 @@ void main() {
       File('${directory.path}/r.log'),
     );
     expect(calls, [
-      'download biz/app.log 0',
-      'download biz/app.log 6',
-      'list biz',
-      'download biz/app.log.1 6',
+      'download N biz/app.log 0',
+      'download N biz/app.log 6',
+      'list N biz',
+      'download N biz/app.log.1 6',
     ]);
     expect(await result.file.readAsString(), '0123456789');
     c.dispose();
@@ -236,6 +271,53 @@ void main() {
           contains('未配置 web 地址'),
         ),
       ),
+    );
+    c.dispose();
+  });
+
+  test('超过 64KB 的大目录列表走后台解析，接口记录写入摘要避免卡顿', () async {
+    final entries = List.generate(
+      1200,
+      (i) => {
+        'path': '2026-10/npl-service-2026-10-15-${i.toString().padLeft(4, '0')}.log.gz',
+        'type': 'FILE',
+        'size': 1024 * (i + 1),
+        'lastModified': '2026-10-15 10:00:00',
+        'fileKey': 'key-$i',
+      },
+    );
+    final payload = {
+      'resultCode': '0',
+      'resultDesc': 'SUCCESS',
+      'instances': [
+        {
+          'instance': '10.0.0.1:8080',
+          'pod': 'srv-0',
+          'status': 'OK',
+          'entries': entries,
+        },
+      ],
+    };
+    final bytes = utf8.encode(jsonEncode(payload));
+    expect(bytes.length, greaterThan(64 * 1024));
+    final c = controller(
+      MockClient((request) async {
+        if (request.url.queryParameters['centerflag'] == 'Y') {
+          return json({'resultCode': '0', 'resultDesc': 'SUCCESS', 'instances': []}, 200);
+        }
+        return http.Response.bytes(bytes, 200);
+      }),
+    );
+    final result = await LogFileClient(c, LogApp.server).list('2026-10');
+    expect(result.single.centerFlag, 'N');
+    expect(result.single.entries.length, 1200);
+    expect(
+      result.single.entries.first.name,
+      'npl-service-2026-10-15-0000.log.gz',
+    );
+    expect(
+      c.logs.any((log) => log.response.contains('已后台解析')),
+      isTrue,
     );
     c.dispose();
   });

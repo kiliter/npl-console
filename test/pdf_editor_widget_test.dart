@@ -1,12 +1,16 @@
 import 'support/pdfium_test_module.dart';
 import 'package:file_picker/file_picker.dart';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:pdfrx/pdfrx.dart';
+import 'package:npl_maintenance/core/contracts.dart';
 import 'package:npl_maintenance/core/maintenance_controller.dart';
 import 'package:npl_maintenance/core/pdf_editor/edit_session.dart';
 import 'package:npl_maintenance/core/pdf_editor/pdf_engine.dart';
@@ -223,6 +227,126 @@ void main() {
       controller.dispose();
     });
   }
+
+  testWidgets('单据图片修复：一键上传到 OBS（按新单据号路径，先备份再三级确认）', (tester) async {
+    tester.view.physicalSize = const Size(1440, 1024);
+    tester.view.devicePixelRatio = 1;
+    tester.platformDispatcher.accessibilityFeaturesTestValue =
+        const FakeAccessibilityFeatures(disableAnimations: true);
+    addTearDown(
+      tester.platformDispatcher.clearAccessibilityFeaturesTestValue,
+    );
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    http.Request? uploaded;
+    final controller =
+        MaintenanceController(
+          clientFactory: () => MockClient((request) async {
+            uploaded = request;
+            return http.Response('true', 200);
+          }),
+          testToken: () => 'test-token',
+        )..settings = const ConnectionSettings(
+          baseUrl: 'https://example.invalid/npl',
+          loginNo: 'tester',
+          channel: 'ch',
+        );
+    final session = PdfEditSession();
+    final targetWork = <String, dynamic>{
+      'caseNo': 'NEW_CASE_001',
+      'sysAccept': '202612010000000001',
+      'opMonth': '202612',
+      'regionCode': '025',
+      'ext8': '0',
+    };
+    await tester.runAsync(
+      () => session.load(
+        'NEW_CASE_001',
+        bytes,
+        sourceNo: 'OLD_CASE_001',
+        sourceBytes: bytes,
+        targetWork: targetWork,
+      ),
+    );
+    await tester.runAsync(() async {
+      final image = session.source!.snapshot.objects.firstWhere(
+        (o) => o.kind == PdfObjectKind.image,
+      );
+      await session.collectSelected([
+        (page: 0, object: image, size: session.source!.snapshot.size),
+      ]);
+      await session.synchronize();
+      for (final doc in [session.source!, session.previewTarget!]) {
+        for (var thumb = 0; thumb < doc.snapshot.pageCount; thumb++) {
+          await doc.thumbnail(session.engine, thumb);
+          await doc.pageKind(session.engine, thumb);
+        }
+        for (var page = 1; page < doc.snapshot.pageCount; page++) {
+          await doc.preview(session.engine, page);
+        }
+      }
+    });
+    expect(session.error, isNull);
+
+    final picker = _MemorySavePicker()..cancel = false;
+    final previous = FilePickerPlatform.instance;
+    FilePickerPlatform.instance = picker;
+    addTearDown(() => FilePickerPlatform.instance = previous);
+
+    await tester.pumpWidget(
+      MaintenanceApp(controller: controller, editorSession: session),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('online-editor-tab')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('repair-upload-obs')));
+    await tester.pumpAndSettle();
+    expect(find.text('备份当前单据（上传前必做）'), findsOneWidget);
+    await tester.tap(find.text('保存备份文件'));
+    await tester.pumpAndSettle();
+    expect(picker.bytes, session.target!.original);
+    await tester.tap(find.text('已备份，继续'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('确认单据信息（1 / 3）'), findsOneWidget);
+    expect(find.text('单据号：NEW_CASE_001'), findsOneWidget);
+    await tester.tap(find.text('确认无误，继续'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('确认备份（2 / 3）'), findsOneWidget);
+    await tester.tap(find.text('我确认当前单据已备份到本地留存'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('已备份，继续'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('确认修复（3 / 3）'), findsOneWidget);
+    await tester.tap(find.text('确认修复'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      while (uploaded == null ||
+          controller.logs.isEmpty ||
+          controller.logs.last.state == '进行中') {
+        if (DateTime.now().isAfter(deadline)) throw StateError('上传超时');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pumpAndSettle();
+
+    expect(uploaded, isNotNull);
+    expect(uploaded!.url.path, '/npl/test/look');
+    final body = utf8.decode(uploaded!.bodyBytes, allowMalformed: true);
+    expect(body, contains('receipt025'));
+    expect(body, contains('NEW_CASE_001.pdf'));
+    expect(find.textContaining('已上传到 OBS'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox());
+    session.dispose();
+    controller.dispose();
+  });
 }
 
 class _MemorySavePicker extends FilePickerPlatform {

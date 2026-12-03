@@ -1,3 +1,5 @@
+import '../batch_repair/pdf_optimizer.dart';
+import '../contracts.dart';
 import '../pdf_diagnostics.dart';
 import 'dart:convert';
 import 'dart:math' as math;
@@ -230,6 +232,13 @@ class EditDocument {
     _pendingPages.clear();
   }
 
+  /// 写入已知的页面类型缓存，避免自动对齐补页后缩略图重复触发原生识别。
+  void seedPageKinds(Map<int, PdfPageKind> kinds) {
+    _kinds
+      ..clear()
+      ..addAll(kinds);
+  }
+
   /// 字节数组从不原地修改（各操作都生成新数组），原始版本与当前版本可以共用同一份；
   /// [copy] 为 false 时直接沿用调用方已独占的数组，便于与首屏渲染、预览文档共享，
   /// 引擎的已打开文档缓存按字节身份命中。
@@ -278,15 +287,50 @@ class EditDocument {
   }
 }
 
+/// 加载新老单据后的签字页自动补齐结果。
+class SignatureAlignResult {
+  final int oldCount;
+  final int newCount;
+
+  /// true 表示老单据签字页较少，已在左侧镜像补齐；false 表示新单据签字页较少，已在右侧用新单据末页签字页补齐。
+  final bool paddedOld;
+
+  /// 用于复制/镜像的签字页最后一页（0-based）。
+  final int sourcePage;
+
+  /// 插入起始位置（0-based）。
+  final int insertAt;
+
+  /// 补充的页数。
+  final int addedPages;
+
+  const SignatureAlignResult({
+    required this.oldCount,
+    required this.newCount,
+    required this.paddedOld,
+    required this.sourcePage,
+    required this.insertAt,
+    required this.addedPages,
+  });
+
+  String get summary => paddedOld
+      ? '已自动对齐签字页：旧单据签字页较少（旧 $oldCount 页 < 新 $newCount 页），已在旧单据第 ${sourcePage + 1} 页后镜像补充 $addedPages 页'
+      : '已自动对齐签字页：新单据签字页较少（新 $newCount 页 < 旧 $oldCount 页），已用新单据第 ${sourcePage + 1} 页补齐 $addedPages 页';
+}
+
 /// Shared images are session-only. Closing/discarding an edit never writes OBS.
 class PdfEditSession extends ChangeNotifier {
   final PdfEditEngine engine;
+  final Future<OptimizeResult?> Function(Uint8List bytes) _optimize;
   EditDocument? source, target, previewTarget;
+  Record? targetWork;
   final Map<int, List<PdfEditObject>> deletedImages = {};
   final List<SharedPdfImage> materials = [];
   bool busy = false;
   String? error;
   String? syncStatus;
+  SignatureAlignResult? signatureAlign;
+  OptimizeResult? optimization;
   bool needsSync = false;
 
   /// 共享区图片（增删、放置、页码）及删除标记的版本号。
@@ -295,13 +339,19 @@ class PdfEditSession extends ChangeNotifier {
   int materialsRevision = 0;
   int _revision = 0;
   bool _disposed = false;
-  PdfEditSession({PdfEditEngine? engine}) : engine = engine ?? PdfEditEngine();
+  PdfEditSession({
+    PdfEditEngine? engine,
+    Future<OptimizeResult?> Function(Uint8List bytes)? optimizer,
+  }) : engine = engine ?? PdfEditEngine(),
+       _optimize = optimizer ?? optimizePdf;
 
   Future<void> load(
     String targetNo,
     Uint8List targetBytes, {
     String? sourceNo,
     Uint8List? sourceBytes,
+    Record? targetWork,
+    bool autoAlignSignaturePages = true,
   }) async {
     final revision = ++_revision;
     busy = true;
@@ -333,8 +383,11 @@ class PdfEditSession extends ChangeNotifier {
       materials.clear();
       materialsRevision++;
       syncStatus = null;
+      signatureAlign = null;
+      optimization = null;
       needsSync = false;
       target = EditDocument(targetNo, targetData, nextTarget, copy: false);
+      this.targetWork = targetWork;
       source = nextSource == null
           ? null
           : EditDocument(sourceNo!, sourceData!, nextSource, copy: false);
@@ -345,12 +398,162 @@ class PdfEditSession extends ChangeNotifier {
         copy: false,
       );
       deletedImages.clear();
+      if (autoAlignSignaturePages && source != null && target != null) {
+        await _alignSignaturePages(revision);
+      }
     } catch (e) {
       if (!_disposed && revision == _revision) error = _message(e);
     } finally {
       if (!_disposed && revision == _revision) {
         busy = false;
         notifyListeners();
+      }
+    }
+  }
+
+  /// 自动识别新老单据的签字页（[PdfPageKind.signature]）数量并补齐：
+  /// - 老单据签字页较少：按新单据签字页数量，在老单据最后一页签字页后镜像补充；
+  /// - 新单据签字页较少：按老单据签字页数量，用新单据最后一页签字页在右侧补齐。
+  Future<void> _alignSignaturePages(int revision) async {
+    final oldDoc = source, newDoc = target;
+    if (oldDoc == null || newDoc == null) return;
+    try {
+      final oldKinds = <PdfPageKind>[];
+      for (var i = 0; i < oldDoc.snapshot.pageCount; i++) {
+        oldKinds.add(await oldDoc.pageKind(engine, i));
+        if (_disposed || revision != _revision) return;
+      }
+      final newKinds = <PdfPageKind>[];
+      for (var i = 0; i < newDoc.snapshot.pageCount; i++) {
+        newKinds.add(await newDoc.pageKind(engine, i));
+        if (_disposed || revision != _revision) return;
+      }
+      previewTarget?.seedPageKinds({
+        for (var i = 0; i < newKinds.length; i++) i: newKinds[i],
+      });
+
+      final oldSigPages = <int>[
+        for (var i = 0; i < oldKinds.length; i++)
+          if (oldKinds[i] == PdfPageKind.signature) i,
+      ];
+      final newSigPages = <int>[
+        for (var i = 0; i < newKinds.length; i++)
+          if (newKinds[i] == PdfPageKind.signature) i,
+      ];
+      if (oldSigPages.isEmpty ||
+          newSigPages.isEmpty ||
+          oldSigPages.length == newSigPages.length) {
+        return;
+      }
+
+      if (oldSigPages.length < newSigPages.length) {
+        final diff = newSigPages.length - oldSigPages.length;
+        final lastOldSig = oldSigPages.last;
+        final insertBase = lastOldSig + 1;
+        var nextBytes = oldDoc.bytes;
+        for (var k = 0; k < diff; k++) {
+          nextBytes = await engine.copyPage(
+            nextBytes,
+            nextBytes,
+            lastOldSig,
+            insertBase + k,
+          );
+          if (_disposed || revision != _revision) return;
+        }
+        final nextSnapshot = await engine.inspect(nextBytes, 0);
+        if (_disposed || revision != _revision) return;
+
+        final origins = List<int>.of(oldDoc.sourcePageOrigins);
+        final originPage = origins[lastOldSig];
+        origins.insertAll(insertBase, List<int>.filled(diff, originPage));
+        final mirrors = {
+          for (final m in oldDoc.mirrorPages) m >= insertBase ? m + diff : m,
+          for (var k = 0; k < diff; k++) insertBase + k,
+        };
+        final updatedOldKinds = List<PdfPageKind>.of(oldKinds)
+          ..insertAll(
+            insertBase,
+            List<PdfPageKind>.filled(diff, PdfPageKind.signature),
+          );
+
+        oldDoc.sourcePageOrigins
+          ..clear()
+          ..addAll(origins);
+        oldDoc.mirrorPages
+          ..clear()
+          ..addAll(mirrors);
+        oldDoc.commit(nextBytes);
+        oldDoc.page = 0;
+        oldDoc.snapshot = nextSnapshot;
+        oldDoc.seedPageKinds({
+          for (var i = 0; i < updatedOldKinds.length; i++)
+            i: updatedOldKinds[i],
+        });
+
+        signatureAlign = SignatureAlignResult(
+          oldCount: oldSigPages.length,
+          newCount: newSigPages.length,
+          paddedOld: true,
+          sourcePage: lastOldSig,
+          insertAt: insertBase,
+          addedPages: diff,
+        );
+        syncStatus = signatureAlign!.summary;
+        return;
+      }
+
+      // 新单据签字页较少：用新单据签字页的最后一页进行补齐。
+      final diff = oldSigPages.length - newSigPages.length;
+      final lastNewSig = newSigPages.last;
+      final insertBase = lastNewSig + 1;
+      var nextBytes = newDoc.repairBase;
+      for (var k = 0; k < diff; k++) {
+        nextBytes = await engine.copyPage(
+          nextBytes,
+          nextBytes,
+          lastNewSig,
+          insertBase + k,
+        );
+        if (_disposed || revision != _revision) return;
+      }
+      final nextSnapshot = await engine.inspect(nextBytes, 0);
+      if (_disposed || revision != _revision) return;
+
+      final updatedNewKinds = List<PdfPageKind>.of(newKinds)
+        ..insertAll(
+          insertBase,
+          List<PdfPageKind>.filled(diff, PdfPageKind.signature),
+        );
+      final seededNewKinds = {
+        for (var i = 0; i < updatedNewKinds.length; i++) i: updatedNewKinds[i],
+      };
+
+      newDoc.repairBase = nextBytes;
+      newDoc.commit(nextBytes);
+      newDoc.page = 0;
+      newDoc.snapshot = nextSnapshot;
+      newDoc.seedPageKinds(seededNewKinds);
+      previewTarget = EditDocument(
+        newDoc.caseNo,
+        nextBytes,
+        nextSnapshot,
+        copy: false,
+      )..seedPageKinds(seededNewKinds);
+
+      needsSync = true;
+      signatureAlign = SignatureAlignResult(
+        oldCount: oldSigPages.length,
+        newCount: newSigPages.length,
+        paddedOld: false,
+        sourcePage: lastNewSig,
+        insertAt: insertBase,
+        addedPages: diff,
+      );
+      syncStatus = '${signatureAlign!.summary} · 点击应用后生成单据';
+    } on Object catch (e) {
+      // 自动对齐失败不阻断正常加载单据，仅在状态栏提示原因。
+      if (!_disposed && revision == _revision) {
+        syncStatus = '签字页自动补齐跳过：${_message(e)}';
       }
     }
   }
@@ -369,6 +572,7 @@ class PdfEditSession extends ChangeNotifier {
   void previewChanged() {
     materialsRevision++;
     needsSync = true;
+    optimization = null;
     syncStatus =
         '画布预览 · 点击应用后生成单据${unmatchedImages == 0 ? '' : ' · $unmatchedImages 张图片暂无对应页'}';
     notifyListeners();
@@ -576,7 +780,9 @@ class PdfEditSession extends ChangeNotifier {
       if (materials.any((m) => m.bounds == null || m.sourceSize == null)) {
         throw const FormatException('图片缺少原页码或坐标，请从旧单据重新选择');
       }
-      final next = await engine.synchronizeImages(doc.repairBase, [
+      syncStatus = '正在生成修复单据…';
+      notifyListeners();
+      final repaired = await engine.synchronizeImages(doc.repairBase, [
         for (final material in materials)
           if (targetPage(material) >= 0 &&
               targetPage(material) < doc.snapshot.pageCount)
@@ -588,16 +794,84 @@ class PdfEditSession extends ChangeNotifier {
               basis: material.basis,
             ),
       ], removed: deletedImages);
-      final snapshot = await engine.inspect(next, 0);
+      if (_disposed || revision != _revision) return;
+      syncStatus = '正在压缩单据…';
+      notifyListeners();
+      final optimized = await PdfDiagnostics.trace(
+        '单据压缩',
+        () => _optimize(repaired),
+        data: {'压缩前': repaired.length},
+      );
+      if (_disposed || revision != _revision) return;
+      var next = repaired;
+      OptimizeResult? result;
+      PdfPageSnapshot? snapshot;
+      var compressFailed = optimized == null;
+      if (optimized != null) {
+        if (optimized.bytes.length < repaired.length ||
+            repaired.length > fileLimit) {
+          try {
+            final inspected = await engine.inspect(optimized.bytes, 0);
+            if (_disposed || revision != _revision) return;
+            if (inspected.pageCount == doc.snapshot.pageCount) {
+              next = optimized.bytes;
+              result = optimized;
+              snapshot = inspected;
+            } else {
+              compressFailed = true;
+            }
+          } on Object {
+            compressFailed = true;
+          }
+        } else {
+          // 压缩后未变小且原文件已在上传限制内，保留原字节不徒增体积。
+          result = OptimizeResult(
+            repaired,
+            0,
+            repaired.length,
+            fontsSubset: optimized.fontsSubset,
+            objectsMerged: optimized.objectsMerged,
+          );
+        }
+      }
+      snapshot ??= await engine.inspect(next, 0);
       if (_disposed || revision != _revision) return;
       doc.commit(next);
       doc.page = 0;
       doc.snapshot = snapshot;
+      optimization = result;
       needsSync = false;
-      syncStatus =
-          '已应用，可保存到本地${parkedImageCount == 0 ? '' : '；$parkedImageCount 张暂存图片尚未放置'}${unmatchedImages == 0 ? '' : '；$unmatchedImages 张图片无对应页，未写入'}';
+      syncStatus = _syncSummary(
+        next.length,
+        repaired.length,
+        result,
+        compressFailed: compressFailed,
+      );
     });
   }
+
+  String _syncSummary(
+    int after,
+    int before,
+    OptimizeResult? result, {
+    required bool compressFailed,
+  }) {
+    final detail = result != null
+        ? (result.bytes.length < before
+              ? '压缩：${_formatFileSize(before)} → ${_formatFileSize(after)}（${result.label}）'
+              : '体积 ${_formatFileSize(after)}（已是最小）')
+        : '未压缩（${_formatFileSize(after)}，${compressFailed ? '文件结构无法整理' : '保持原样'}）';
+    final notes = <String>[
+      if (after > fileLimit) '超过 2MB 上传限制',
+      if (parkedImageCount > 0) '$parkedImageCount 张暂存图片尚未放置',
+      if (unmatchedImages > 0) '$unmatchedImages 张图片无对应页，未写入',
+    ];
+    return '已应用，可保存到本地 · $detail${notes.isEmpty ? '' : '；${notes.join('；')}'}';
+  }
+
+  static String _formatFileSize(int bytes) => bytes >= 1048576
+      ? '${(bytes / 1048576).toStringAsFixed(2)} MB'
+      : '${(bytes / 1024).toStringAsFixed(0)} KB';
 
   /// 左侧镜像只增加当前会话的来源页，右侧 PDF 及图片同步选择保持原意。
   Future<void> mirrorSourcePage({
@@ -814,6 +1088,7 @@ class PdfEditSession extends ChangeNotifier {
       doc.undo.clear();
       doc.redo.clear();
       doc.saved = null;
+      optimization = null;
     });
   }
 
@@ -866,11 +1141,14 @@ class PdfEditSession extends ChangeNotifier {
     engine.releaseDocuments();
     busy = false;
     source = target = previewTarget = null;
+    targetWork = null;
     deletedImages.clear();
     materials.clear();
     materialsRevision++;
     needsSync = false;
     syncStatus = null;
+    signatureAlign = null;
+    optimization = null;
     error = null;
     notifyListeners();
   }
@@ -902,6 +1180,7 @@ class PdfEditSession extends ChangeNotifier {
     engine.releaseDocuments();
     materials.clear();
     source = target = previewTarget = null;
+    targetWork = null;
     deletedImages.clear();
     super.dispose();
   }

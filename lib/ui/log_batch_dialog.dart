@@ -26,6 +26,7 @@ class LogBatchDialog extends StatefulWidget {
 class _LogBatchDialogState extends State<LogBatchDialog> {
   final pattern = TextEditingController();
   List<LogTarget> targets = [];
+  int plannedBytes = 0;
   String? error;
   bool running = false;
   int index = 0, fileDone = 0, doneBefore = 0;
@@ -43,15 +44,15 @@ class _LogBatchDialogState extends State<LogBatchDialog> {
         targets = value.trim().isEmpty
             ? []
             : matchLogFiles(widget.instances, value);
+        plannedBytes = targets.fold(0, (sum, item) => sum + item.entry.size);
         error = null;
       } on FormatException catch (e) {
         targets = [];
+        plannedBytes = 0;
         error = e.message;
       }
     });
   }
-
-  int get plannedBytes => targets.fold(0, (sum, item) => sum + item.entry.size);
 
   Future<void> start() async {
     final root = await chooseLogFolder();
@@ -159,7 +160,7 @@ class _LogBatchDialogState extends State<LogBatchDialog> {
             if (running) ...[
               const SizedBox(height: 8),
               Text(
-                '正在下载 ${index + 1} / ${targets.length}：${targets[index].instance.title} / ${targets[index].entry.name}',
+                '正在下载 ${index + 1} / ${targets.length}：${targets[index].instance.displayTitle} / ${targets[index].entry.name}',
                 style: const TextStyle(fontSize: 13),
                 overflow: TextOverflow.ellipsis,
               ),
@@ -180,12 +181,19 @@ class _LogBatchDialogState extends State<LogBatchDialog> {
             Expanded(
               child: ListView.builder(
                 itemCount: targets.length,
+                itemExtent: 56,
                 itemBuilder: (_, i) => ListTile(
                   dense: true,
                   leading: const Icon(Icons.description_outlined),
-                  title: Text(targets[i].entry.name),
+                  title: Text(
+                    targets[i].entry.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                   subtitle: Text(
-                    '${targets[i].instance.title} · ${_size(targets[i].entry.size)} · ${targets[i].entry.lastModified}',
+                    '${targets[i].instance.displayTitle} · ${_size(targets[i].entry.size)} · ${targets[i].entry.lastModified}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
               ),
