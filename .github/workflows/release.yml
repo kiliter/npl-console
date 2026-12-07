@@ -92,22 +92,22 @@ jobs:
           codesign --force --deep --sign - "$APP"
           codesign --verify --deep --strict "$APP"
 
-          mkdir -p "$RUNNER_TEMP/dmg-stage" dist
+          mkdir -p "$RUNNER_TEMP/dmg-stage" release-dist
           ditto "$APP" "$RUNNER_TEMP/dmg-stage/NPL Maintenance.app"
           ln -s /Applications "$RUNNER_TEMP/dmg-stage/Applications"
-          hdiutil create -volname 'NPL Maintenance' -srcfolder "$RUNNER_TEMP/dmg-stage" -ov -format UDZO "dist/NPL-Console-$TAG-macos-arm64.dmg"
+          hdiutil create -volname 'NPL Maintenance' -srcfolder "$RUNNER_TEMP/dmg-stage" -ov -format UDZO "release-dist/NPL-Console-$TAG-macos-arm64.dmg"
 
           pkgbuild \
             --component "$APP" \
             --install-location /Applications \
             --identifier cn.agilestar.nplMaintenance \
             --version "$VERSION" \
-            "dist/NPL-Console-$TAG-macos-arm64.pkg"
+            "release-dist/NPL-Console-$TAG-macos-arm64.pkg"
       - name: 上传 macOS 正式包
         uses: actions/upload-artifact@v4
         with:
           name: release-macos
-          path: dist/*
+          path: release-dist/*
           if-no-files-found: error
           retention-days: 1
 
@@ -141,10 +141,10 @@ jobs:
       - name: 整理 Windows 安装包与便携包
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force release-dist | Out-Null
           $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "未找到 NSIS 安装包" }
-          Copy-Item $setup.FullName "dist/NPL-Console-$env:TAG-windows-x64-setup.exe"
+          Copy-Item $setup.FullName "release-dist/NPL-Console-$env:TAG-windows-x64-setup.exe"
 
           $portableDir = "$env:RUNNER_TEMP/portable"
           New-Item -ItemType Directory -Force $portableDir | Out-Null
@@ -155,12 +155,12 @@ jobs:
           如需开始菜单快捷方式与卸载入口，请使用 NPL-Console-$env:TAG-windows-x64-setup.exe 安装器。
           源码提交：$env:GITHUB_SHA
           "@ | Set-Content "$portableDir/使用说明.txt" -Encoding utf8
-          Compress-Archive -Path "$portableDir/*" -DestinationPath "dist/NPL-Console-$env:TAG-windows-x64-portable.zip" -Force
+          Compress-Archive -Path "$portableDir/*" -DestinationPath "release-dist/NPL-Console-$env:TAG-windows-x64-portable.zip" -Force
       - name: 上传 Windows 正式包
         uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: dist/*
+          path: release-dist/*
           if-no-files-found: error
           retention-days: 1
 
@@ -183,7 +183,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
-          path: dist
+          path: release-dist
           merge-multiple: true
       - name: 发布正式 GitHub Release
         shell: bash
@@ -204,5 +204,5 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file notes.md
           fi
-          gh release upload "$TAG" dist/* --clobber
+          gh release upload "$TAG" release-dist/* --clobber
           gh release edit "$TAG" --notes-file notes.md --draft=false --latest
