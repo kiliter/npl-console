@@ -7,6 +7,7 @@ import 'jwt_signer.dart';
 import 'query_cache.dart';
 import 'key_vault.dart';
 import 'request_log_store.dart';
+import 'sign_pic_reupload.dart';
 
 /// 内存接口记录，绝不记录认证头、密钥或文件字节。
 class CallLog {
@@ -34,6 +35,9 @@ class CallLog {
     if (path.endsWith(MaintenanceController.bizDownloadEndpoint)) {
       return '全量报文下载';
     }
+    if (path.endsWith(MaintenanceController.picSaveEndpoint)) {
+      return '甩单签字图片补传';
+    }
     if (path.endsWith(MaintenanceController.logListEndpoint)) return '日志文件列表';
     if (path.endsWith(MaintenanceController.logDownloadEndpoint)) {
       return '日志文件分片下载';
@@ -56,6 +60,9 @@ class MaintenanceController extends ChangeNotifier {
   /// 由 uploadFile 独立构造 multipart 请求，且必须先完成本地备份与多级确认。
   static const obsUploadEndpoint = '/test/look';
   static const bizDownloadEndpoint = '/agapi/biz/downloadBiz';
+
+  /// 甩单签字图片补传接口（POST /cmdjs00301/agapi/pic/save），独立连接发起，不影响主界面查询状态。
+  static const picSaveEndpoint = signPicSavePath;
 
   /// 日志文件接口（npl-js LogFileController）：只读列表与 1.5MB 分片下载。
   static const logListEndpoint = '/log-file/list';
@@ -944,6 +951,110 @@ class MaintenanceController extends ChangeNotifier {
     } finally {
       elapsed.stop();
       await _persist(log, elapsed.elapsedMilliseconds, 'multipart/form-data');
+      notifyListeners();
+    }
+  }
+
+  // ---------------- 补传专用（独立连接，不影响主界面状态） ----------------
+
+  /// 从 OBS 拉取指定桶与对象名的图片字节到内存（不走缓存、不影响主界面预览状态）。
+  Future<Uint8List> downloadObsImage(
+    String bucketName,
+    String objectName, {
+    String ext8 = '0',
+  }) async {
+    final bucket = bucketName.trim();
+    final object = objectName.trim();
+    if (bucket.isEmpty || object.isEmpty) {
+      throw const FormatException('OBS 桶名与文件名不能为空');
+    }
+    _ensureCredentials();
+    final client = clientFactory();
+    try {
+      final response = await _networkRequest(
+        obsEndpoint,
+        {
+          'bucketName': bucket,
+          'objectName': object,
+          'ext8': ext8.trim().isEmpty ? '0' : ext8.trim(),
+        },
+        _generation,
+        binary: true,
+        detached: client,
+      );
+      if (response.bodyBytes.isEmpty) {
+        throw const FormatException('OBS 返回空文件');
+      }
+      if (detectType(response.bodyBytes, 'image') != 'image') {
+        throw const FormatException('OBS 返回的不是支持的图片格式，请检查桶名与文件名');
+      }
+      return response.bodyBytes;
+    } finally {
+      client.close();
+    }
+  }
+
+  /// 甩单签字图片补传（POST /agapi/pic/save）。
+  /// 独立连接调用，不改变主界面查询状态；接口记录对 picContent 脱敏省略以防撑爆日志。
+  Future<SignPicSaveResult> saveSignPicture(SignPicSaveRequest req) async {
+    req.validate();
+    _ensureCredentials();
+    final token =
+        testToken?.call() ?? signer!.token(settings.loginNo, settings.channel);
+    final uri = Uri.parse(
+      '${settings.baseUrl.replaceAll(RegExp(r'/+$'), '')}$picSaveEndpoint',
+    );
+    final log = CallLog(uri.toString(), jsonEncode(req.toLogJson()), false);
+    final elapsed = Stopwatch()..start();
+    _addLog(log);
+    notifyListeners();
+    final client = clientFactory();
+    try {
+      final request = http.Request('POST', uri)
+        ..followRedirects = false
+        ..headers.addAll({
+          'Content-Type': 'application/json',
+          'kkk': token,
+          'agAuthorization': token,
+        })
+        ..body = jsonEncode(req.toJson());
+      final response = await http.Response.fromStream(
+        await client.send(request),
+      ).timeout(const Duration(seconds: 60));
+      log.status = response.statusCode;
+      final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
+      final location =
+          (response.headers['location'] ?? response.headers['Location'] ?? '')
+              .trim();
+      log.response = location.isNotEmpty && bodyText.trim().isEmpty
+          ? 'Location: $location'
+          : (location.isNotEmpty
+                ? 'Location: $location\n\n$bodyText'
+                : bodyText);
+      final result = parseSignPicSaveResponse(
+        response.statusCode,
+        bodyText,
+        elapsed.elapsedMilliseconds,
+        headers: response.headers,
+      );
+      log.state = result.success ? '成功' : '失败';
+      error = !result.success;
+      message = result.message;
+      notifyListeners();
+      return result;
+    } catch (exception) {
+      log.state = '失败';
+      if (log.response.isEmpty) log.response = '请求未完成：$exception';
+      error = true;
+      message = _errorText(exception);
+      notifyListeners();
+      throw FormatException(
+        exception is FormatException ? exception.message : '$exception',
+      );
+    } finally {
+      client.close();
+      elapsed.stop();
+      await _persist(log, elapsed.elapsedMilliseconds, 'application/json');
       notifyListeners();
     }
   }

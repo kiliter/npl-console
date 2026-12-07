@@ -21,6 +21,7 @@ import 'work_details.dart';
 import 'logs_dialog.dart';
 import 'pdf_image_obs_upload_dialog.dart';
 import 'repair_upload_dialogs.dart';
+import 'reupload_screen.dart';
 import 'pdf_editor/pdf_editor_screen.dart';
 import 'batch_repair/batch_repair_screen.dart';
 import '../core/pdf_editor/edit_session.dart';
@@ -109,8 +110,11 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
   bool batchTab = false, batchOpened = false;
   static final batchAvailable = Platform.isMacOS || Platform.isWindows;
 
-  /// 单据修复与批量修复都是整页工具，顶栏与底部导航的处理相同。
-  bool get toolTab => editorTab || batchTab;
+  /// 补传页（甩单签字图片补传等业务补传入口）。
+  bool reuploadTab = false, reuploadOpened = false;
+
+  /// 单据修复、批量修复与补传都是整页工具，顶栏与底部导航的处理相同。
+  bool get toolTab => editorTab || batchTab || reuploadTab;
   late final Future<String?> _appVersion = readAppVersion().then<String?>(
     (v) => v,
     onError: (_, _) => null,
@@ -152,6 +156,7 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
     session: editorSession,
   );
   late final Widget batchScreen = BatchRepairScreen(controller: c);
+  late final Widget reuploadScreen = ReuploadScreen(controller: c);
 
   /// 工单的小写 JSON 文本，用于结果筛选；工单记录查询后不再修改，可安全缓存。
   static final _searchTexts = Expando<String>('workSearchText');
@@ -480,7 +485,10 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
                     horizontal: mobile ? 10 : 20,
                     vertical: 5,
                   ),
-                  child: Row(children: [modeSwitch()]),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(children: [modeSwitch()]),
+                  ),
                 ),
               // 状态行移动端独立成行；桌面端已并入顶栏，仅保留查询进度条。
               if (mobile && !toolTab) status(),
@@ -496,7 +504,9 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
                 ),
               Expanded(
                 child: IndexedStack(
-                  index: batchTab
+                  index: reuploadTab
+                      ? 3
+                      : batchTab
                       ? 2
                       : editorTab
                       ? 1
@@ -515,6 +525,10 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
                     TickerMode(
                       enabled: batchTab,
                       child: batchOpened ? batchScreen : const SizedBox(),
+                    ),
+                    TickerMode(
+                      enabled: reuploadTab,
+                      child: reuploadOpened ? reuploadScreen : const SizedBox(),
                     ),
                   ],
                 ),
@@ -542,13 +556,23 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
           const SizedBox(width: 2),
           tab('批量修复', 2, Icons.auto_fix_high),
         ],
+        const SizedBox(width: 2),
+        tab('补传', 3, Icons.cloud_upload_outlined),
       ],
     ),
   );
 
   Widget tab(String label, int mode, IconData icon) {
     final editor = mode == 1;
-    final active = (batchTab ? 2 : editorTab ? 1 : 0) == mode;
+    final active =
+        (reuploadTab
+            ? 3
+            : batchTab
+            ? 2
+            : editorTab
+            ? 1
+            : 0) ==
+        mode;
     return Material(
       color: active ? Colors.white : Colors.transparent,
       borderRadius: BorderRadius.circular(7),
@@ -556,7 +580,12 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
       shadowColor: const Color(0x260f1e36),
       child: InkWell(
         key: ValueKey(
-          ['work-query-tab', 'online-editor-tab', 'batch-repair-tab'][mode],
+          [
+            'work-query-tab',
+            'online-editor-tab',
+            'batch-repair-tab',
+            'reupload-tab',
+          ][mode],
         ),
         borderRadius: BorderRadius.circular(7),
         onTap: () => setState(() {
@@ -564,6 +593,8 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
           editorOpened |= editor;
           batchTab = mode == 2;
           batchOpened |= batchTab;
+          reuploadTab = mode == 3;
+          reuploadOpened |= reuploadTab;
         }),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
@@ -618,7 +649,8 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
         if (mobile)
           IconButton(
             tooltip: '返回工单查询',
-            onPressed: () => setState(() => editorTab = batchTab = false),
+            onPressed: () =>
+                setState(() => editorTab = batchTab = reuploadTab = false),
             icon: const Icon(Icons.arrow_back_ios_new, size: 19),
           )
         else
@@ -632,10 +664,10 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
           ),
         const SizedBox(width: 10),
         if (mobile)
-          const Expanded(
+          Expanded(
             child: Text(
-              '单据图片修复',
-              style: TextStyle(
+              reuploadTab ? '补传' : '单据图片修复',
+              style: const TextStyle(
                 fontSize: 17,
                 fontWeight: FontWeight.w700,
                 color: ink,
@@ -1162,6 +1194,7 @@ class _MaintenanceScreenState extends State<MaintenanceScreen> {
       editorTab = true;
       editorOpened = true;
       batchTab = false;
+      reuploadTab = false;
       repairPicked.clear();
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
