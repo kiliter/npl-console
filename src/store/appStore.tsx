@@ -1,0 +1,447 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import type {
+  BatchRunSummary,
+  BootstrapPayload,
+  ConnectionSettings,
+  EnvironmentConfig,
+  KeyStatus,
+  MigrationReport,
+  NavId,
+  QueryHistoryEntry,
+  ReuploadHistoryEntry,
+  ThemeId,
+} from '../types/ipc';
+import {
+  bootstrapApp,
+  createBrowserFallbackBootstrap,
+  extractErrorMessage,
+  isTauriRuntime,
+  listBatchRuns,
+  listQueryHistory,
+  listReuploadHistory,
+  saveSettings,
+  selectEnvironment,
+} from '../lib/ipc';
+import {
+  InspectorAndToastProvider,
+  useInspectorActions,
+  useToastActions,
+  type ToastState,
+} from './inspectorStore';
+
+export type { ToastState };
+export {
+  useInspectorActions,
+  useInspectorStore,
+  useToastActions,
+  useToastState,
+} from './inspectorStore';
+
+export type EnvRiskLevel = 'prod' | 'gray' | 'test';
+
+export interface EditorSeedPair {
+  oldCaseNo: string;
+  newCaseNo: string;
+}
+
+export interface ReuploadPreset {
+  region?: string;
+  picSeq?: string;
+  crmId?: string;
+}
+
+export interface AppStoreContextValue {
+  // 低频业务与全局导航状态（不再包含高频 apiLogs / inspectorOpen / toast，避免触发全树重渲染）
+  bootstrap: BootstrapPayload;
+  loading: boolean;
+  isDesktop: boolean;
+  nav: NavId;
+  railCollapsed: boolean;
+  settingsOpen: boolean;
+  cmdPaletteOpen: boolean;
+  editorSeedPair: EditorSeedPair | null;
+  reuploadPreset: ReuploadPreset | null;
+  repairDirty: boolean;
+
+  // 便捷派生只读字段
+  settings: ConnectionSettings;
+  currentEnv: EnvironmentConfig;
+  envLevel: EnvRiskLevel;
+  theme: ThemeId;
+  keyStatus: KeyStatus;
+  migration: MigrationReport;
+  queryHistory: QueryHistoryEntry[];
+  reuploadHistory: ReuploadHistoryEntry[];
+  batchRuns: BatchRunSummary[];
+
+  // 稳定引用动作方法（调用 refreshLogs / showToast / toggleInspector 不触发消费 useAppStore 的业务页重渲染）
+  reloadBootstrap: () => Promise<void>;
+  refreshLogs: () => Promise<void>;
+  clearLogs: () => Promise<void>;
+  refreshReuploadHistory: () => Promise<void>;
+  refreshBatchRuns: () => Promise<void>;
+  refreshQueryHistory: () => Promise<void>;
+  updateKeyStatus: (next: KeyStatus) => void;
+  saveConnectionSettings: (next: ConnectionSettings) => Promise<ConnectionSettings>;
+  switchEnvironment: (index: number) => Promise<ConnectionSettings>;
+  showToast: (msg: string, isError?: boolean) => void;
+  dismissToast: () => void;
+  setNav: (id: NavId) => void;
+  setTheme: (t: ThemeId) => Promise<void>;
+  setRailCollapsed: (v: boolean) => void;
+  toggleRail: () => void;
+  setInspectorOpen: (v: boolean) => void;
+  toggleInspector: () => void;
+  openSettings: () => void;
+  closeSettings: () => void;
+  openCmdPalette: () => void;
+  closeCmdPalette: () => void;
+  sendToEditor: (oldCaseNo: string, newCaseNo: string) => void;
+  clearEditorSeedPair: () => void;
+  sendToReupload: (preset: ReuploadPreset) => void;
+  clearReuploadPreset: () => void;
+  setRepairDirty: (dirty: boolean) => void;
+}
+
+const VALID_THEMES: ThemeId[] = ['crystal-aurora', 'glacier-mint', 'swiss-archival'];
+
+export function inferEnvRiskLevel(env: EnvironmentConfig | undefined): EnvRiskLevel {
+  const text = `${env?.name ?? ''} ${env?.baseUrl ?? ''}`.toLowerCase();
+  if (
+    text.includes('测试') ||
+    text.includes('test') ||
+    text.includes('dev') ||
+    text.includes('联调') ||
+    text.includes('sit') ||
+    text.includes('uat')
+  ) {
+    return 'test';
+  }
+  if (
+    text.includes('灰度') ||
+    text.includes('gray') ||
+    text.includes('grey') ||
+    text.includes('预发') ||
+    text.includes('stage')
+  ) {
+    return 'gray';
+  }
+  return 'prod';
+}
+
+const AppStoreContext = createContext<AppStoreContextValue | null>(null);
+
+const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { showToast, dismissToast } = useToastActions();
+  const {
+    refreshLogs,
+    clearLogs,
+    setInspectorOpen,
+    toggleInspector,
+    seedApiLogs,
+  } = useInspectorActions();
+
+  const [bootstrap, setBootstrap] = useState<BootstrapPayload>(() =>
+    createBrowserFallbackBootstrap(),
+  );
+  const [loading, setLoading] = useState<boolean>(true);
+  const [nav, setNavState] = useState<NavId>('work');
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [cmdPaletteOpen, setCmdPaletteOpen] = useState<boolean>(false);
+  const [editorSeedPair, setEditorSeedPair] = useState<EditorSeedPair | null>(null);
+  const [reuploadPreset, setReuploadPreset] = useState<ReuploadPreset | null>(null);
+  const [repairDirty, setRepairDirty] = useState<boolean>(false);
+
+  const isDesktop = isTauriRuntime();
+  const settingsRef = useRef<ConnectionSettings>(bootstrap.settings);
+  settingsRef.current = bootstrap.settings;
+
+  const reloadBootstrap = useCallback(async () => {
+    setLoading(true);
+    try {
+      const payload = await bootstrapApp();
+      const safeTheme = VALID_THEMES.includes(payload.settings.theme)
+        ? payload.settings.theme
+        : 'crystal-aurora';
+      seedApiLogs(payload.apiLogs);
+      setBootstrap({
+        ...payload,
+        apiLogs: [],
+        settings: {
+          ...payload.settings,
+          theme: safeTheme,
+        },
+      });
+    } catch (err) {
+      showToast(`初始化加载失败：${extractErrorMessage(err)}`, true);
+    } finally {
+      setLoading(false);
+    }
+  }, [seedApiLogs, showToast]);
+
+  useEffect(() => {
+    void reloadBootstrap();
+  }, [reloadBootstrap]);
+
+  const settings = bootstrap.settings;
+  const currentEnv: EnvironmentConfig = useMemo(() => {
+    const envs = settings.environments;
+    if (!envs.length) {
+      return { name: '未配置环境', baseUrl: '', webBaseUrl: '' };
+    }
+    const idx = Math.max(0, Math.min(settings.active, envs.length - 1));
+    return envs[idx];
+  }, [settings]);
+
+  const envLevel = useMemo(() => inferEnvRiskLevel(currentEnv), [currentEnv]);
+  const theme: ThemeId = VALID_THEMES.includes(settings.theme)
+    ? settings.theme
+    : 'crystal-aurora';
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    document.body.setAttribute('data-env', envLevel);
+  }, [envLevel]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdPaletteOpen((prev) => !prev);
+      } else if (e.key === 'Escape') {
+        setCmdPaletteOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const refreshReuploadHistory = useCallback(async () => {
+    try {
+      const rows = await listReuploadHistory(100);
+      setBootstrap((prev) => ({ ...prev, reuploadHistory: rows }));
+    } catch (err) {
+      showToast(`刷新补传流水失败：${extractErrorMessage(err)}`, true);
+    }
+  }, [showToast]);
+
+  const refreshBatchRuns = useCallback(async () => {
+    try {
+      const runs = await listBatchRuns(50);
+      setBootstrap((prev) => ({ ...prev, batchRuns: runs }));
+    } catch (err) {
+      showToast(`刷新批量修复批次失败：${extractErrorMessage(err)}`, true);
+    }
+  }, [showToast]);
+
+  const refreshQueryHistory = useCallback(async () => {
+    try {
+      const rows = await listQueryHistory(30);
+      setBootstrap((prev) => ({ ...prev, queryHistory: rows }));
+    } catch (err) {
+      showToast(`刷新查询历史失败：${extractErrorMessage(err)}`, true);
+    }
+  }, [showToast]);
+
+  const updateKeyStatus = useCallback((next: KeyStatus) => {
+    setBootstrap((prev) => ({ ...prev, keyStatus: next }));
+  }, []);
+
+  const saveConnectionSettings = useCallback(
+    async (next: ConnectionSettings): Promise<ConnectionSettings> => {
+      const saved = await saveSettings(next);
+      setBootstrap((prev) => ({ ...prev, settings: saved }));
+      return saved;
+    },
+    [],
+  );
+
+  const switchEnvironment = useCallback(
+    async (index: number): Promise<ConnectionSettings> => {
+      if (!isDesktop) {
+        const next: ConnectionSettings = {
+          ...settingsRef.current,
+          active: index,
+        };
+        setBootstrap((prev) => ({ ...prev, settings: next }));
+        const targetEnv = next.environments[index];
+        showToast(`已切换至「${targetEnv?.name ?? '目标环境'}」`);
+        return next;
+      }
+      const saved = await selectEnvironment(index);
+      setBootstrap((prev) => ({ ...prev, settings: saved }));
+      const targetEnv = saved.environments[saved.active];
+      showToast(`已切换至「${targetEnv?.name ?? '目标环境'}」`);
+      return saved;
+    },
+    [isDesktop, showToast],
+  );
+
+  const setTheme = useCallback(
+    async (t: ThemeId) => {
+      if (!VALID_THEMES.includes(t)) return;
+      document.documentElement.setAttribute('data-theme', t);
+      const nextSettings: ConnectionSettings = {
+        ...settingsRef.current,
+        theme: t,
+      };
+      setBootstrap((prev) => ({ ...prev, settings: nextSettings }));
+      if (isDesktop) {
+        try {
+          const saved = await saveSettings(nextSettings);
+          setBootstrap((prev) => ({ ...prev, settings: saved }));
+        } catch {
+          // 主题已即时应用
+        }
+      }
+    },
+    [isDesktop],
+  );
+
+  const setNav = useCallback((id: NavId) => setNavState(id), []);
+  const toggleRail = useCallback(() => setRailCollapsed((prev) => !prev), []);
+  const openSettings = useCallback(() => setSettingsOpen(true), []);
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const openCmdPalette = useCallback(() => setCmdPaletteOpen(true), []);
+  const closeCmdPalette = useCallback(() => setCmdPaletteOpen(false), []);
+
+  const sendToEditor = useCallback(
+    (oldCaseNo: string, newCaseNo: string) => {
+      setEditorSeedPair({ oldCaseNo, newCaseNo });
+      setNavState('editor');
+      showToast(`已载入双单据修复：老单 ${oldCaseNo} → 新单 ${newCaseNo}`);
+    },
+    [showToast],
+  );
+
+  const clearEditorSeedPair = useCallback(() => setEditorSeedPair(null), []);
+
+  const sendToReupload = useCallback(
+    (preset: ReuploadPreset) => {
+      setReuploadPreset(preset);
+      setNavState('reupload');
+      showToast('已携带工单参数跳转至业务补传中心');
+    },
+    [showToast],
+  );
+
+  const clearReuploadPreset = useCallback(() => setReuploadPreset(null), []);
+
+  const value = useMemo<AppStoreContextValue>(
+    () => ({
+      bootstrap,
+      loading,
+      isDesktop,
+      nav,
+      railCollapsed,
+      settingsOpen,
+      cmdPaletteOpen,
+      editorSeedPair,
+      reuploadPreset,
+      repairDirty,
+      settings,
+      currentEnv,
+      envLevel,
+      theme,
+      keyStatus: bootstrap.keyStatus,
+      migration: bootstrap.migration,
+      queryHistory: bootstrap.queryHistory,
+      reuploadHistory: bootstrap.reuploadHistory,
+      batchRuns: bootstrap.batchRuns,
+      reloadBootstrap,
+      refreshLogs,
+      clearLogs,
+      refreshReuploadHistory,
+      refreshBatchRuns,
+      refreshQueryHistory,
+      updateKeyStatus,
+      saveConnectionSettings,
+      switchEnvironment,
+      showToast,
+      dismissToast,
+      setNav,
+      setTheme,
+      setRailCollapsed,
+      toggleRail,
+      setInspectorOpen,
+      toggleInspector,
+      openSettings,
+      closeSettings,
+      openCmdPalette,
+      closeCmdPalette,
+      sendToEditor,
+      clearEditorSeedPair,
+      sendToReupload,
+      clearReuploadPreset,
+      setRepairDirty,
+    }),
+    [
+      bootstrap,
+      loading,
+      isDesktop,
+      nav,
+      railCollapsed,
+      settingsOpen,
+      cmdPaletteOpen,
+      editorSeedPair,
+      reuploadPreset,
+      repairDirty,
+      settings,
+      currentEnv,
+      envLevel,
+      theme,
+      reloadBootstrap,
+      refreshLogs,
+      clearLogs,
+      refreshReuploadHistory,
+      refreshBatchRuns,
+      refreshQueryHistory,
+      updateKeyStatus,
+      saveConnectionSettings,
+      switchEnvironment,
+      showToast,
+      dismissToast,
+      setNav,
+      setTheme,
+      toggleRail,
+      setInspectorOpen,
+      toggleInspector,
+      openSettings,
+      closeSettings,
+      openCmdPalette,
+      closeCmdPalette,
+      sendToEditor,
+      clearEditorSeedPair,
+      sendToReupload,
+      clearReuploadPreset,
+    ],
+  );
+
+  return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;
+};
+
+export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => (
+  <InspectorAndToastProvider>
+    <AppStoreInnerProvider>{children}</AppStoreInnerProvider>
+  </InspectorAndToastProvider>
+);
+
+export function useAppStore(): AppStoreContextValue {
+  const ctx = useContext(AppStoreContext);
+  if (!ctx) {
+    throw new Error('useAppStore 必须在 AppStoreProvider 内部使用');
+  }
+  return ctx;
+}

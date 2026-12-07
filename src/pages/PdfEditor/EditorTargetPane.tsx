@@ -1,0 +1,420 @@
+import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import { Button, Card, Tag, Tooltip, Typography } from 'antd';
+import {
+  ChevronLeft,
+  ChevronRight,
+  CopyPlus,
+  FileUp,
+  Layers,
+  RotateCw,
+} from 'lucide-react';
+import type { PdfAnalyzedPage, PdfDetectedImage, PlacedOverlay } from '../../lib/pdfEngine';
+import {
+  PdfThumbnailRail,
+  computeFitWidthScale,
+  type PdfThumbnailRailHandle,
+} from '../../components/Pdf';
+import { EditorTargetPageItem } from './EditorTargetPageItem';
+import type {
+  EditorErasedRegion,
+  LoadedPdfDoc,
+  SelectedTargetNativeImg,
+  SharedMaterial,
+} from './types';
+
+const EMPTY_OVERLAYS: PlacedOverlay[] = [];
+const EMPTY_ERASED: EditorErasedRegion[] = [];
+
+export interface EditorTargetPaneProps {
+  newDoc: LoadedPdfDoc | null;
+  workingTargetBytes: Uint8Array | null;
+  workingTargetPages: PdfAnalyzedPage[];
+  workingTargetToken: number;
+  newPage: number; // 1-based
+  zoomPercent: number;
+  fitInnerWidth: number;
+  isDirty: boolean;
+  displayedOverlays: PlacedOverlay[];
+  erasedRegions: EditorErasedRegion[];
+  assets: SharedMaterial[];
+  selectedOverlayId: string | null;
+  selectedTargetNativeImg: SelectedTargetNativeImg | null;
+  newColBodyRef: React.RefObject<HTMLDivElement | null>;
+  newThumbRailRef: React.RefObject<PdfThumbnailRailHandle | null>;
+  newPageWrapperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
+  newPaperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
+  onColumnScroll: () => void;
+  onThumbScroll: (ratio: number) => void;
+  onSelectPage: (pageNumber: number) => void; // 1-based
+  onImportLocalPdf: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onRotatePage: (pageIndex: number) => void;
+  onDuplicatePage: (pageIndex: number) => void;
+  onSelectOverlay: (overlayId: string | null, assetId?: string | null) => void;
+  onSelectTargetNativeImg: (sel: SelectedTargetNativeImg | null) => void;
+  onStartOverlayDrag: (
+    e: React.PointerEvent,
+    overlay: PlacedOverlay,
+    mode: 'move' | 'resize',
+  ) => void;
+  onInspectOverlay: (overlay: PlacedOverlay) => void;
+  onFlipOverlayHorizontal: (overlayId: string) => void;
+  onDuplicateOverlay: (overlayId: string) => void;
+  onToggleOverlayWhiteBg: (overlay: PlacedOverlay) => void;
+  onDeleteOverlay: (overlayId: string) => void;
+  onInspectTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
+  onCopyTargetImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
+  onExtractTargetImageToShared: (pageIndex: number, image: PdfDetectedImage) => void;
+  onDeleteTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
+  onRestoreErasedRegion: (regionId: string) => void;
+  onCopyCaseNo: (caseNo: string) => void;
+  onPageRendered: () => void;
+  onWheelZoom: (deltaY: number) => void;
+}
+
+export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
+  ({
+    newDoc,
+    workingTargetBytes,
+    workingTargetPages,
+    workingTargetToken,
+    newPage,
+    zoomPercent,
+    fitInnerWidth,
+    isDirty,
+    displayedOverlays,
+    erasedRegions,
+    assets,
+    selectedOverlayId,
+    selectedTargetNativeImg,
+    newColBodyRef,
+    newThumbRailRef,
+    newPageWrapperRefs,
+    newPaperRefs,
+    onColumnScroll,
+    onThumbScroll,
+    onSelectPage,
+    onImportLocalPdf,
+    onRotatePage,
+    onDuplicatePage,
+    onSelectOverlay,
+    onSelectTargetNativeImg,
+    onStartOverlayDrag,
+    onInspectOverlay,
+    onFlipOverlayHorizontal,
+    onDuplicateOverlay,
+    onToggleOverlayWhiteBg,
+    onDeleteOverlay,
+    onInspectTargetImage,
+    onCopyTargetImageBase64,
+    onExtractTargetImageToShared,
+    onDeleteTargetImage,
+    onRestoreErasedRegion,
+    onCopyCaseNo,
+    onPageRendered,
+    onWheelZoom,
+  }) => {
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+    useEffect(() => {
+      const el = newColBodyRef.current;
+      if (!el) return;
+      const handleWheel = (e: WheelEvent) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        onWheelZoom(e.deltaY);
+      };
+      el.addEventListener('wheel', handleWheel, { passive: false });
+      return () => el.removeEventListener('wheel', handleWheel);
+    }, [newColBodyRef, onWheelZoom]);
+
+    const overlayCounts = useMemo<Record<number, number>>(() => {
+      const map: Record<number, number> = {};
+      for (const ov of displayedOverlays) {
+        map[ov.pageIndex] = (map[ov.pageIndex] ?? 0) + 1;
+      }
+      return map;
+    }, [displayedOverlays]);
+
+    const assetMap = useMemo(() => {
+      const map = new Map<string, SharedMaterial>();
+      for (const a of assets) map.set(a.id, a);
+      return map;
+    }, [assets]);
+
+    const paddedSet = useMemo(
+      () => new Set<number>(newDoc?.paddedPageIndices ?? []),
+      [newDoc?.paddedPageIndices],
+    );
+
+    // 按页预分组叠加层与擦除区，防止 .filter() 生成新引用击穿 EditorTargetPageItem 的 React.memo
+    const overlaysByPage = useMemo(() => {
+      const map = new Map<number, PlacedOverlay[]>();
+      for (const ov of displayedOverlays) {
+        const list = map.get(ov.pageIndex);
+        if (list) list.push(ov);
+        else map.set(ov.pageIndex, [ov]);
+      }
+      return map;
+    }, [displayedOverlays]);
+
+    const erasedByPage = useMemo(() => {
+      const map = new Map<number, EditorErasedRegion[]>();
+      for (const r of erasedRegions) {
+        const list = map.get(r.pageIndex);
+        if (list) list.push(r);
+        else map.set(r.pageIndex, [r]);
+      }
+      return map;
+    }, [erasedRegions]);
+
+    const setWrapperRef = useCallback(
+      (pageIndex: number, el: HTMLDivElement | null) => {
+        if (el) newPageWrapperRefs.current.set(pageIndex, el);
+        else newPageWrapperRefs.current.delete(pageIndex);
+      },
+      [newPageWrapperRefs],
+    );
+
+    const setPaperRef = useCallback(
+      (pageIndex: number, el: HTMLDivElement | null) => {
+        if (el) newPaperRefs.current.set(pageIndex, el);
+        else newPaperRefs.current.delete(pageIndex);
+      },
+      [newPaperRefs],
+    );
+
+    const scale = zoomPercent / 100;
+    const totalPages = workingTargetPages.length || newDoc?.meta.pageCount || 1;
+
+    return (
+      <div className="repair-col">
+        {/* 严格单行防遮挡栏头（不折行、单据号可点击复制） */}
+        <div
+          className="repair-col-hd"
+          style={{ flexWrap: 'nowrap', minWidth: 0, gap: 6, overflow: 'hidden', padding: '0 10px' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
+            <Tag
+              color={isDirty ? 'warning' : 'success'}
+              style={{ margin: 0, fontWeight: 800, fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
+              新单
+            </Tag>
+            {newDoc ? (
+              <>
+                <Tooltip title={`点击复制单据号：${newDoc.caseNo}${isDirty ? '（有未保存修改）' : ''}`}>
+                  <Tag
+                    color={isDirty ? 'warning' : 'success'}
+                    className="mono"
+                    onClick={() => onCopyCaseNo(newDoc.caseNo)}
+                    style={{
+                      margin: 0,
+                      maxWidth: 132,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {newDoc.caseNo}
+                  </Tag>
+                </Tooltip>
+                {(newDoc.alignedAddedPages ?? 0) > 0 && (
+                  <Tooltip title={`签字页已自动补齐 ${newDoc.alignedAddedPages} 页`}>
+                    <Tag
+                      color="warning"
+                      style={{ margin: 0, fontSize: 10.5, flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
+                      补+{newDoc.alignedAddedPages}
+                    </Tag>
+                  </Tooltip>
+                )}
+                {displayedOverlays.length > 0 && (
+                  <Tag
+                    color="success"
+                    className="mono"
+                    style={{ margin: 0, fontSize: 10, flexShrink: 0, whiteSpace: 'nowrap' }}
+                  >
+                    补{displayedOverlays.length}
+                  </Tag>
+                )}
+                {erasedRegions.length > 0 && (
+                  <Tag
+                    color="error"
+                    className="mono"
+                    style={{ margin: 0, fontSize: 10, flexShrink: 0, whiteSpace: 'nowrap' }}
+                  >
+                    删{erasedRegions.length}
+                  </Tag>
+                )}
+              </>
+            ) : (
+              <span style={{ fontSize: 11.5, color: 'var(--muted)', whiteSpace: 'nowrap' }}>未载入</span>
+            )}
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 3,
+              flexShrink: 0,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {newDoc ? (
+              <>
+                <Tooltip title={`顺时针旋转第 ${newPage} 页 90°`}>
+                  <Button
+                    size="small"
+                    icon={<RotateCw size={12} />}
+                    onClick={() => onRotatePage(newPage - 1)}
+                  />
+                </Tooltip>
+                <Tooltip title={`复制第 ${newPage} 页`}>
+                  <Button
+                    size="small"
+                    icon={<CopyPlus size={12} />}
+                    onClick={() => onDuplicatePage(newPage - 1)}
+                  />
+                </Tooltip>
+                <Button
+                  size="small"
+                  disabled={newPage <= 1}
+                  icon={<ChevronLeft size={12} />}
+                  onClick={() => onSelectPage(Math.max(1, newPage - 1))}
+                />
+                <Tag className="mono" style={{ margin: 0, paddingInline: 5, fontSize: 11 }}>
+                  {newPage}/{totalPages}
+                </Tag>
+                <Button
+                  size="small"
+                  disabled={newPage >= totalPages}
+                  icon={<ChevronRight size={12} />}
+                  onClick={() => onSelectPage(Math.min(totalPages, newPage + 1))}
+                />
+              </>
+            ) : null}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/pdf"
+              style={{ display: 'none' }}
+              onChange={onImportLocalPdf}
+            />
+            <Tooltip title="从本地导入目标新单据 PDF">
+              <Button
+                size="small"
+                icon={<FileUp size={12} />}
+                style={{ paddingInline: 6, fontSize: 11 }}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                本地
+              </Button>
+            </Tooltip>
+          </div>
+        </div>
+
+        {newDoc && workingTargetBytes && workingTargetPages.length > 0 && (
+          <PdfThumbnailRail
+            ref={newThumbRailRef}
+            bytes={workingTargetBytes}
+            pages={workingTargetPages}
+            activePageIndex={newPage - 1}
+            orientation="horizontal"
+            autoScrollActive={false}
+            docToken={workingTargetToken}
+            badgeCounts={overlayCounts}
+            badgeColor="#059669"
+            paddedPageIndices={newDoc.paddedPageIndices}
+            onSelectPage={(pageIdx) => onSelectPage(pageIdx + 1)}
+            onScroll={(ratio) => onThumbScroll(ratio)}
+          />
+        )}
+
+        <div
+          className="repair-col-body"
+          ref={newColBodyRef}
+          onScroll={onColumnScroll}
+          style={{ gap: 14, padding: 14, paddingBottom: 32, alignItems: 'flex-start' }}
+        >
+          {newDoc && workingTargetBytes && workingTargetPages.length > 0 ? (
+            workingTargetPages.map((page) => {
+              const pageZoomScale =
+                computeFitWidthScale(fitInnerWidth, page.widthPt, 0.35, 1.8) * scale;
+              return (
+                <EditorTargetPageItem
+                  key={`${workingTargetToken}-${page.pageIndex}`}
+                  pdfBytes={workingTargetBytes}
+                  docToken={workingTargetToken}
+                  page={page}
+                  totalPages={totalPages}
+                  activePage={newPage}
+                  zoomScale={pageZoomScale}
+                  isPadded={paddedSet.has(page.pageIndex)}
+                  pageOverlays={overlaysByPage.get(page.pageIndex) ?? EMPTY_OVERLAYS}
+                  pageErasedRegions={erasedByPage.get(page.pageIndex) ?? EMPTY_ERASED}
+                  assetMap={assetMap}
+                  selectedOverlayId={selectedOverlayId}
+                  selectedTargetNativeImg={selectedTargetNativeImg}
+                  scrollRootRef={newColBodyRef}
+                  setWrapperRef={setWrapperRef}
+                  setPaperRef={setPaperRef}
+                  onRotatePage={onRotatePage}
+                  onDuplicatePage={onDuplicatePage}
+                  onSelectOverlay={onSelectOverlay}
+                  onSelectTargetNativeImg={onSelectTargetNativeImg}
+                  onStartOverlayDrag={onStartOverlayDrag}
+                  onInspectOverlay={onInspectOverlay}
+                  onFlipOverlayHorizontal={onFlipOverlayHorizontal}
+                  onDuplicateOverlay={onDuplicateOverlay}
+                  onToggleOverlayWhiteBg={onToggleOverlayWhiteBg}
+                  onDeleteOverlay={onDeleteOverlay}
+                  onInspectTargetImage={onInspectTargetImage}
+                  onCopyTargetImageBase64={onCopyTargetImageBase64}
+                  onExtractTargetImageToShared={onExtractTargetImageToShared}
+                  onDeleteTargetImage={onDeleteTargetImage}
+                  onRestoreErasedRegion={onRestoreErasedRegion}
+                  onPageRendered={onPageRendered}
+                />
+              );
+            })
+          ) : (
+            <Card
+              className="v4-card"
+              style={{ maxWidth: 320, margin: '44px auto 0', textAlign: 'center' }}
+              styles={{
+                body: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 22,
+                },
+              }}
+            >
+              <div className="tc-ico">
+                <Layers size={18} />
+              </div>
+              <div style={{ fontWeight: 800, fontSize: 13.5 }}>载入目标新单据 PDF</div>
+              <Typography.Text type="secondary" style={{ fontSize: 11.5, lineHeight: 1.55 }}>
+                支持签字页自动对齐、双栏全轴同步滚动、补入图拖拽缩放/右键菜单及任意图片放大查 Base64。
+              </Typography.Text>
+              <Button
+                type="primary"
+                size="small"
+                icon={<FileUp size={13} />}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                导入本地新单 PDF
+              </Button>
+            </Card>
+          )}
+        </div>
+      </div>
+    );
+  },
+);
+
+EditorTargetPane.displayName = 'EditorTargetPane';

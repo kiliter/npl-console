@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="crystal-aurora" data-density="standard">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>无纸化维护中心 · NPL Workbench v4.0 高保真 1:1 交互重构原型</title>
+  <link rel="icon" href="app-icon.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body data-viewport="desktop" data-env="prod">
+  <!-- 背景极光与精密点阵层 -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb orb-1"></div>
+    <div class="ambient-orb orb-2"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <div class="studio-shell">
+    <!-- 顶部 v4 视觉实验室控制条（快捷键 \ 一键隐藏进入 100% 纯净窗口） -->
+    <header class="studio-bar" id="studio-bar">
+      <div class="studio-group">
+        <span class="studio-badge">v4 重构实验室</span>
+        <div class="studio-seg" role="group" aria-label="视觉主题">
+          <button class="seg-btn active" data-theme-set="crystal-aurora">晶透极光 · Aurora Light</button>
+          <button class="seg-btn" data-theme-set="glacier-mint">冰川青釉 · Glacier</button>
+          <button class="seg-btn" data-theme-set="swiss-archival">瑞士朱印 · Archival</button>
+        </div>
+      </div>
+
+      <div class="studio-scenes" aria-label="1:1 真实场景直达">
+        <button class="scene-chip active" data-scene="details">① 工单详情</button>
+        <button class="scene-chip" data-scene="pdf">② PDF & 选图补传OBS</button>
+        <button class="scene-chip" data-scene="message">③ 报文递归解析</button>
+        <button class="scene-chip" data-scene="gallery">④ 签字与影像</button>
+        <button class="scene-chip" data-scene="editor">⑤ 单据修复(流光连线)</button>
+        <button class="scene-chip" data-scene="batch">⑥ 批量修复</button>
+        <button class="scene-chip" data-scene="reupload">⑦ 甩单签字补传</button>
+        <button class="scene-chip" data-scene="tables">⑧ 五表 & SM4解密</button>
+        <button class="scene-chip" data-scene="logs">⑨ 双中心日志</button>
+      </div>
+
+      <div class="studio-group">
+        <div class="studio-seg" role="group" aria-label="预览视口">
+          <button class="seg-btn active" data-viewport-set="desktop">桌面</button>
+          <button class="seg-btn" data-viewport-set="dual">双端</button>
+          <button class="seg-btn" data-viewport-set="mobile">手机</button>
+        </div>
+        <button class="scene-chip" data-action="collapse-studio" title="收起顶部实验条，按 \ 随时唤回">纯净模式 ▴</button>
+      </div>
+    </header>
+
+    <!-- 主舞台 -->
+    <div class="stage-wrap">
+      <div class="primary-stage" id="app"></div>
+      <aside class="dual-phone-stage" aria-label="手机端实时对照">
+        <div class="phone-bezel">
+          <div class="phone-notch"></div>
+          <iframe id="dual-iframe" title="手机端高保真预览"></iframe>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- 纯净模式唤回胶囊 -->
+  <button class="studio-fab" data-action="expand-studio" title="展开 v4 视觉实验室 (快捷键 \)">
+    <span class="fab-dot"></span> v4 视觉与场景实验室
+  </button>
+
+  <!-- 全局弹层与轻提示 -->
+  <div id="overlay"></div>
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

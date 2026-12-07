@@ -1,0 +1,443 @@
+import React, { useMemo, useState } from 'react';
+import { Button, Space, Tag, Tooltip } from 'antd';
+import { Copy, Image as ImageIcon, X, ZoomIn } from 'lucide-react';
+import {
+  PDF_PAGE_KIND_META,
+  type CropRectNormalized,
+  type PdfAnalyzedPage,
+  type PdfDetectedImage,
+} from '../../lib/pdfEngine';
+import { PdfPageCanvas } from '../../components/Pdf';
+import type { CropDraftState, SharedMaterial } from './types';
+
+export interface EditorSourcePageItemProps {
+  pdfBytes: Uint8Array;
+  docToken: number;
+  page: PdfAnalyzedPage;
+  totalPages: number;
+  activePage: number; // 1-based
+  zoomScale: number;
+  isPadded: boolean;
+  manualCropMode: boolean;
+  extracting: boolean;
+  pageAnchors: SharedMaterial[];
+  activeAssetId: string | null;
+  selectedIndexMap: Map<string, number>;
+  selectedCount: number;
+  pageDraft: CropDraftState | null;
+  scrollRootRef: React.RefObject<HTMLDivElement | null>;
+  setWrapperRef: (pageIndex: number, el: HTMLDivElement | null) => void;
+  setPaperRef: (pageIndex: number, el: HTMLDivElement | null) => void;
+  onPointerDown: (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => void;
+  onPointerMove: (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => void;
+  onPointerUp: (pageIndex: number) => void;
+  onClickSourceImage: (pageIndex: number, image: PdfDetectedImage, multiKey: boolean) => void;
+  onClearSelection: () => void;
+  onExtractSingleImage: (
+    pageIndex: number,
+    rect: CropRectNormalized,
+    label: string,
+    options: { removeWhiteBg: boolean; autoInsert: boolean; sourceKey?: string },
+  ) => void;
+  onInspectSourceImage: (pageIndex: number, image: PdfDetectedImage) => void;
+  onCopySourceImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
+  onSelectActiveAsset: (assetId: string) => void;
+  onPageRendered: () => void;
+}
+
+export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.memo(
+  ({
+    pdfBytes,
+    docToken,
+    page,
+    totalPages,
+    activePage,
+    zoomScale,
+    isPadded,
+    manualCropMode,
+    extracting,
+    pageAnchors,
+    activeAssetId,
+    selectedIndexMap,
+    selectedCount,
+    pageDraft,
+    scrollRootRef,
+    setWrapperRef,
+    setPaperRef,
+    onPointerDown,
+    onPointerMove,
+    onPointerUp,
+    onClickSourceImage,
+    onClearSelection,
+    onExtractSingleImage,
+    onInspectSourceImage,
+    onCopySourceImageBase64,
+    onSelectActiveAsset,
+    onPageRendered,
+  }) => {
+    const [hoveredImgId, setHoveredImgId] = useState<string | null>(null);
+
+    // 热区按归一化面积从大到小排序：大图在底层，小图永远压在大图之上
+    const sortedImages = useMemo(() => {
+      return [...page.images].sort((a, b) => {
+        const areaA = a.rect.width * a.rect.height;
+        const areaB = b.rect.width * b.rect.height;
+        if (Math.abs(areaB - areaA) > 1e-7) return areaB - areaA;
+        return a.objectIndex - b.objectIndex;
+      });
+    }, [page.images]);
+
+    const hoveredImg = useMemo(
+      () => (hoveredImgId ? sortedImages.find((img) => img.id === hoveredImgId) ?? null : null),
+      [hoveredImgId, sortedImages],
+    );
+
+    const singleSelectedImg = useMemo(() => {
+      if (selectedCount !== 1) return null;
+      return sortedImages.find((img) => selectedIndexMap.has(img.id)) ?? null;
+    }, [selectedCount, sortedImages, selectedIndexMap]);
+
+    const kindMeta = PDF_PAGE_KIND_META[page.kind];
+    const expectedW = Math.max(140, Math.round(page.widthPt * zoomScale));
+    const expectedH = Math.max(180, Math.round(page.heightPt * zoomScale));
+    const isCurrentPage = activePage === page.pageIndex + 1;
+
+    return (
+      <div
+        ref={(el) => setWrapperRef(page.pageIndex, el)}
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: 6,
+          minWidth: '100%',
+          width: 'max-content',
+        }}
+      >
+        {/* 每页类型标头 */}
+        <div
+          style={{
+            width: expectedW,
+            maxWidth: '100%',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 6,
+            padding: '4px 10px',
+            borderRadius: 6,
+            background: isCurrentPage ? 'var(--bg-panel-solid)' : '#ffffff',
+            border: `1px solid ${isCurrentPage ? 'var(--accent-border)' : 'var(--line)'}`,
+          }}
+        >
+          <Space size={6}>
+            <span className="mono" style={{ fontWeight: 800, fontSize: 11.5 }}>
+              P{page.pageIndex + 1}/{totalPages}
+            </span>
+            <Tag color={kindMeta.color} style={{ margin: 0, fontWeight: 700, fontSize: 11 }}>
+              {kindMeta.label}
+            </Tag>
+            {isPadded && (
+              <Tag color="success" style={{ margin: 0, fontSize: 10.5 }}>
+                补
+              </Tag>
+            )}
+          </Space>
+          <Tag
+            color={page.images.length > 0 ? 'geekblue' : 'default'}
+            icon={<ImageIcon size={10} style={{ verticalAlign: '-1px', marginRight: 3 }} />}
+            style={{ margin: 0, fontSize: 10.5 }}
+          >
+            {page.images.length} 图
+          </Tag>
+        </div>
+
+        {/* 白纸容器 */}
+        <div
+          ref={(el) => setPaperRef(page.pageIndex, el)}
+          className="a4-paper"
+          style={{
+            width: expectedW,
+            height: expectedH,
+            overflow: 'visible',
+            cursor: extracting ? 'wait' : manualCropMode ? 'crosshair' : 'default',
+            userSelect: 'none',
+            zIndex: 2,
+          }}
+          onClick={() => {
+            if (!manualCropMode) onClearSelection();
+          }}
+          onPointerDown={(e) => onPointerDown(page.pageIndex, e)}
+          onPointerMove={(e) => onPointerMove(page.pageIndex, e)}
+          onPointerUp={() => onPointerUp(page.pageIndex)}
+        >
+          <PdfPageCanvas
+            bytes={pdfBytes}
+            docToken={docToken}
+            pageIndex={page.pageIndex}
+            widthPt={page.widthPt}
+            heightPt={page.heightPt}
+            zoom={zoomScale}
+            scrollRootRef={scrollRootRef}
+            activePageIndex={activePage - 1}
+            onRendered={onPageRendered}
+          />
+
+          {/* 已提取锚点框（SVG 流光连线起点） */}
+          {pageAnchors.map((a) => (
+            <div
+              key={a.id}
+              data-src-anchor={a.id}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectActiveAsset(a.id);
+              }}
+              style={{
+                position: 'absolute',
+                left: `${a.sourceRect!.x * 100}%`,
+                top: `${a.sourceRect!.y * 100}%`,
+                width: `${a.sourceRect!.width * 100}%`,
+                height: `${a.sourceRect!.height * 100}%`,
+                border: activeAssetId === a.id ? '2px solid var(--ok)' : '1.5px dashed var(--ok)',
+                background: 'rgba(5, 150, 105, 0.07)',
+                borderRadius: 3,
+                pointerEvents: 'none',
+                zIndex: 4,
+              }}
+            />
+          ))}
+
+          {/* PDF 真实内嵌图片热区：按面积降序分层，zIndex 锁定 10 + rank */}
+          {!manualCropMode &&
+            sortedImages.map((img, rank) => {
+              const isSelected = selectedIndexMap.has(img.id);
+              const isHovered = hoveredImgId === img.id;
+
+              return (
+                <div
+                  key={img.id}
+                  onMouseEnter={() => setHoveredImgId(img.id)}
+                  onMouseLeave={() =>
+                    setHoveredImgId((prev) => (prev === img.id ? null : prev))
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onClickSourceImage(page.pageIndex, img, e.ctrlKey || e.metaKey);
+                  }}
+                  style={{
+                    position: 'absolute',
+                    left: `${img.rect.x * 100}%`,
+                    top: `${img.rect.y * 100}%`,
+                    width: `${img.rect.width * 100}%`,
+                    height: `${img.rect.height * 100}%`,
+                    borderRadius: 3,
+                    cursor: 'pointer',
+                    border: isSelected
+                      ? '2px solid var(--accent)'
+                      : isHovered
+                        ? '2px solid #3b82f6'
+                        : '1px dashed rgba(37, 99, 235, 0.36)',
+                    background: isSelected
+                      ? 'rgba(37, 99, 235, 0.14)'
+                      : isHovered
+                        ? 'rgba(59, 130, 246, 0.09)'
+                        : 'rgba(37, 99, 235, 0.02)',
+                    boxShadow: isSelected ? '0 0 0 2px rgba(37, 99, 235, 0.22)' : 'none',
+                    transition: 'border-color 0.1s, background-color 0.1s',
+                    zIndex: 10 + rank,
+                  }}
+                />
+              );
+            })}
+
+          {/* 独立同级兄弟浮层：右上角多选序号徽标（zIndex: 210） */}
+          {!manualCropMode &&
+            sortedImages.map((img) => {
+              const orderNum = selectedIndexMap.get(img.id);
+              if (orderNum === undefined) return null;
+              return (
+                <div
+                  key={`badge-${img.id}`}
+                  className="mono"
+                  style={{
+                    position: 'absolute',
+                    left: `${(img.rect.x + img.rect.width) * 100}%`,
+                    top: `${img.rect.y * 100}%`,
+                    transform: 'translate(-50%, -50%)',
+                    minWidth: 20,
+                    height: 20,
+                    padding: '0 5px',
+                    borderRadius: 10,
+                    background: 'var(--accent)',
+                    color: '#ffffff',
+                    border: '2px solid #ffffff',
+                    boxShadow: '0 2px 6px rgba(15, 23, 42, 0.28)',
+                    fontSize: 11,
+                    fontWeight: 800,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    lineHeight: 1,
+                    pointerEvents: 'none',
+                    zIndex: 210,
+                  }}
+                >
+                  {orderNum}
+                </div>
+              );
+            })}
+
+          {/* 独立同级兄弟浮层：Hover 提示条（zIndex: 220） */}
+          {!manualCropMode &&
+            hoveredImg &&
+            !selectedIndexMap.has(hoveredImg.id) &&
+            (() => {
+              const floatBelow = hoveredImg.rect.y < 0.12;
+              return (
+                <div
+                  style={{
+                    position: 'absolute',
+                    left: `${Math.min(hoveredImg.rect.x, 0.56) * 100}%`,
+                    top: floatBelow
+                      ? `calc(${(hoveredImg.rect.y + hoveredImg.rect.height) * 100}% + 4px)`
+                      : `calc(${hoveredImg.rect.y * 100}% - 24px)`,
+                    background: 'rgba(15, 23, 42, 0.88)',
+                    color: '#ffffff',
+                    fontSize: 10,
+                    fontWeight: 600,
+                    padding: '2px 6px',
+                    borderRadius: 4,
+                    whiteSpace: 'nowrap',
+                    pointerEvents: 'none',
+                    zIndex: 220,
+                  }}
+                >
+                  {hoveredImg.label} · {hoveredImg.pixelWidth}×{hoveredImg.pixelHeight}（单击菜单 · Ctrl/⌘ 多选）
+                </div>
+              );
+            })()}
+
+          {/* 独立同级兄弟浮层：单选紧凑操作菜单（含提取插入、去背插入、放大/Base64、复制 Base64） */}
+          {!manualCropMode &&
+            singleSelectedImg &&
+            (() => {
+              const floatBelow = singleSelectedImg.rect.y < 0.12;
+              const alignRight = singleSelectedImg.rect.x > 0.35;
+              return (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  style={{
+                    position: 'absolute',
+                    ...(alignRight
+                      ? {
+                          right: `${Math.max(
+                            0,
+                            (1 - (singleSelectedImg.rect.x + singleSelectedImg.rect.width)) * 100,
+                          )}%`,
+                        }
+                      : { left: `${singleSelectedImg.rect.x * 100}%` }),
+                    top: floatBelow
+                      ? `calc(${(singleSelectedImg.rect.y + singleSelectedImg.rect.height) * 100}% + 6px)`
+                      : `calc(${singleSelectedImg.rect.y * 100}% - 36px)`,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    padding: '3px 5px',
+                    borderRadius: 7,
+                    background: '#ffffff',
+                    border: '1px solid var(--accent-border)',
+                    boxShadow: '0 6px 18px rgba(15, 23, 42, 0.18)',
+                    whiteSpace: 'nowrap',
+                    pointerEvents: 'auto',
+                    zIndex: 230,
+                  }}
+                >
+                  <Button
+                    size="small"
+                    type="primary"
+                    loading={extracting}
+                    style={{ height: 24, fontSize: 11, paddingInline: 7 }}
+                    onClick={() =>
+                      onExtractSingleImage(
+                        page.pageIndex,
+                        singleSelectedImg.rect,
+                        `P${page.pageIndex + 1} · ${singleSelectedImg.label}`,
+                        {
+                          removeWhiteBg: false,
+                          autoInsert: true,
+                          sourceKey: `old-img:${page.pageIndex}:${singleSelectedImg.id}`,
+                        },
+                      )
+                    }
+                  >
+                    提取插入右侧
+                  </Button>
+                  <Button
+                    size="small"
+                    loading={extracting}
+                    style={{ height: 24, fontSize: 11, paddingInline: 6 }}
+                    onClick={() =>
+                      onExtractSingleImage(
+                        page.pageIndex,
+                        singleSelectedImg.rect,
+                        `P${page.pageIndex + 1} · ${singleSelectedImg.label}`,
+                        {
+                          removeWhiteBg: true,
+                          autoInsert: true,
+                          sourceKey: `old-img:${page.pageIndex}:${singleSelectedImg.id}`,
+                        },
+                      )
+                    }
+                  >
+                    去背插入
+                  </Button>
+                  <Tooltip title="放大预览 / 查看大小与 Base64">
+                    <Button
+                      size="small"
+                      icon={<ZoomIn size={11} />}
+                      style={{ height: 24, fontSize: 11, paddingInline: 6 }}
+                      onClick={() => onInspectSourceImage(page.pageIndex, singleSelectedImg)}
+                    >
+                      放大
+                    </Button>
+                  </Tooltip>
+                  <Tooltip title="复制图片 Base64">
+                    <Button
+                      size="small"
+                      icon={<Copy size={11} />}
+                      style={{ height: 24, fontSize: 11, paddingInline: 6 }}
+                      onClick={() => onCopySourceImageBase64(page.pageIndex, singleSelectedImg)}
+                    >
+                      Base64
+                    </Button>
+                  </Tooltip>
+                  <Button
+                    size="small"
+                    type="text"
+                    icon={<X size={12} />}
+                    style={{ width: 22, height: 22, padding: 0 }}
+                    onClick={onClearSelection}
+                  />
+                </div>
+              );
+            })()}
+
+          {/* 手动框选拖拽选框 */}
+          {pageDraft && (
+            <div
+              className="crop-selection-rect"
+              style={{
+                left: `${Math.min(pageDraft.startX, pageDraft.currX) * 100}%`,
+                top: `${Math.min(pageDraft.startY, pageDraft.currY) * 100}%`,
+                width: `${Math.abs(pageDraft.currX - pageDraft.startX) * 100}%`,
+                height: `${Math.abs(pageDraft.currY - pageDraft.startY) * 100}%`,
+                zIndex: 240,
+              }}
+            />
+          )}
+        </div>
+      </div>
+    );
+  },
+);
+
+EditorSourcePageItem.displayName = 'EditorSourcePageItem';

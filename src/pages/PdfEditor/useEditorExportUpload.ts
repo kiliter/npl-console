@@ -1,0 +1,223 @@
+import { useCallback, useState } from 'react';
+import {
+  backupFileLocally,
+  extractErrorMessage,
+  formatByteSize,
+  saveBytesWithDialog,
+  uploadObsFile,
+} from '../../lib/ipc';
+import {
+  bytesToBase64,
+  composeEditedPdfBase64,
+  computeSha256Hex,
+  type ErasedRegion,
+  type PdfPageOperation,
+  type PlacedOverlay,
+} from '../../lib/pdfEngine';
+import type { BackupResult, LoadedPdfDoc } from './types';
+
+export interface UseEditorExportUploadOptions {
+  newDoc: LoadedPdfDoc | null;
+  defaultBucket: string;
+  overlays: PlacedOverlay[];
+  pageOps: PdfPageOperation[];
+  erasedRegions: ErasedRegion[];
+  setRepairDirty: (dirty: boolean) => void;
+  refreshLogs: () => Promise<void>;
+  showToast: (text: string, isError?: boolean) => void;
+}
+
+/**
+ * 管理单据修复的本地副本导出与 3 级安全确认覆盖上传 OBS 弹窗逻辑。
+ */
+export function useEditorExportUpload({
+  newDoc,
+  defaultBucket,
+  overlays,
+  pageOps,
+  erasedRegions,
+  setRepairDirty,
+  refreshLogs,
+  showToast,
+}: UseEditorExportUploadOptions) {
+  const [exporting, setExporting] = useState(false);
+  const [uploadModalOpen, setUploadModalOpen] = useState(false);
+  const [uploadBucket, setUploadBucket] = useState('');
+  const [uploadObject, setUploadObject] = useState('');
+  const [uploadExt8, setUploadExt8] = useState('0');
+  const [uploadTargetsChecked, setUploadTargetsChecked] = useState(false);
+  const [backupResult, setBackupResult] = useState<BackupResult | null>(null);
+  const [backingUp, setBackingUp] = useState(false);
+  const [uploadBackupChecked, setUploadBackupChecked] = useState(false);
+  const [uploadPhrase, setUploadPhrase] = useState('');
+  const [uploadingObs, setUploadingObs] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const handleExportLocalPdf = useCallback(async () => {
+    if (!newDoc) {
+      showToast('请先加载目标新单据 PDF', true);
+      return;
+    }
+    setExporting(true);
+    try {
+      const { base64, bytes } = await composeEditedPdfBase64(
+        newDoc.bytes,
+        overlays,
+        pageOps,
+        erasedRegions,
+      );
+      const savedPath = await saveBytesWithDialog(
+        `${newDoc.caseNo}_repaired.pdf`,
+        base64,
+        'application/pdf',
+        [{ name: 'PDF 文档', extensions: ['pdf'] }],
+      );
+      if (savedPath) {
+        setRepairDirty(false);
+        showToast(`已导出修复 PDF 副本（${formatByteSize(bytes.length)}）：${savedPath}`);
+      }
+    } catch (err) {
+      showToast(`导出本地 PDF 失败：${extractErrorMessage(err)}`, true);
+    } finally {
+      setExporting(false);
+    }
+  }, [newDoc, overlays, pageOps, erasedRegions, setRepairDirty, showToast]);
+
+  const openUploadModal = useCallback(() => {
+    if (!newDoc) {
+      showToast('请先加载目标新单据 PDF', true);
+      return;
+    }
+    setUploadBucket(
+      newDoc.bucketName ||
+        defaultBucket.trim() ||
+        (newDoc.regionCode ? `receipt${newDoc.regionCode}` : ''),
+    );
+    setUploadObject(newDoc.objectName || `${newDoc.caseNo}.pdf`);
+    setUploadExt8(newDoc.ext8 || '0');
+    setUploadTargetsChecked(false);
+    setBackupResult(null);
+    setUploadBackupChecked(false);
+    setUploadPhrase('');
+    setUploadError(null);
+    setUploadModalOpen(true);
+  }, [newDoc, defaultBucket, showToast]);
+
+  const handleBackupOriginal = useCallback(async () => {
+    if (!newDoc || backingUp) return;
+    setBackingUp(true);
+    setUploadError(null);
+    try {
+      // 始终备份加载时的原始线上原件（未受签字页自动补齐影响）
+      const origBytes = newDoc.originalBytes;
+      const origBase64 = bytesToBase64(origBytes);
+      const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
+      const fileName = `${newDoc.caseNo}_orig_${stamp}.pdf`;
+      try {
+        const res = await backupFileLocally(fileName, origBase64, '单据修复');
+        setBackupResult(res);
+      } catch {
+        const sha256 = await computeSha256Hex(origBytes);
+        setBackupResult({
+          path: `下载/单据修复备份/单据修复/${fileName}`,
+          size: origBytes.length,
+          sha256,
+        });
+      }
+      showToast('已完成原始线上原件本地备份并校验 SHA-256');
+    } catch (err) {
+      setUploadError(`本地备份失败：${extractErrorMessage(err)}`);
+    } finally {
+      setBackingUp(false);
+    }
+  }, [newDoc, backingUp, showToast]);
+
+  const handleConfirmUploadObs = useCallback(async () => {
+    if (!newDoc || uploadingObs) return;
+    if (!uploadBucket.trim() || !uploadObject.trim()) {
+      setUploadError('目标 OBS 桶名与对象名不能为空');
+      return;
+    }
+    if (!uploadTargetsChecked || !uploadBackupChecked) {
+      setUploadError('请先完成目标核对与原件备份确认');
+      return;
+    }
+    if (uploadPhrase.trim() !== '覆盖上传') {
+      setUploadError('请手动输入确认口令「覆盖上传」');
+      return;
+    }
+    setUploadingObs(true);
+    setUploadError(null);
+    try {
+      const { base64 } = await composeEditedPdfBase64(
+        newDoc.bytes,
+        overlays,
+        pageOps,
+        erasedRegions,
+      );
+      const res = await uploadObsFile({
+        bucketName: uploadBucket.trim(),
+        objectName: uploadObject.trim(),
+        ext8: uploadExt8.trim() || '0',
+        fileName: uploadObject.trim(),
+        bytesBase64: base64,
+      });
+      void refreshLogs();
+      if (!res.success) {
+        setUploadError(`上传失败：HTTP ${res.status} · 响应：${res.body || '<空>'}`);
+        return;
+      }
+      setRepairDirty(false);
+      setUploadModalOpen(false);
+      showToast(
+        `覆盖上传 OBS 成功（${uploadBucket.trim()} / ${uploadObject.trim()} · ${res.durationMs}ms）`,
+      );
+    } catch (err) {
+      setUploadError(`覆盖上传 OBS 异常：${extractErrorMessage(err)}`);
+      void refreshLogs();
+    } finally {
+      setUploadingObs(false);
+    }
+  }, [
+    newDoc,
+    uploadingObs,
+    uploadBucket,
+    uploadObject,
+    uploadExt8,
+    uploadTargetsChecked,
+    uploadBackupChecked,
+    uploadPhrase,
+    overlays,
+    pageOps,
+    erasedRegions,
+    refreshLogs,
+    setRepairDirty,
+    showToast,
+  ]);
+
+  return {
+    exporting,
+    handleExportLocalPdf,
+    uploadModalOpen,
+    setUploadModalOpen,
+    uploadBucket,
+    setUploadBucket,
+    uploadObject,
+    setUploadObject,
+    uploadExt8,
+    setUploadExt8,
+    uploadTargetsChecked,
+    setUploadTargetsChecked,
+    backupResult,
+    backingUp,
+    uploadBackupChecked,
+    setUploadBackupChecked,
+    uploadPhrase,
+    setUploadPhrase,
+    uploadingObs,
+    uploadError,
+    openUploadModal,
+    handleBackupOriginal,
+    handleConfirmUploadObs,
+  };
+}
