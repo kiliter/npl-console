@@ -120,7 +120,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   const bytesFp = computePdfBytesFingerprint(bytes);
 
-  // 监听进入预渲染区与离开内存保留区（> evictDistance 页）
+  // 监听进入预渲染区与离开内存保留区（> evictDistance 页），支持 scrollRootRef 延迟挂载
   useEffect(() => {
     const target = hostRef.current;
     if (!target || typeof IntersectionObserver === 'undefined') {
@@ -129,31 +129,53 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       return;
     }
 
-    const root = scrollRootRef?.current ?? null;
-    const renderObserver = new IntersectionObserver(
-      (entries) => {
-        const entry = entries[0];
-        if (entry) {
-          setInRenderZone(entry.isIntersecting);
-          if (entry.isIntersecting) setInKeepZone(true);
-        }
-      },
-      { root, rootMargin: `${rootMarginPx}px 0px`, threshold: 0.01 },
-    );
+    let renderObserver: IntersectionObserver | null = null;
+    let keepObserver: IntersectionObserver | null = null;
+    let rafId = 0;
+    let attempts = 0;
+    let disposed = false;
 
-    const keepObserver = new IntersectionObserver(
-      (entries) => {
-        const entry = entries[0];
-        if (entry) setInKeepZone(entry.isIntersecting);
-      },
-      { root, rootMargin: `${keepMarginPx}px 0px`, threshold: 0 },
-    );
+    const bindObservers = (root: HTMLElement | null) => {
+      renderObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry) {
+            setInRenderZone(entry.isIntersecting);
+            if (entry.isIntersecting) setInKeepZone(true);
+          }
+        },
+        { root, rootMargin: `${rootMarginPx}px 0px`, threshold: 0.01 },
+      );
 
-    renderObserver.observe(target);
-    keepObserver.observe(target);
+      keepObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries[0];
+          if (entry) setInKeepZone(entry.isIntersecting);
+        },
+        { root, rootMargin: `${keepMarginPx}px 0px`, threshold: 0 },
+      );
+
+      renderObserver.observe(target);
+      keepObserver.observe(target);
+    };
+
+    const tryBind = () => {
+      if (disposed) return;
+      if (scrollRootRef && !scrollRootRef.current && attempts < 30) {
+        attempts += 1;
+        rafId = requestAnimationFrame(tryBind);
+        return;
+      }
+      bindObservers(scrollRootRef?.current ?? null);
+    };
+
+    tryBind();
+
     return () => {
-      renderObserver.disconnect();
-      keepObserver.disconnect();
+      disposed = true;
+      if (rafId) cancelAnimationFrame(rafId);
+      renderObserver?.disconnect();
+      keepObserver?.disconnect();
     };
   }, [scrollRootRef, rootMarginPx, keepMarginPx, docToken, bytesFp]);
 
@@ -198,7 +220,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       if (cancelled) return;
       if (!isZoomOnlyUpdate) setRendering(true);
 
-      void renderPdfPageToCanvas(bytes, pageIndex + 1, canvas, safeZoom, normRotation)
+      void renderPdfPageToCanvas(bytes, pageIndex + 1, canvas, safeZoom, normRotation, true)
         .then((res) => {
           if (cancelled) return;
           renderedBaseKeyRef.current = baseKey;
@@ -307,6 +329,7 @@ export const PdfPageCanvas = React.memo(PdfPageCanvasInner, (prev, next) => {
     prev.evictDistance !== next.evictDistance ||
     prev.rootMarginPx !== next.rootMarginPx ||
     prev.zoomDebounceMs !== next.zoomDebounceMs ||
+    prev.onRendered !== next.onRendered ||
     prev.className !== next.className
   ) {
     return false;

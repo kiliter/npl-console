@@ -462,5 +462,45 @@ fn batch_runs_grouped_without_n_plus_one_and_api_logs_pruned_at_cap() {
     assert_eq!(logs[0].label, "req-504");
     assert_eq!(logs[499].label, "req-5");
 
+    // 验证超大 limit（含 usize::MAX）被安全钳制，不回绕为 SQLite LIMIT -1
+    assert_eq!(db.list_api_logs(usize::MAX).unwrap().len(), 500);
+    assert_eq!(db.list_batch_runs(usize::MAX).unwrap().len(), 2);
+    assert!(db.list_query_history(usize::MAX).unwrap().is_empty());
+    assert!(db.list_reupload_history(usize::MAX).unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_legacy_files_with_windows_utf8_bom() {
+    let dir = unique_temp_dir("migrate_bom");
+    fs::write(
+        dir.join("connection.json"),
+        "\u{feff}{\"baseUrl\":\"https://bom.example.com/npl\",\"loginNo\":\"u1\",\"channel\":\"az\"}",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("query_history_v1.json"),
+        "\u{feff}[{\"field\":\"caseNo\",\"value\":\"BOM001\",\"start\":\"2026-12\",\"end\":\"2026-12\",\"range\":false}]",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("github_proxy_v1.json"),
+        "\u{feff}\"https://proxy.example.com/\"",
+    )
+    .unwrap();
+
+    let db = Database::open_at(dir.join("npl-maintenance.db")).expect("open bom db");
+    let report = db.migration_report();
+    assert!(report.migrated_connection);
+    assert_eq!(report.migrated_history_count, 1);
+    assert!(report.migrated_proxy);
+
+    let settings = db.get_settings().unwrap();
+    assert_eq!(settings.environments.len(), 1);
+    assert_eq!(settings.environments[0].base_url, "https://bom.example.com/npl");
+    assert_eq!(settings.github_proxy, "https://proxy.example.com/");
+    assert_eq!(db.list_query_history(10).unwrap()[0].value, "BOM001");
+
     let _ = fs::remove_dir_all(&dir);
 }

@@ -65,12 +65,14 @@ export function useBatchSyncScroll({
       el.addEventListener('pointerdown', fn, { passive: true });
       el.addEventListener('wheel', fn, { passive: true });
       el.addEventListener('touchstart', fn, { passive: true });
+      el.addEventListener('scrollend', fn, { passive: true });
     };
     const unbind = (el: HTMLElement | null, fn: () => void) => {
       if (!el) return;
       el.removeEventListener('pointerdown', fn);
       el.removeEventListener('wheel', fn);
       el.removeEventListener('touchstart', fn);
+      el.removeEventListener('scrollend', fn);
     };
 
     bind(leftMain, unlockLeftMain);
@@ -133,7 +135,7 @@ export function useBatchSyncScroll({
       const top = Math.max(0, paneEl.scrollTop + (elRect.top - paneRect.top) - 10);
       const isSmooth = behavior === 'smooth';
       suppressRef.current = {
-        until: Date.now() + (isSmooth ? 480 : 60),
+        until: Date.now() + (isSmooth ? 650 : 120),
         top,
         left: paneEl.scrollLeft,
         isSmooth,
@@ -150,7 +152,7 @@ export function useBatchSyncScroll({
 
       const moveLeft = syncScroll || side === 'both' || side === 'left';
       const moveRight = syncScroll || side === 'both' || side === 'right';
-      const supMs = behavior === 'smooth' ? 480 : 60;
+      const supMs = behavior === 'smooth' ? 650 : 120;
 
       if (moveLeft) {
         scrollPaneToPage(leftMainRef.current, leftPageElsRef.current, pageIndex, behavior, leftMainSupRef);
@@ -217,7 +219,7 @@ export function useBatchSyncScroll({
 
       // 无论是否开启双栏同步，本侧缩略图横向条均实时跟手同步
       if (srcThumb) {
-        srcThumbSup.current = { until: Date.now() + 48, ratio: ratioY };
+        srcThumbSup.current = { until: Date.now() + 120, ratio: ratioY };
         srcThumb.setScrollRatio(ratioY);
       }
 
@@ -230,12 +232,16 @@ export function useBatchSyncScroll({
           const ratioX = maxLeftSrc > 0 ? clamp01(src.scrollLeft / maxLeftSrc) : 0;
           const targetLeft = ratioX * maxLeftDst;
 
-          dstSup.current = { until: Date.now() + 48, top: targetTop, left: targetLeft, isSmooth: false };
-          dst.scrollTop = targetTop;
-          dst.scrollLeft = targetLeft;
+          const needTop = Math.abs(dst.scrollTop - targetTop) > 1;
+          const needLeft = Math.abs(dst.scrollLeft - targetLeft) > 1;
+          if (needTop || needLeft) {
+            dstSup.current = { until: Date.now() + 120, top: targetTop, left: targetLeft, isSmooth: false };
+            if (needTop) dst.scrollTop = targetTop;
+            if (needLeft) dst.scrollLeft = targetLeft;
+          }
         }
         if (dstThumb) {
-          dstThumbSup.current = { until: Date.now() + 48, ratio: ratioY };
+          dstThumbSup.current = { until: Date.now() + 120, ratio: ratioY };
           dstThumb.setScrollRatio(ratioY);
         }
       }
@@ -261,7 +267,7 @@ export function useBatchSyncScroll({
       const sup = srcThumbSup.current;
       if (Date.now() < sup.until) {
         if (sup.ratio < 0) return; // smooth jumpToPage 期间静默
-        if (Math.abs(ratio - sup.ratio) <= 0.015) {
+        if (Math.abs(ratio - sup.ratio) <= 0.025) {
           sup.until = 0;
           return;
         }
@@ -271,21 +277,25 @@ export function useBatchSyncScroll({
       if (srcMain) {
         const maxTop = Math.max(0, srcMain.scrollHeight - srcMain.clientHeight);
         const targetTop = ratio * maxTop;
-        srcMainSup.current = { until: Date.now() + 48, top: targetTop, left: srcMain.scrollLeft, isSmooth: false };
-        srcMain.scrollTop = targetTop;
+        if (Math.abs(srcMain.scrollTop - targetTop) > 1) {
+          srcMainSup.current = { until: Date.now() + 120, top: targetTop, left: srcMain.scrollLeft, isSmooth: false };
+          srcMain.scrollTop = targetTop;
+        }
         scheduleDetectVisiblePage(srcMain, srcPageMap);
       }
 
       if (syncScroll) {
         if (dstThumb) {
-          dstThumbSup.current = { until: Date.now() + 48, ratio };
+          dstThumbSup.current = { until: Date.now() + 120, ratio };
           dstThumb.setScrollRatio(ratio);
         }
         if (dstMain) {
           const maxTopDst = Math.max(0, dstMain.scrollHeight - dstMain.clientHeight);
           const targetDstTop = ratio * maxTopDst;
-          dstMainSup.current = { until: Date.now() + 48, top: targetDstTop, left: dstMain.scrollLeft, isSmooth: false };
-          dstMain.scrollTop = targetDstTop;
+          if (Math.abs(dstMain.scrollTop - targetDstTop) > 1) {
+            dstMainSup.current = { until: Date.now() + 120, top: targetDstTop, left: dstMain.scrollLeft, isSmooth: false };
+            dstMain.scrollTop = targetDstTop;
+          }
         }
       }
     },

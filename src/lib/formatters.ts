@@ -1,4 +1,5 @@
 import type { ConnectionSettings, JsonRecord } from '../types/ipc';
+import { computeMd5Hex } from './pdf/utils';
 
 export interface PicObsTarget {
   bucketName: string;
@@ -18,11 +19,29 @@ export function escapeHtml(input: unknown): string {
 }
 
 export function highlightTextHtml(text: string, query: string): string {
-  const safe = escapeHtml(text);
+  const raw = String(text ?? '');
   const q = query.trim();
-  if (!q) return safe;
-  const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return safe.replace(new RegExp(`(${escaped})`, 'gi'), '<mark class="hl">$1</mark>');
+  if (!q) return escapeHtml(raw);
+  const escapedQuery = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(escapedQuery, 'gi');
+  let out = '';
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(raw)) !== null) {
+    if (match[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    if (match.index > lastIndex) {
+      out += escapeHtml(raw.slice(lastIndex, match.index));
+    }
+    out += `<mark class="hl">${escapeHtml(match[0])}</mark>`;
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < raw.length) {
+    out += escapeHtml(raw.slice(lastIndex));
+  }
+  return out;
 }
 
 /**
@@ -31,11 +50,13 @@ export function highlightTextHtml(text: string, query: string): string {
 const MAX_HIGHLIGHT_CHARS = 32_000;
 
 export function formatJsonHtml(value: unknown, query = ''): string {
+  const q = query.trim();
   let raw: string;
   if (typeof value === 'string') {
     if (value.length > MAX_HIGHLIGHT_CHARS) {
       const snippet = value.slice(0, MAX_HIGHLIGHT_CHARS);
-      return `${escapeHtml(snippet)}\n\n<span class="jm">...（全文共 ${value.length.toLocaleString()} 字符，为防止页面卡顿已截断预览，请点击「复制」查看完整内容）</span>`;
+      const body = q ? highlightTextHtml(snippet, q) : escapeHtml(snippet);
+      return `${body}\n\n<span class="jm">...（全文共 ${value.length.toLocaleString()} 字符，为防止页面卡顿已截断预览，请点击「复制」查看完整内容）</span>`;
     }
     const trimmed = value.trim();
     if (
@@ -60,10 +81,10 @@ export function formatJsonHtml(value: unknown, query = ''): string {
 
   if (raw.length > MAX_HIGHLIGHT_CHARS) {
     const snippet = raw.slice(0, MAX_HIGHLIGHT_CHARS);
-    return `${escapeHtml(snippet)}\n\n<span class="jm">...（格式化后共 ${raw.length.toLocaleString()} 字符，为防止页面卡顿已截断预览，请点击「复制」获取完整内容）</span>`;
+    const body = q ? highlightTextHtml(snippet, q) : escapeHtml(snippet);
+    return `${body}\n\n<span class="jm">...（格式化后共 ${raw.length.toLocaleString()} 字符，为防止页面卡顿已截断预览，请点击「复制」获取完整内容）</span>`;
   }
 
-  const q = query.trim();
   if (q) {
     return highlightTextHtml(raw, q);
   }
@@ -185,101 +206,12 @@ export function resolveWorkObsBucket(
   return `receipt${region}`;
 }
 
-// ==================== 纯 TypeScript RFC 1321 MD5（32 位小写 hex） ====================
-
-const MD5_S = [
-  7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-  5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-  4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-  6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-];
-
-const MD5_K = new Uint32Array(64);
-for (let i = 0; i < 64; i += 1) {
-  MD5_K[i] = Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000) >>> 0;
-}
-
-function leftRotate(x: number, c: number): number {
-  return ((x << c) | (x >>> (32 - c))) >>> 0;
-}
+// ==================== RFC 1321 MD5（复用 pdf/utils.ts 统一实现） ====================
 
 /**
  * 纯客户端 MD5 计算（支持字符串或 Uint8Array），返回 32 位小写 hex。
  * 甩单签字图片补传时对 picContent（Base64 字符串）调用 computeMd5Client(picContent)。
  */
 export function computeMd5Client(input: string | Uint8Array): string {
-  const data = typeof input === 'string' ? new TextEncoder().encode(input) : input;
-  const origLen = data.length;
-  const bitLen = origLen * 8;
-
-  const padLen = ((origLen + 8) % 64 === 0 ? 0 : 64 - ((origLen + 8) % 64)) + 8;
-  const totalLen = origLen + padLen;
-  const padded = new Uint8Array(totalLen);
-  padded.set(data);
-  padded[origLen] = 0x80;
-
-  const view = new DataView(padded.buffer);
-  const lowBits = bitLen >>> 0;
-  const highBits = Math.floor(bitLen / 0x100000000) >>> 0;
-  view.setUint32(totalLen - 8, lowBits, true);
-  view.setUint32(totalLen - 4, highBits, true);
-
-  let a0 = 0x67452301;
-  let b0 = 0xefcdab89;
-  let c0 = 0x98badcfe;
-  let d0 = 0x10325476;
-
-  const M = new Uint32Array(16);
-
-  for (let offset = 0; offset < totalLen; offset += 64) {
-    for (let j = 0; j < 16; j += 1) {
-      M[j] = view.getUint32(offset + j * 4, true);
-    }
-
-    let A = a0;
-    let B = b0;
-    let C = c0;
-    let D = d0;
-
-    for (let i = 0; i < 64; i += 1) {
-      let F = 0;
-      let g = 0;
-      if (i < 16) {
-        F = (B & C) | (~B & D);
-        g = i;
-      } else if (i < 32) {
-        F = (D & B) | (~D & C);
-        g = (5 * i + 1) % 16;
-      } else if (i < 48) {
-        F = B ^ C ^ D;
-        g = (3 * i + 5) % 16;
-      } else {
-        F = C ^ (B | ~D);
-        g = (7 * i) % 16;
-      }
-      F = (F + A + MD5_K[i] + M[g]) >>> 0;
-      A = D;
-      D = C;
-      C = B;
-      B = (B + leftRotate(F, MD5_S[i])) >>> 0;
-    }
-
-    a0 = (a0 + A) >>> 0;
-    b0 = (b0 + B) >>> 0;
-    c0 = (c0 + C) >>> 0;
-    d0 = (d0 + D) >>> 0;
-  }
-
-  const out = new Uint8Array(16);
-  const outView = new DataView(out.buffer);
-  outView.setUint32(0, a0, true);
-  outView.setUint32(4, b0, true);
-  outView.setUint32(8, c0, true);
-  outView.setUint32(12, d0, true);
-
-  let hex = '';
-  for (let i = 0; i < 16; i += 1) {
-    hex += out[i].toString(16).padStart(2, '0');
-  }
-  return hex;
+  return computeMd5Hex(input);
 }

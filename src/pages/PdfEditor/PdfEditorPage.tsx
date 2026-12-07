@@ -9,6 +9,7 @@ import {
   useContainerWidth,
   type PdfThumbnailRailHandle,
 } from '../../components/Pdf';
+import { copyTextToClipboard } from '../../lib/platform';
 import { useAppStore } from '../../store/appStore';
 import { clamp, createEditorHistory } from './editorHelpers';
 import type { EditorHistoryState, SelectedTargetNativeImg } from './types';
@@ -201,8 +202,7 @@ export const PdfEditorPage: React.FC = () => {
   );
   const handleCopyCaseNo = useCallback(
     (caseNo: string) => {
-      void navigator.clipboard
-        .writeText(caseNo)
+      void copyTextToClipboard(caseNo)
         .then(() => showToast(`已复制单据号：${caseNo}`))
         .catch(() => showToast('复制单据号失败', true));
     },
@@ -211,6 +211,7 @@ export const PdfEditorPage: React.FC = () => {
 
   const dragAndKeys = useOverlayDragAndKeys({
     hasNewDoc: Boolean(docs.newDoc),
+    modalOpen: exportUpload.uploadModalOpen || inspect.inspectState.open,
     history,
     setHistory,
     selectedOverlayId: ops.selectedOverlayId,
@@ -240,6 +241,9 @@ export const PdfEditorPage: React.FC = () => {
   useEffect(() => {
     setRepairDirty(isDirty);
   }, [isDirty, setRepairDirty]);
+
+  const selectedSourceCount =
+    docs.oldDoc && !ops.manualCropMode ? ops.selectedSourceImgs.length : 0;
 
   useEffect(() => {
     setLayoutVersion((v) => v + 1);
@@ -316,7 +320,6 @@ export const PdfEditorPage: React.FC = () => {
           onExtractSingleImage={ops.handleExtractSingleImage}
           onInspectSourceImage={handleInspectOldImage}
           onCopySourceImageBase64={handleCopyOldImageBase64}
-          onBatchExtractSelected={ops.handleBatchExtractSelected}
           onSelectActiveAsset={setActiveAssetId}
           onCopyCaseNo={handleCopyCaseNo}
           onPageRendered={scheduleFlowUpdate}
@@ -330,6 +333,10 @@ export const PdfEditorPage: React.FC = () => {
           activeAssetId={ops.activeAssetId}
           newPage={newPage}
           hasTargetDoc={Boolean(docs.newDoc)}
+          selectedSourceCount={selectedSourceCount}
+          extracting={ops.extracting}
+          onBatchExtractSelected={ops.handleBatchExtractSelected}
+          onClearSourceSelection={clearSourceSelection}
           onImportLocalImage={ops.handleImportAssetImage}
           onSelectAsset={ops.handleLocateAsset}
           onLocateAsset={ops.handleLocateAsset}
@@ -337,6 +344,7 @@ export const PdfEditorPage: React.FC = () => {
           onToggleWhiteBg={ops.handleToggleAssetWhiteBg}
           onInsertAssetToTarget={ops.handleInsertAssetToTarget}
           onRemoveAsset={ops.handleRemoveAsset}
+          onClearAssets={ops.handleClearAssets}
         />
 
         <EditorTargetPane
@@ -376,6 +384,7 @@ export const PdfEditorPage: React.FC = () => {
           onExtractTargetImageToShared={ops.handleExtractTargetImageToShared}
           onDeleteTargetImage={ops.handleDeleteTargetImage}
           onRestoreErasedRegion={ops.handleRestoreErasedRegion}
+          onRestorePageErasedRegions={ops.handleRestorePageErasedRegions}
           onCopyCaseNo={handleCopyCaseNo}
           onPageRendered={scheduleFlowUpdate}
           onWheelZoom={sync.handleWheelZoom}

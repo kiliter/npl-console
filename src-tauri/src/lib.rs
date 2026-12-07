@@ -6,15 +6,44 @@ pub mod jks;
 pub mod models;
 pub mod sm4;
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
+
+use chrono::Utc;
 use commands::AppState;
 use db::Database;
 
+fn record_startup_error(context: &str, err: &str) {
+    let line = format!("[{}] {}: {}\n", Utc::now().to_rfc3339(), context, err);
+    eprint!("{line}");
+    let log_dir = dirs::home_dir()
+        .map(|h| h.join(".config").join("npl-maintenance"))
+        .unwrap_or_else(std::env::temp_dir);
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("startup-error.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let database = Database::open_default().expect("无法初始化本地 SQLite 数据库");
-    let app_state = AppState::new(database).expect("无法初始化后端应用状态");
+    let database = match Database::open_default() {
+        Ok(db) => db,
+        Err(err) => {
+            record_startup_error("无法初始化本地 SQLite 数据库", &err);
+            std::process::exit(1);
+        }
+    };
+    let app_state = match AppState::new(database) {
+        Ok(state) => state,
+        Err(err) => {
+            record_startup_error("无法初始化后端应用状态", &err);
+            std::process::exit(1);
+        }
+    };
 
-    tauri::Builder::default()
+    if let Err(err) = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
@@ -44,5 +73,8 @@ pub fn run() {
             commands::list_batch_runs,
         ])
         .run(tauri::generate_context!())
-        .expect("启动无纸化维护中心桌面端失败");
+    {
+        record_startup_error("启动无纸化维护中心桌面端失败", &err.to_string());
+        std::process::exit(1);
+    }
 }

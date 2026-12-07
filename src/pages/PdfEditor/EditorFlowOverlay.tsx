@@ -80,6 +80,7 @@ export const EditorFlowOverlay = React.memo(
           return;
         }
 
+        // ===== Phase 1: 纯读阶段（批量采集所有锚点 DOMRect，杜绝读写交替导致的 Layout Thrashing） =====
         const stageRect = stage.getBoundingClientRect();
         const oldRect = oldColBodyRef.current?.getBoundingClientRect() ?? null;
         const midRect = midColRef.current?.getBoundingClientRect() ?? null;
@@ -95,9 +96,64 @@ export const EditorFlowOverlay = React.memo(
           y: r.top + r.height / 2 - stageRect.top,
         });
 
-        let usedCount = 0;
-        const writeCurve = (d: string, active: boolean) => {
-          const pair = ensurePoolItem(usedCount++, container);
+        const midMap = new Map<string, Element>();
+        stage.querySelectorAll('[data-mid-anchor]').forEach((el) => {
+          const id = el.getAttribute('data-mid-anchor');
+          if (id) midMap.set(id, el);
+        });
+        const srcMap = new Map<string, Element>();
+        stage.querySelectorAll('[data-src-anchor]').forEach((el) => {
+          const id = el.getAttribute('data-src-anchor');
+          if (id) srcMap.set(id, el);
+        });
+        const dstMap = new Map<string, Element[]>();
+        stage.querySelectorAll('[data-dst-anchor]').forEach((el) => {
+          const id = el.getAttribute('data-dst-anchor');
+          if (!id) return;
+          const list = dstMap.get(id);
+          if (list) list.push(el);
+          else dstMap.set(id, [el]);
+        });
+
+        const curves: Array<{ d: string; active: boolean }> = [];
+        for (let i = 0; i < currentAssets.length; i++) {
+          const asset = currentAssets[i];
+          const midEl = midMap.get(asset.id);
+          if (!midEl) continue;
+          const midElRect = midEl.getBoundingClientRect();
+          if (!isVerticallyVisible(midElRect, midRect)) continue;
+
+          const isActive = currentActiveId === asset.id;
+
+          const srcEl = srcMap.get(asset.id);
+          if (srcEl) {
+            const srcElRect = srcEl.getBoundingClientRect();
+            if (isVerticallyVisible(srcElRect, oldRect)) {
+              curves.push({
+                d: makeBezierPath(getAnchor(srcElRect, 'right'), getAnchor(midElRect, 'left')),
+                active: isActive,
+              });
+            }
+          }
+
+          const dstEls = dstMap.get(asset.id);
+          if (dstEls) {
+            for (let j = 0; j < dstEls.length; j++) {
+              const dstElRect = dstEls[j].getBoundingClientRect();
+              if (isVerticallyVisible(dstElRect, newRect)) {
+                curves.push({
+                  d: makeBezierPath(getAnchor(midElRect, 'right'), getAnchor(dstElRect, 'left')),
+                  active: isActive,
+                });
+              }
+            }
+          }
+        }
+
+        // ===== Phase 2: 纯写阶段（统一写入 SVG 节点池，零重排读操作） =====
+        for (let i = 0; i < curves.length; i++) {
+          const { d, active } = curves[i];
+          const pair = ensurePoolItem(i, container);
           pair.group.style.display = '';
           pair.glow.setAttribute('d', d);
           pair.base.setAttribute('d', d);
@@ -110,42 +166,10 @@ export const EditorFlowOverlay = React.memo(
             pair.glow.style.strokeWidth = '';
             pair.base.style.strokeWidth = '';
           }
-        };
-
-        for (let i = 0; i < currentAssets.length; i++) {
-          const asset = currentAssets[i];
-          const midEl = stage.querySelector(`[data-mid-anchor="${asset.id}"]`);
-          if (!midEl) continue;
-          const midElRect = midEl.getBoundingClientRect();
-          if (!isVerticallyVisible(midElRect, midRect)) continue;
-
-          const isActive = currentActiveId === asset.id;
-
-          const srcEl = stage.querySelector(`[data-src-anchor="${asset.id}"]`);
-          if (srcEl) {
-            const srcElRect = srcEl.getBoundingClientRect();
-            if (isVerticallyVisible(srcElRect, oldRect)) {
-              writeCurve(
-                makeBezierPath(getAnchor(srcElRect, 'right'), getAnchor(midElRect, 'left')),
-                isActive,
-              );
-            }
-          }
-
-          const dstEls = stage.querySelectorAll(`[data-dst-anchor="${asset.id}"]`);
-          for (let j = 0; j < dstEls.length; j++) {
-            const dstElRect = dstEls[j].getBoundingClientRect();
-            if (isVerticallyVisible(dstElRect, newRect)) {
-              writeCurve(
-                makeBezierPath(getAnchor(midElRect, 'right'), getAnchor(dstElRect, 'left')),
-                isActive,
-              );
-            }
-          }
         }
 
         // 隐藏池中未使用的多余路径节点
-        for (let i = usedCount; i < poolRef.current.length; i++) {
+        for (let i = curves.length; i < poolRef.current.length; i++) {
           poolRef.current[i].group.style.display = 'none';
         }
       }, [ensurePoolItem, stageRef, oldColBodyRef, midColRef, newColBodyRef]);

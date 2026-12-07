@@ -16,7 +16,7 @@ export function useContainerWidth(
 ): number {
   const [innerWidth, setInnerWidth] = useState<number>(() => {
     const el = ref.current;
-    if (!el) return 0;
+    if (!el || el.clientWidth <= 0) return 0;
     return Math.max(0, Math.floor(el.clientWidth - horizontalPaddingPx));
   });
 
@@ -28,6 +28,8 @@ export function useContainerWidth(
     let disposed = false;
 
     const commitWidth = (el: HTMLElement) => {
+      // Keep-Alive 切页隐藏为 display:none 时 clientWidth 为 0，忽略以免触发 fitScale 归零重排抖动
+      if (el.clientWidth <= 0) return;
       const next = Math.max(0, Math.floor(el.clientWidth - horizontalPaddingPx));
       setInnerWidth((prev) => (Math.abs(prev - next) < 2 ? prev : next));
     };

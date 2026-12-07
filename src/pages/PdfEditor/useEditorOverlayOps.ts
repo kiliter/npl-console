@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { extractErrorMessage } from '../../lib/ipc';
 import {
   computeMd5Hex,
@@ -7,13 +7,13 @@ import {
   type CropRectNormalized,
   type PdfAnalyzedPage,
   type PdfDetectedImage,
-  type PlacedOverlay,
 } from '../../lib/pdfEngine';
-import { clamp, commitEditorSnapshot } from './editorHelpers';
+import { clamp, commitEditorSnapshot, flipPngHorizontally } from './editorHelpers';
 import { runBatchExtraction, type ExtractBatchItem } from './extractHelpers';
 import { useTargetItemActions } from './useTargetItemActions';
 import type {
   EditorHistoryState,
+  EditorOverlay,
   LoadedPdfDoc,
   SelectedSourceImg,
   SharedMaterial,
@@ -54,8 +54,19 @@ export function useEditorOverlayOps({
   const assetsRef = useRef<SharedMaterial[]>([]);
   assetsRef.current = assets;
 
-  const overlaysRef = useRef<PlacedOverlay[]>(history.present.overlays);
+  const overlaysRef = useRef<EditorOverlay[]>(history.present.overlays);
   overlaysRef.current = history.present.overlays;
+
+  const docVersionRef = useRef({ oldToken: oldDoc?.docToken ?? 0, newToken: newDoc?.docToken ?? 0 });
+  docVersionRef.current = { oldToken: oldDoc?.docToken ?? 0, newToken: newDoc?.docToken ?? 0 };
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [activeAssetId, setActiveAssetId] = useState<string | null>(null);
@@ -83,6 +94,8 @@ export function useEditorOverlayOps({
       options: { removeWhiteBg: boolean; autoInsert: boolean },
     ) => {
       if (items.length === 0 || extracting) return;
+      const startOldToken = oldDoc?.docToken ?? 0;
+      const startNewToken = newDoc?.docToken ?? 0;
       setExtracting(true);
       try {
         const result = await runBatchExtraction(items, options, {
@@ -94,6 +107,11 @@ export function useEditorOverlayOps({
           existingAssets: assetsRef.current,
           existingOverlays: overlaysRef.current,
         });
+        if (!mountedRef.current) return;
+        const docChanged =
+          docVersionRef.current.oldToken !== startOldToken ||
+          docVersionRef.current.newToken !== startNewToken;
+        if (docChanged) return;
 
         if (result.createdAssets.length > 0) {
           setAssets((prev) => [...result.createdAssets, ...prev]);
@@ -125,9 +143,11 @@ export function useEditorOverlayOps({
           );
         }
       } catch (err) {
-        showToast(`提取图片失败：${extractErrorMessage(err)}`, true);
+        if (mountedRef.current) {
+          showToast(`提取图片失败：${extractErrorMessage(err)}`, true);
+        }
       } finally {
-        setExtracting(false);
+        if (mountedRef.current) setExtracting(false);
       }
     },
     [
@@ -261,6 +281,12 @@ export function useEditorOverlayOps({
       if (!target) return;
       try {
         const res = await processImageBytesToPng(target.rawBytes, nextFlag);
+        // 若已有叠层做过水平镜像，预先计算镜像版本，防止去背切换静默抹掉镜像方向
+        const hasFlippedOverlay = overlaysRef.current.some(
+          (ov) => ov.assetId === assetId && ov.flippedH,
+        );
+        const flippedRes = hasFlippedOverlay ? await flipPngHorizontally(res.pngBytes) : null;
+        if (!mountedRef.current) return;
         setAssets((prev) =>
           prev.map((a) =>
             a.id === assetId
@@ -268,20 +294,30 @@ export function useEditorOverlayOps({
               : a,
           ),
         );
-        setHistory((prev) => ({
-          ...prev,
-          present: {
-            ...prev.present,
-            overlays: prev.present.overlays.map((ov) =>
-              ov.assetId === assetId
-                ? { ...ov, pngBytes: res.pngBytes, dataUrl: res.dataUrl }
-                : ov,
-            ),
-          },
-        }));
+        const affected = overlaysRef.current.some((ov) => ov.assetId === assetId);
+        if (affected) {
+          setHistory((prev) =>
+            commitEditorSnapshot(prev, {
+              ...prev.present,
+              overlays: prev.present.overlays.map((ov) => {
+                if (ov.assetId !== assetId) return ov;
+                const applied = ov.flippedH && flippedRes ? flippedRes : res;
+                return {
+                  ...ov,
+                  pngBytes: applied.pngBytes,
+                  dataUrl: applied.dataUrl,
+                  rawBytes: target.rawBytes,
+                  removeWhiteBg: nextFlag,
+                };
+              }),
+            }),
+          );
+        }
         showToast(nextFlag ? '已开启透明去背并同步右侧' : '已关闭透明去背，恢复原底色');
       } catch (err) {
-        showToast(`切换透明背景失败：${extractErrorMessage(err)}`, true);
+        if (mountedRef.current) {
+          showToast(`切换透明背景失败：${extractErrorMessage(err)}`, true);
+        }
       }
     },
     [setHistory, showToast],
@@ -300,7 +336,7 @@ export function useEditorOverlayOps({
         : clamp(defaultW * aspect * 0.72, 0.07, 0.32);
       const targetPageIdx = clamp(newPage - 1, 0, workingTargetPages.length - 1);
 
-      const newOverlay: PlacedOverlay = {
+      const newOverlay: EditorOverlay = {
         id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         assetId: asset.id,
         label: asset.label,
@@ -311,6 +347,9 @@ export function useEditorOverlayOps({
         height: defaultH,
         pngBytes: asset.pngBytes,
         dataUrl: asset.dataUrl,
+        flippedH: false,
+        rawBytes: asset.rawBytes,
+        removeWhiteBg: asset.removeWhiteBg,
       };
       setHistory((prev) =>
         commitEditorSnapshot(prev, {
@@ -345,6 +384,12 @@ export function useEditorOverlayOps({
     setActiveAssetId((cur) => (cur === assetId ? null : cur));
   }, []);
 
+  const handleClearAssets = useCallback(() => {
+    setAssets([]);
+    setActiveAssetId(null);
+    showToast('已清空共享素材');
+  }, [showToast]);
+
   const targetItemActions = useTargetItemActions({
     assets,
     overlays: history.present.overlays,
@@ -376,6 +421,7 @@ export function useEditorOverlayOps({
     handleInsertAssetToTarget,
     handleLocateAsset,
     handleRemoveAsset,
+    handleClearAssets,
     ...targetItemActions,
   };
 }

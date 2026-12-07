@@ -1,14 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Button, Card, Space, Tag, Tooltip, Typography } from 'antd';
+import { Button, Card, Tag, Tooltip, Typography } from 'antd';
 import {
   ChevronLeft,
   ChevronRight,
+  Copy,
   Crop,
   FileUp,
-  Layers,
   Scissors,
-  X,
 } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import type { CropRectNormalized, PdfDetectedImage } from '../../lib/pdfEngine';
 import {
   PdfThumbnailRail,
@@ -49,7 +49,6 @@ export interface EditorSourcePaneProps {
   ) => void;
   onInspectSourceImage: (pageIndex: number, image: PdfDetectedImage) => void;
   onCopySourceImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
-  onBatchExtractSelected: (removeWhiteBg: boolean) => void;
   onSelectActiveAsset: (assetId: string) => void;
   onCopyCaseNo: (caseNo: string) => void;
   onPageRendered: () => void;
@@ -80,7 +79,6 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     onExtractSingleImage,
     onInspectSourceImage,
     onCopySourceImageBase64,
-    onBatchExtractSelected,
     onSelectActiveAsset,
     onCopyCaseNo,
     onPageRendered,
@@ -89,6 +87,10 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const paperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
     const [cropDraft, setCropDraft] = useState<CropDraftState | null>(null);
+    const cropDraftRef = useRef<CropDraftState | null>(null);
+    const assetsLenRef = useRef(assets.length);
+    assetsLenRef.current = assets.length;
+    const { showContextMenu } = useContextMenu();
 
     useEffect(() => {
       const el = oldColBodyRef.current;
@@ -163,45 +165,70 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
         if (!manualCropMode || !oldDoc || extracting || e.button !== 0) return;
         const pt = getNormPoint(pageIndex, e);
         if (!pt) return;
+        try {
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+        } catch {
+          // ignore if capture unsupported
+        }
         onClearSelection();
-        setCropDraft({ pageIndex, startX: pt.x, startY: pt.y, currX: pt.x, currY: pt.y });
+        const next: CropDraftState = { pageIndex, startX: pt.x, startY: pt.y, currX: pt.x, currY: pt.y };
+        cropDraftRef.current = next;
+        setCropDraft(next);
       },
       [manualCropMode, oldDoc, extracting, onClearSelection],
     );
 
     const handlePointerMove = useCallback(
       (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
-        setCropDraft((prev) => {
-          if (!prev || prev.pageIndex !== pageIndex) return prev;
-          const pt = getNormPoint(pageIndex, e);
-          return pt ? { ...prev, currX: pt.x, currY: pt.y } : prev;
-        });
+        const prev = cropDraftRef.current;
+        if (!prev || prev.pageIndex !== pageIndex) return;
+        const pt = getNormPoint(pageIndex, e);
+        if (!pt) return;
+        const next: CropDraftState = { ...prev, currX: pt.x, currY: pt.y };
+        cropDraftRef.current = next;
+        setCropDraft(next);
       },
       [],
     );
 
     const handlePointerUp = useCallback(
       (pageIndex: number) => {
-        if (!cropDraft || cropDraft.pageIndex !== pageIndex || !oldDoc) {
-          setCropDraft(null);
+        const draft = cropDraftRef.current;
+        cropDraftRef.current = null;
+        setCropDraft(null);
+        if (!draft || draft.pageIndex !== pageIndex || !oldDoc) {
           return;
         }
-        const x = Math.min(cropDraft.startX, cropDraft.currX);
-        const y = Math.min(cropDraft.startY, cropDraft.currY);
-        const width = Math.abs(cropDraft.currX - cropDraft.startX);
-        const height = Math.abs(cropDraft.currY - cropDraft.startY);
-        setCropDraft(null);
+        const x = Math.min(draft.startX, draft.currX);
+        const y = Math.min(draft.startY, draft.currY);
+        const width = Math.abs(draft.currX - draft.startX);
+        const height = Math.abs(draft.currY - draft.startY);
         if (width < 0.025 || height < 0.02) return;
 
         onExtractSingleImage(
           pageIndex,
           { x, y, width, height },
-          `老单 P${pageIndex + 1} 框选 #${assets.length + 1}`,
+          `老单 P${pageIndex + 1} 框选 #${assetsLenRef.current + 1}`,
           { removeWhiteBg: false, autoInsert: true },
         );
       },
-      [cropDraft, oldDoc, assets.length, onExtractSingleImage],
+      [oldDoc, onExtractSingleImage],
     );
+
+    // 兜底监听 window pointerup / pointercancel，防止拖出纸张边界松手后选框永久卡死
+    useEffect(() => {
+      if (!cropDraft) return;
+      const onGlobalEnd = () => {
+        const cur = cropDraftRef.current;
+        if (cur) handlePointerUp(cur.pageIndex);
+      };
+      window.addEventListener('pointerup', onGlobalEnd);
+      window.addEventListener('pointercancel', onGlobalEnd);
+      return () => {
+        window.removeEventListener('pointerup', onGlobalEnd);
+        window.removeEventListener('pointercancel', onGlobalEnd);
+      };
+    }, [cropDraft, handlePointerUp]);
 
     const scale = zoomPercent / 100;
     const totalPages = oldDoc?.analyzedPages.length ?? 0;
@@ -280,6 +307,7 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
                     icon={<Crop size={12} />}
                     style={{ paddingInline: 6, fontSize: 11 }}
                     onClick={() => {
+                      cropDraftRef.current = null;
                       setCropDraft(null);
                       onToggleManualCrop();
                     }}
@@ -337,49 +365,34 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
             badgeColor="#2563eb"
             paddedPageIndices={oldDoc.paddedPageIndices}
             onSelectPage={(pageIdx) => onSelectPage(pageIdx + 1)}
+            onPageContextMenu={(pageIdx, e) =>
+              showContextMenu(e, [
+                {
+                  type: 'header',
+                  label: `来源老单 · 第 ${pageIdx + 1} 页 (${pageImageCounts[pageIdx] ?? 0} 图)`,
+                },
+                {
+                  key: 'jump',
+                  label: `跳转到第 ${pageIdx + 1} 页`,
+                  onClick: () => onSelectPage(pageIdx + 1),
+                },
+                {
+                  key: 'crop',
+                  label: manualCropMode ? '退出手动框选模式' : '开启手动框选区域',
+                  icon: <Crop size={13} />,
+                  onClick: onToggleManualCrop,
+                },
+                { type: 'divider' },
+                {
+                  key: 'copy-case',
+                  label: `复制老单据号 (${oldDoc.caseNo})`,
+                  icon: <Copy size={13} />,
+                  onClick: () => onCopyCaseNo(oldDoc.caseNo),
+                },
+              ])
+            }
             onScroll={(ratio) => onThumbScroll(ratio)}
           />
-        )}
-
-        {/* 多选老图常驻批量提取条 */}
-        {oldDoc && selectedSourceImgs.length > 0 && !manualCropMode && (
-          <div
-            style={{
-              flexShrink: 0,
-              padding: '5px 10px',
-              background: 'var(--accent-soft)',
-              borderBottom: '1px solid var(--accent-border)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: 6,
-              flexWrap: 'wrap',
-            }}
-          >
-            <Space size={5}>
-              <Layers size={12} style={{ color: 'var(--accent)' }} />
-              <span style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--ink)' }}>
-                已选 <span className="mono">{selectedSourceImgs.length}</span> 张
-              </span>
-              <span style={{ fontSize: 10.5, color: 'var(--muted)' }}>
-                Ctrl/⌘ 多选 · Esc 清空
-              </span>
-            </Space>
-            <Space size={4}>
-              <Button
-                size="small"
-                type="primary"
-                loading={extracting}
-                style={{ height: 24, fontSize: 11 }}
-                onClick={() => onBatchExtractSelected(false)}
-              >
-                批量提取已选 {selectedSourceImgs.length} 张（自动插入）
-              </Button>
-              <Button size="small" type="text" icon={<X size={12} />} onClick={onClearSelection}>
-                清空
-              </Button>
-            </Space>
-          </div>
         )}
 
         <div
@@ -421,6 +434,7 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
                   onInspectSourceImage={onInspectSourceImage}
                   onCopySourceImageBase64={onCopySourceImageBase64}
                   onSelectActiveAsset={onSelectActiveAsset}
+                  onToggleManualCrop={onToggleManualCrop}
                   onPageRendered={onPageRendered}
                 />
               );

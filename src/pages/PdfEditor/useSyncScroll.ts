@@ -90,11 +90,13 @@ export function useSyncScroll({
       el?.addEventListener('pointerdown', fn, { passive: true });
       el?.addEventListener('wheel', fn, { passive: true });
       el?.addEventListener('touchstart', fn, { passive: true });
+      el?.addEventListener('scrollend', fn, { passive: true });
     };
     const unbind = (el: HTMLElement | null, fn: () => void) => {
       el?.removeEventListener('pointerdown', fn);
       el?.removeEventListener('wheel', fn);
       el?.removeEventListener('touchstart', fn);
+      el?.removeEventListener('scrollend', fn);
     };
 
     bind(oldEl, unlockOldCanvas);
@@ -179,7 +181,7 @@ export function useSyncScroll({
     const maxY = container.scrollHeight - container.clientHeight;
     if (maxY <= 0) return;
     const nextTop = clamp(ratio, 0, 1) * maxY;
-    if (Math.abs(container.scrollTop - nextTop) > 0.5) {
+    if (Math.abs(container.scrollTop - nextTop) > 1) {
       container.scrollTop = nextTop;
     }
   };
@@ -190,7 +192,7 @@ export function useSyncScroll({
     if (srcMaxX <= 0 || dstMaxX <= 0) return;
     const ratioX = clamp(src.scrollLeft / srcMaxX, 0, 1);
     const nextLeft = ratioX * dstMaxX;
-    if (Math.abs(dst.scrollLeft - nextLeft) > 0.5) {
+    if (Math.abs(dst.scrollLeft - nextLeft) > 1) {
       dst.scrollLeft = nextLeft;
     }
   };
@@ -210,14 +212,14 @@ export function useSyncScroll({
     // 无论 syncScroll 开闭，本侧缩略图横向条始终与下方主画布 1:1 实时同步
     thumbSuppressRef.current = {
       side: syncScroll ? 'both' : 'old',
-      until: performance.now() + 55,
+      until: performance.now() + 120,
     };
     oldThumbRailRef.current?.setScrollRatio(ratioY);
 
     if (!syncScroll) return;
     const dst = newColBodyRef.current;
     if (dst) {
-      canvasSuppressRef.current = { side: 'new', until: performance.now() + 55 };
+      canvasSuppressRef.current = { side: 'new', until: performance.now() + 120 };
       setCanvasVerticalRatio(dst, ratioY);
       syncCanvasHorizontal(src, dst);
       scheduleUpdateNewPage();
@@ -248,14 +250,14 @@ export function useSyncScroll({
 
     thumbSuppressRef.current = {
       side: syncScroll ? 'both' : 'new',
-      until: performance.now() + 55,
+      until: performance.now() + 120,
     };
     newThumbRailRef.current?.setScrollRatio(ratioY);
 
     if (!syncScroll) return;
     const dst = oldColBodyRef.current;
     if (dst) {
-      canvasSuppressRef.current = { side: 'old', until: performance.now() + 55 };
+      canvasSuppressRef.current = { side: 'old', until: performance.now() + 120 };
       setCanvasVerticalRatio(dst, ratioY);
       syncCanvasHorizontal(src, dst);
       scheduleUpdateOldPage();
@@ -279,13 +281,13 @@ export function useSyncScroll({
 
       canvasSuppressRef.current = {
         side: syncScroll ? 'both' : 'old',
-        until: performance.now() + 55,
+        until: performance.now() + 120,
       };
       setCanvasVerticalRatio(oldColBodyRef.current, ratio);
       scheduleUpdateOldPage();
 
       if (syncScroll) {
-        thumbSuppressRef.current = { side: 'new', until: performance.now() + 55 };
+        thumbSuppressRef.current = { side: 'new', until: performance.now() + 120 };
         newThumbRailRef.current?.setScrollRatio(ratio);
         setCanvasVerticalRatio(newColBodyRef.current, ratio);
         scheduleUpdateNewPage();
@@ -310,13 +312,13 @@ export function useSyncScroll({
 
       canvasSuppressRef.current = {
         side: syncScroll ? 'both' : 'new',
-        until: performance.now() + 55,
+        until: performance.now() + 120,
       };
       setCanvasVerticalRatio(newColBodyRef.current, ratio);
       scheduleUpdateNewPage();
 
       if (syncScroll) {
-        thumbSuppressRef.current = { side: 'old', until: performance.now() + 55 };
+        thumbSuppressRef.current = { side: 'old', until: performance.now() + 120 };
         oldThumbRailRef.current?.setScrollRatio(ratio);
         setCanvasVerticalRatio(oldColBodyRef.current, ratio);
         scheduleUpdateOldPage();
@@ -361,8 +363,8 @@ export function useSyncScroll({
       };
 
       if (respectSync && syncScroll) {
-        canvasSuppressRef.current = { side: 'both', until: performance.now() + 380 };
-        thumbSuppressRef.current = { side: 'both', until: performance.now() + 380 };
+        canvasSuppressRef.current = { side: 'both', until: performance.now() + 650 };
+        thumbSuppressRef.current = { side: 'both', until: performance.now() + 650 };
         jumpOne(side, targetPage1Based);
         const otherSide = side === 'old' ? 'new' : 'old';
         const otherCount = otherSide === 'old' ? oldPageCount : newPageCount;
@@ -370,8 +372,8 @@ export function useSyncScroll({
           jumpOne(otherSide, targetPage1Based);
         }
       } else {
-        canvasSuppressRef.current = { side, until: performance.now() + 380 };
-        thumbSuppressRef.current = { side, until: performance.now() + 380 };
+        canvasSuppressRef.current = { side, until: performance.now() + 650 };
+        thumbSuppressRef.current = { side, until: performance.now() + 650 };
         jumpOne(side, targetPage1Based);
       }
       onFlowUpdate();
@@ -392,14 +394,20 @@ export function useSyncScroll({
     ],
   );
 
-  // 6. Ctrl/⌘ + 滚轮缩放
+  // 6. Ctrl/⌘ + 滚轮缩放（区分 macOS 触控板双指捏合小幅 deltaY 与鼠标滚轮离散刻度）
   const handleWheelZoom = useCallback(
     (deltaY: number) => {
-      pendingZoomDeltaRef.current += deltaY < 0 ? 10 : -10;
+      const step =
+        Math.abs(deltaY) < 40
+          ? clamp(-deltaY * 0.6, -8, 8)
+          : deltaY < 0
+            ? 10
+            : -10;
+      pendingZoomDeltaRef.current += step;
       if (zoomRafRef.current !== null) return;
       zoomRafRef.current = requestAnimationFrame(() => {
         zoomRafRef.current = null;
-        const delta = pendingZoomDeltaRef.current;
+        const delta = Math.round(pendingZoomDeltaRef.current);
         pendingZoomDeltaRef.current = 0;
         if (delta !== 0) onZoomDelta(delta);
       });

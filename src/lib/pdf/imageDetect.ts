@@ -67,7 +67,7 @@ export async function extractRegionAsPng(
   const removeWhiteBg = options?.removeWhiteBg ?? true;
   const whiteThreshold = options?.whiteThreshold ?? 232;
 
-  return await withCachedPdfDocument(bytes, async (doc) => {
+  return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const safePage = Math.max(1, Math.min(pageNumber, doc.numPages));
     const page = await doc.getPage(safePage);
     const vp = page.getViewport({ scale });
@@ -105,6 +105,13 @@ export async function extractRegionAsPng(
     } finally {
       cropCanvas.width = 0;
       cropCanvas.height = 0;
+      if (canCleanupPage()) {
+        try {
+          page.cleanup();
+        } catch {
+          // 忽略清理异常
+        }
+      }
     }
   });
 }
@@ -421,9 +428,19 @@ export async function detectPdfImages(
   bytes: Uint8Array,
   pageIndex: number,
 ): Promise<PdfDetectedImage[]> {
-  return await withCachedPdfDocument(bytes, async (doc) => {
+  return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const safePage = Math.max(1, Math.min(pageIndex + 1, doc.numPages));
     const page = await doc.getPage(safePage);
-    return await detectPageImages(page, safePage - 1);
+    try {
+      return await detectPageImages(page, safePage - 1);
+    } finally {
+      if (canCleanupPage()) {
+        try {
+          page.cleanup();
+        } catch {
+          // 忽略清理异常
+        }
+      }
+    }
   });
 }

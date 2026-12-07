@@ -6,10 +6,13 @@ use std::time::Duration;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
-use super::client::{truncate_log_bytes, MAX_STORED_LOG_BODY_BYTES};
+use super::client::{
+    sanitize_path_component, strip_windows_verbatim_prefix, truncate_log_bytes,
+    MAX_STORED_LOG_BODY_BYTES,
+};
 use super::logs::parse_log_list_payload;
 use super::*;
-use crate::crypto::compute_pic_md5;
+use crate::crypto::{compute_pic_md5, detect_file_type};
 use crate::db::Database;
 use crate::models::{
     ConnectionSettings, EnvironmentConfig, LogDownloadRequest, SignPicSaveRequest,
@@ -66,6 +69,22 @@ fn work_query_bodies_match_dart_contracts() {
         force_refresh: None,
     })
     .is_err());
+
+    // 拒绝带正负号或非法年份的伪 YYYY-MM 字符串
+    for bad_month in ["-202-01", "+202-01", "2026-+1", "2026--1", "1969-12"] {
+        assert!(
+            build_work_query_bodies(&WorkQueryRequest {
+                field: "phoneNo".to_string(),
+                value: "13800138000".to_string(),
+                start_month: bad_month.to_string(),
+                end_month: bad_month.to_string(),
+                range_mode: false,
+                force_refresh: None,
+            })
+            .is_err(),
+            "should reject malformed month {bad_month}"
+        );
+    }
 }
 
 #[test]
@@ -161,6 +180,105 @@ fn sign_pic_url_preserves_base_path_and_parses_302_and_business_codes() {
     assert!(!biz_fail.success);
     assert!(biz_fail.message.contains("9999"));
     assert!(biz_fail.message.contains("签字缺失"));
+
+    // HTTP 200 返回 HTML（SSO 登录页/网关错误页）绝不能误判为补传成功
+    for html in [
+        "<!DOCTYPE html><html><body>SSO Login</body></html>",
+        "\u{feff}  <html><head><title>Error</title></head></html>",
+        "<script>window.location='/login'</script>",
+    ] {
+        let html_res = parse_sign_pic_save_response(200, html, 18, "");
+        assert!(!html_res.success, "HTML response must fail: {html}");
+        assert!(html_res.message.contains("HTML"));
+    }
+
+    // OBS 下载魔数检测应对 pdf / image / binary 同样拦截 HTML 网关页
+    assert!(detect_file_type(b"<!DOCTYPE html><html>SSO</html>", "pdf").is_err());
+    assert!(detect_file_type(b"<html><body>Login</body></html>", "image").is_err());
+    assert!(detect_file_type(b"<script>location='/'</script>", "binary").is_err());
+}
+
+#[test]
+fn sanitize_path_component_and_backup_non_overwrite_and_settings_validation() {
+    // Windows 非法字符、控制字符、尾随点空格组合、保留设备名、超长截断
+    assert_eq!(sanitize_path_component("a\tb\nc\r\x07:x?.pdf"), "a_b_c___x_.pdf");
+    assert_eq!(sanitize_path_component("foo . . "), "foo");
+    assert_eq!(sanitize_path_component("CON"), "_CON");
+    assert_eq!(sanitize_path_component("nul.pdf"), "_nul.pdf");
+    assert_eq!(sanitize_path_component("Com1.log"), "_Com1.log");
+    assert_eq!(sanitize_path_component("lpt9"), "_lpt9");
+
+    let long_name = format!("{}.pdf", "a".repeat(200));
+    let sanitized_long = sanitize_path_component(&long_name);
+    assert!(sanitized_long.ends_with(".pdf"));
+    assert!(sanitized_long.chars().count() <= 120);
+
+    // Windows canonicalize UNC 前缀剥离
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\?\C:\Users\Alice\Downloads\a.pdf"),
+        r"C:\Users\Alice\Downloads\a.pdf"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix(r"\\?\UNC\server\share\a.pdf"),
+        r"\\server\share\a.pdf"
+    );
+    assert_eq!(
+        strip_windows_verbatim_prefix("/Users/alice/Downloads/a.pdf"),
+        "/Users/alice/Downloads/a.pdf"
+    );
+
+    // 重复备份同一文件名时不覆盖原始备份
+    let tmp = std::env::temp_dir().join(format!(
+        "npl_backup_no_overwrite_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let b1 = backup_file_locally_in(&tmp, "CASE001.pdf", &STANDARD.encode(b"%PDF-1.7 orig"), Some("CASE001"))
+        .unwrap();
+    let b2 = backup_file_locally_in(&tmp, "CASE001.pdf", &STANDARD.encode(b"%PDF-1.7 edit"), Some("CASE001"))
+        .unwrap();
+    assert_ne!(b1.path, b2.path);
+    assert_eq!(fs::read(&b1.path).unwrap(), b"%PDF-1.7 orig");
+    assert_eq!(fs::read(&b2.path).unwrap(), b"%PDF-1.7 edit");
+
+    // save_local_file 原子覆盖不残留临时文件
+    let save_target = tmp.join("saved.bin");
+    save_local_file(save_target.to_str().unwrap(), &STANDARD.encode(b"v1")).unwrap();
+    save_local_file(save_target.to_str().unwrap(), &STANDARD.encode(b"v2-updated")).unwrap();
+    assert_eq!(fs::read(&save_target).unwrap(), b"v2-updated");
+    let _ = fs::remove_dir_all(&tmp);
+
+    // 非激活环境允许空 base_url，激活环境必须填写合法 HTTP/HTTPS 地址
+    let valid_with_placeholder = ConnectionSettings {
+        environments: vec![
+            EnvironmentConfig {
+                id: None,
+                name: "生产".to_string(),
+                base_url: "https://prod.example.com/npl".to_string(),
+                web_base_url: String::new(),
+            },
+            EnvironmentConfig {
+                id: None,
+                name: "测试占位".to_string(),
+                base_url: String::new(),
+                web_base_url: String::new(),
+            },
+        ],
+        active: 0,
+        bucket: String::new(),
+        login_no: "ops01".to_string(),
+        channel: "az".to_string(),
+        theme: "crystal-aurora".to_string(),
+        github_proxy: String::new(),
+    };
+    assert!(valid_with_placeholder.validate().is_ok());
+
+    let mut invalid_active = valid_with_placeholder.clone();
+    invalid_active.active = 1;
+    assert!(invalid_active.validate().is_err());
+
+    let mut invalid_inactive_url = valid_with_placeholder;
+    invalid_inactive_url.environments[1].base_url = "ftp://invalid.example.com".to_string();
+    assert!(invalid_inactive_url.validate().is_err());
 }
 
 #[test]

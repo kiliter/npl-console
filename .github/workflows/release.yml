@@ -35,15 +35,19 @@ jobs:
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
+          set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "版本标签格式错误：$TAG"; exit 1; }
           SHA=$(git rev-parse "refs/tags/$TAG^{commit}")
           EXPECTED="${TAG#v}"
+
+          # 切换到目标 tag 对应的提交再校验清单，避免 workflow_dispatch 误读默认分支 HEAD
+          git checkout --detach "$SHA"
 
           PKG_VER=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
           TAURI_VER=$(node -p "JSON.parse(require('fs').readFileSync('src-tauri/tauri.conf.json','utf8')).version")
           CARGO_VER=$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.[0-9]+)"/\1/p' src-tauri/Cargo.toml | head -n 1)
 
-          echo "tag=$TAG expected=$EXPECTED pkg=$PKG_VER tauri=$TAURI_VER cargo=$CARGO_VER"
+          echo "tag=$TAG sha=$SHA expected=$EXPECTED pkg=$PKG_VER tauri=$TAURI_VER cargo=$CARGO_VER"
           [[ "$PKG_VER" == "$EXPECTED" ]] || { echo "package.json 版本不一致"; exit 1; }
           [[ "$TAURI_VER" == "$EXPECTED" ]] || { echo "tauri.conf.json 版本不一致"; exit 1; }
           [[ "$CARGO_VER" == "$EXPECTED" ]] || { echo "Cargo.toml 版本不一致"; exit 1; }
@@ -77,32 +81,51 @@ jobs:
       - name: 安装依赖并执行全量测试与静态检查
         shell: bash
         run: |
+          set -euo pipefail
           npm ci
-          npx tsc --noEmit
           npm run build
-          cargo test --manifest-path src-tauri/Cargo.toml
-          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: 构建 macOS 应用并生成 DMG 与 PKG
         shell: bash
         run: |
-          npx tauri build --bundles app
+          set -euo pipefail
+          ARCH=$(uname -m)
+          echo "macOS runner arch: $ARCH"
+
+          # 前序步骤已完成 npm run build，跳过 tauri build 重复执行前端构建
+          printf '%s\n' '{"build":{"beforeBuildCommand":""}}' > "$RUNNER_TEMP/tauri-ci.json"
+          npx tauri build --bundles app --config "$RUNNER_TEMP/tauri-ci.json"
           APP="src-tauri/target/release/bundle/macos/NPL Maintenance.app"
           test -d "$APP" || { echo "未找到构建产物 $APP"; exit 1; }
 
           codesign --force --deep --sign - "$APP"
           codesign --verify --deep --strict "$APP"
 
+          rm -rf "$RUNNER_TEMP/dmg-stage"
           mkdir -p "$RUNNER_TEMP/dmg-stage" release-dist
           ditto "$APP" "$RUNNER_TEMP/dmg-stage/NPL Maintenance.app"
-          ln -s /Applications "$RUNNER_TEMP/dmg-stage/Applications"
-          hdiutil create -volname 'NPL Maintenance' -srcfolder "$RUNNER_TEMP/dmg-stage" -ov -format UDZO "release-dist/NPL-Console-$TAG-macos-arm64.dmg"
+          ln -sfn /Applications "$RUNNER_TEMP/dmg-stage/Applications"
+
+          DMG_OUT="release-dist/NPL-Console-$TAG-macos-$ARCH.dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname 'NPL Maintenance' -srcfolder "$RUNNER_TEMP/dmg-stage" -ov -format UDZO "$DMG_OUT"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "hdiutil create 重试 3 次仍失败"
+              exit 1
+            fi
+            echo "hdiutil create 第 $attempt 次失败（可能被 Spotlight 占用），等待重试..."
+            sleep 3
+          done
 
           pkgbuild \
             --component "$APP" \
             --install-location /Applications \
             --identifier cn.agilestar.nplMaintenance \
             --version "$VERSION" \
-            "release-dist/NPL-Console-$TAG-macos-arm64.pkg"
+            "release-dist/NPL-Console-$TAG-macos-$ARCH.pkg"
       - name: 上传 macOS 正式包
         uses: actions/upload-artifact@v4
         with:
@@ -118,6 +141,7 @@ jobs:
     env:
       TAG: ${{ needs.version.outputs.tag }}
       VERSION: ${{ needs.version.outputs.version }}
+      COMMIT_SHA: ${{ needs.version.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -127,20 +151,28 @@ jobs:
           node-version: '22'
           cache: 'npm'
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: 'src-tauri -> target'
       - name: 安装依赖并执行测试与构建
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           npm ci
-          npx tsc --noEmit
           npm run build
-          cargo test --manifest-path src-tauri/Cargo.toml
-          npx tauri build --bundles nsis
+          cargo test --manifest-path src-tauri/Cargo.toml --locked
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+          $ciConfig = Join-Path $env:RUNNER_TEMP "tauri-ci.json"
+          '{"build":{"beforeBuildCommand":""}}' | Set-Content -Path $ciConfig -Encoding utf8NoBOM
+          npx tauri build --bundles nsis --config $ciConfig
       - name: 整理 Windows 安装包与便携包
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force release-dist | Out-Null
           $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
           if (-not $setup) { throw "未找到 NSIS 安装包" }
@@ -153,7 +185,7 @@ jobs:
           无纸化维护中心 Windows 便携版 ($env:TAG)
           直接双击 NPL-Maintenance.exe 运行（依赖系统内置 Microsoft Edge WebView2 Runtime）。
           如需开始菜单快捷方式与卸载入口，请使用 NPL-Console-$env:TAG-windows-x64-setup.exe 安装器。
-          源码提交：$env:GITHUB_SHA
+          源码提交：$env:COMMIT_SHA
           "@ | Set-Content "$portableDir/使用说明.txt" -Encoding utf8
           Compress-Archive -Path "$portableDir/*" -DestinationPath "release-dist/NPL-Console-$env:TAG-windows-x64-portable.zip" -Force
       - name: 上传 Windows 正式包
@@ -176,6 +208,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ needs.version.outputs.tag }}
+      EVENT_NAME: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -188,6 +221,7 @@ jobs:
       - name: 发布正式 GitHub Release
         shell: bash
         run: |
+          set -euo pipefail
           cp "docs/releases/$TAG.md" notes.md
           cat >> notes.md <<'NOTES'
 
@@ -205,4 +239,8 @@ jobs:
             gh release create "$TAG" --verify-tag --draft --title "$TAG" --notes-file notes.md
           fi
           gh release upload "$TAG" release-dist/* --clobber
-          gh release edit "$TAG" --notes-file notes.md --draft=false --latest
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            gh release edit "$TAG" --notes-file notes.md --draft=false --latest
+          else
+            gh release edit "$TAG" --notes-file notes.md --draft=false
+          fi

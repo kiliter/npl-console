@@ -87,7 +87,8 @@ impl ConnectionSettings {
         Ok(base.to_string())
     }
 
-    /// 对照原 Dart `ConnectionSettings.validate()` 校验环境与 JWT 声明参数。
+    /// 校验环境与 JWT 声明参数：强制要求当前激活环境服务地址非空合法，
+    /// 非激活环境允许暂留空地址（仅在非空时校验 URL 合法性），与保存时规则一致。
     pub fn validate(&self) -> Result<(), String> {
         if self.environments.is_empty() {
             return Err("请至少配置一个环境".to_string());
@@ -97,7 +98,7 @@ impl ConnectionSettings {
         }
         let mut seen_names: std::collections::HashSet<&str> =
             std::collections::HashSet::with_capacity(self.environments.len());
-        for env in &self.environments {
+        for (idx, env) in self.environments.iter().enumerate() {
             let trimmed_name = env.name.trim();
             if trimmed_name.is_empty() {
                 return Err("环境名称不能为空".to_string());
@@ -105,7 +106,9 @@ impl ConnectionSettings {
             if !seen_names.insert(trimmed_name) {
                 return Err(format!("环境名称重复：{}", env.name));
             }
-            check_http_url(&env.base_url, &format!("{} 服务地址", env.name))?;
+            if idx == self.active || !env.base_url.trim().is_empty() {
+                check_http_url(&env.base_url, &format!("{} 服务地址", env.name))?;
+            }
             if !env.web_base_url.trim().is_empty() {
                 check_http_url(&env.web_base_url, &format!("{} web 地址", env.name))?;
             }

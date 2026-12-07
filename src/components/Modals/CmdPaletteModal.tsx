@@ -39,6 +39,7 @@ export const CmdPaletteModal: React.FC = () => {
   const [query, setQuery] = useState('');
   const [selectedIdx, setSelectedIdx] = useState(0);
   const inputRef = useRef<InputRef | null>(null);
+  const itemElsRef = useRef<Array<HTMLDivElement | null>>([]);
 
   const commands = useMemo<PaletteCommand[]>(() => {
     const switchTheme = (target: ThemeId, label: string) => {
@@ -158,16 +159,24 @@ export const CmdPaletteModal: React.FC = () => {
   }, [commands, query]);
 
   useEffect(() => {
-    if (cmdPaletteOpen) {
-      setQuery('');
-      setSelectedIdx(0);
-      setTimeout(() => inputRef.current?.focus(), 40);
-    }
+    if (!cmdPaletteOpen) return;
+    setQuery('');
+    setSelectedIdx(0);
+    const timerId = window.setTimeout(() => inputRef.current?.focus(), 40);
+    return () => window.clearTimeout(timerId);
   }, [cmdPaletteOpen]);
 
   useEffect(() => {
     setSelectedIdx(0);
   }, [query]);
+
+  useEffect(() => {
+    if (!cmdPaletteOpen) return;
+    const el = itemElsRef.current[selectedIdx];
+    if (el) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [cmdPaletteOpen, selectedIdx]);
 
   const execute = (cmd: PaletteCommand | undefined) => {
     if (!cmd) return;
@@ -176,6 +185,8 @@ export const CmdPaletteModal: React.FC = () => {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    // 兼容 Windows / macOS 中文输入法：候选组词期间按回车仅用于上屏，不误执行命令
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setSelectedIdx((prev) => (filtered.length ? (prev + 1) % filtered.length : 0));
@@ -242,52 +253,58 @@ export const CmdPaletteModal: React.FC = () => {
           renderItem={(cmd, idx) => {
             const active = idx === selectedIdx;
             return (
-              <List.Item
+              <div
                 key={cmd.id}
-                onMouseEnter={() => setSelectedIdx(idx)}
-                onClick={() => execute(cmd)}
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: 9,
-                  cursor: 'pointer',
-                  background: active ? 'var(--accent-soft)' : 'transparent',
-                  border: `1px solid ${active ? 'var(--accent-border)' : 'transparent'}`,
-                  transition: 'all 0.12s',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 10,
+                ref={(el) => {
+                  itemElsRef.current[idx] = el;
                 }}
               >
-                <div
+                <List.Item
+                  onMouseEnter={() => setSelectedIdx(idx)}
+                  onClick={() => execute(cmd)}
                   style={{
+                    padding: '8px 10px',
+                    borderRadius: 9,
+                    cursor: 'pointer',
+                    background: active ? 'var(--accent-soft)' : 'transparent',
+                    border: `1px solid ${active ? 'var(--accent-border)' : 'transparent'}`,
+                    transition: 'all 0.12s',
                     display: 'flex',
                     alignItems: 'center',
-                    gap: 9,
-                    minWidth: 0,
-                    flex: 1,
+                    justifyContent: 'space-between',
+                    gap: 10,
                   }}
                 >
-                  <span style={{ color: 'var(--accent)', display: 'inline-flex', flexShrink: 0 }}>
-                    {cmd.icon}
-                  </span>
-                  <span
+                  <div
                     style={{
-                      fontWeight: 600,
-                      fontSize: 12.5,
-                      color: 'var(--ink)',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 9,
+                      minWidth: 0,
+                      flex: 1,
                     }}
                   >
-                    {cmd.label}
-                  </span>
-                </div>
-                <Tag color={cmd.tagColor} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
-                  {cmd.hint}
-                </Tag>
-              </List.Item>
+                    <span style={{ color: 'var(--accent)', display: 'inline-flex', flexShrink: 0 }}>
+                      {cmd.icon}
+                    </span>
+                    <span
+                      style={{
+                        fontWeight: 600,
+                        fontSize: 12.5,
+                        color: 'var(--ink)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      {cmd.label}
+                    </span>
+                  </div>
+                  <Tag color={cmd.tagColor} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
+                    {cmd.hint}
+                  </Tag>
+                </List.Item>
+              </div>
             );
           }}
         />

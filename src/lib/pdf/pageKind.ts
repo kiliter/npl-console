@@ -245,34 +245,44 @@ export async function classifyPageKind(
 export async function analyzePdfDocument(
   bytes: Uint8Array,
 ): Promise<{ pageCount: number; pages: PdfAnalyzedPage[] }> {
-  return await withCachedPdfDocument(bytes, async (doc) => {
+  return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const pages: PdfAnalyzedPage[] = new Array(doc.numPages);
     const BATCH_SIZE = 4;
 
     const analyzeOne = async (pageNum: number): Promise<void> => {
       const pageIndex = pageNum - 1;
       const page = await doc.getPage(pageNum);
-      const vp = page.getViewport({ scale: 1 });
+      try {
+        const vp = page.getViewport({ scale: 1 });
 
-      const [{ fullText, textSpans }, detectedImages] = await Promise.all([
-        extractPageTextAndSpans(page),
-        detectPageImages(page, pageIndex),
-      ]);
+        const [{ fullText, textSpans }, detectedImages] = await Promise.all([
+          extractPageTextAndSpans(page),
+          detectPageImages(page, pageIndex),
+        ]);
 
-      const kind = await classifyPageKind(page, {
-        fullText,
-        textSpans,
-        images: detectedImages,
-      });
+        const kind = await classifyPageKind(page, {
+          fullText,
+          textSpans,
+          images: detectedImages,
+        });
 
-      pages[pageIndex] = {
-        pageIndex,
-        widthPt: vp.width,
-        heightPt: vp.height,
-        kind,
-        fullText,
-        images: assignImageLabels(detectedImages, kind),
-      };
+        pages[pageIndex] = {
+          pageIndex,
+          widthPt: vp.width,
+          heightPt: vp.height,
+          kind,
+          fullText,
+          images: assignImageLabels(detectedImages, kind),
+        };
+      } finally {
+        if (canCleanupPage()) {
+          try {
+            page.cleanup();
+          } catch {
+            // 忽略清理异常
+          }
+        }
+      }
     };
 
     for (let start = 1; start <= doc.numPages; start += BATCH_SIZE) {

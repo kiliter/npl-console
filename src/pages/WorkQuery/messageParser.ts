@@ -240,7 +240,7 @@ export interface MessageDocument {
 /* ==================== 畸形内嵌 JSON 容错修复（1:1 移植 message_document.dart） ==================== */
 
 function findJsonBraceEnd(s: string, start: number): number {
-  let depth = 0;
+  const stack: string[] = [];
   let inString = false;
   let escaped = false;
   for (let i = start; i < s.length; i += 1) {
@@ -256,10 +256,11 @@ function findJsonBraceEnd(s: string, start: number): number {
     } else if (c === '"') {
       inString = true;
     } else if (c === '{' || c === '[') {
-      depth += 1;
+      stack.push(c === '{' ? '}' : ']');
     } else if (c === '}' || c === ']') {
-      depth -= 1;
-      if (depth === 0) return i;
+      if (stack.length === 0 || stack[stack.length - 1] !== c) return -1;
+      stack.pop();
+      if (stack.length === 0) return i;
     }
   }
   return -1;
@@ -267,16 +268,30 @@ function findJsonBraceEnd(s: string, start: number): number {
 
 export function repairEmbeddedJson(input: string): string {
   let text = input;
-  const pattern = /"\s*:\s*"(?=[{[])/;
-  for (let n = 0; n < 10; n += 1) {
+  const pattern = /"\s*:\s*"(?=[{[])/g;
+  let cursor = 0;
+  let repairedCount = 0;
+
+  while (repairedCount < 20 && cursor < text.length) {
+    pattern.lastIndex = cursor;
     const match = pattern.exec(text);
     if (!match) break;
+
     const matchEnd = match.index + match[0].length;
     const quoteIdx = matchEnd - 1;
     const end = findJsonBraceEnd(text, matchEnd);
-    if (end < 0 || end + 1 >= text.length || text[end + 1] !== '"') break;
+
+    // 若前文存在已合法转义的 JSON 字符串，findJsonBraceEnd 返回 -1 或后续非 '"'，此时推进游标跳过而非 break
+    if (end < 0 || end + 1 >= text.length || text[end + 1] !== '"') {
+      cursor = matchEnd;
+      continue;
+    }
+
     const inner = text.slice(matchEnd, end + 1);
-    text = `${text.slice(0, quoteIdx)}${JSON.stringify(inner)}${text.slice(end + 2)}`;
+    const replacement = JSON.stringify(inner);
+    text = `${text.slice(0, quoteIdx)}${replacement}${text.slice(end + 2)}`;
+    cursor = quoteIdx + replacement.length;
+    repairedCount += 1;
   }
   return text;
 }

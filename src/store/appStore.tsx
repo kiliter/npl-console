@@ -17,6 +17,7 @@ import type {
   NavId,
   QueryHistoryEntry,
   ReuploadHistoryEntry,
+  TableKind,
   ThemeId,
 } from '../types/ipc';
 import {
@@ -40,6 +41,7 @@ import {
 export type { ToastState };
 export {
   useInspectorActions,
+  useInspectorOpen,
   useInspectorStore,
   useToastActions,
   useToastState,
@@ -58,6 +60,20 @@ export interface ReuploadPreset {
   crmId?: string;
 }
 
+export interface WorkQueryPreset {
+  field: 'caseNo' | 'phoneNo' | 'sysAccept';
+  value: string;
+  autoRun?: boolean;
+}
+
+export interface TableQueryPreset {
+  table: TableKind;
+  caseNo?: string;
+  acceptance?: string;
+  opMonth?: string;
+  autoRun?: boolean;
+}
+
 export interface AppStoreContextValue {
   // 低频业务与全局导航状态（不再包含高频 apiLogs / inspectorOpen / toast，避免触发全树重渲染）
   bootstrap: BootstrapPayload;
@@ -69,6 +85,8 @@ export interface AppStoreContextValue {
   cmdPaletteOpen: boolean;
   editorSeedPair: EditorSeedPair | null;
   reuploadPreset: ReuploadPreset | null;
+  workQueryPreset: WorkQueryPreset | null;
+  tableQueryPreset: TableQueryPreset | null;
   repairDirty: boolean;
 
   // 便捷派生只读字段
@@ -108,6 +126,14 @@ export interface AppStoreContextValue {
   clearEditorSeedPair: () => void;
   sendToReupload: (preset: ReuploadPreset) => void;
   clearReuploadPreset: () => void;
+  sendToWorkQuery: (
+    field: 'caseNo' | 'phoneNo' | 'sysAccept',
+    value: string,
+    autoRun?: boolean,
+  ) => void;
+  clearWorkQueryPreset: () => void;
+  sendToTableQuery: (preset: TableQueryPreset) => void;
+  clearTableQueryPreset: () => void;
   setRepairDirty: (dirty: boolean) => void;
 }
 
@@ -159,16 +185,30 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState<boolean>(false);
   const [editorSeedPair, setEditorSeedPair] = useState<EditorSeedPair | null>(null);
   const [reuploadPreset, setReuploadPreset] = useState<ReuploadPreset | null>(null);
+  const [workQueryPreset, setWorkQueryPreset] = useState<WorkQueryPreset | null>(null);
+  const [tableQueryPreset, setTableQueryPreset] = useState<TableQueryPreset | null>(null);
   const [repairDirty, setRepairDirty] = useState<boolean>(false);
 
   const isDesktop = isTauriRuntime();
   const settingsRef = useRef<ConnectionSettings>(bootstrap.settings);
   settingsRef.current = bootstrap.settings;
+  const bootstrapSeqRef = useRef<number>(0);
+  const settingsMutationSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const reloadBootstrap = useCallback(async () => {
+    const reqSeq = ++bootstrapSeqRef.current;
     setLoading(true);
     try {
       const payload = await bootstrapApp();
+      if (!mountedRef.current || reqSeq !== bootstrapSeqRef.current) return;
       const safeTheme = VALID_THEMES.includes(payload.settings.theme)
         ? payload.settings.theme
         : 'crystal-aurora';
@@ -182,9 +222,12 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         },
       });
     } catch (err) {
+      if (!mountedRef.current || reqSeq !== bootstrapSeqRef.current) return;
       showToast(`初始化加载失败：${extractErrorMessage(err)}`, true);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqSeq === bootstrapSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [seedApiLogs, showToast]);
 
@@ -261,8 +304,12 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const saveConnectionSettings = useCallback(
     async (next: ConnectionSettings): Promise<ConnectionSettings> => {
+      const mutationSeq = ++settingsMutationSeqRef.current;
       const saved = await saveSettings(next);
-      setBootstrap((prev) => ({ ...prev, settings: saved }));
+      if (mountedRef.current && mutationSeq === settingsMutationSeqRef.current) {
+        settingsRef.current = saved;
+        setBootstrap((prev) => ({ ...prev, settings: saved }));
+      }
       return saved;
     },
     [],
@@ -270,18 +317,23 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const switchEnvironment = useCallback(
     async (index: number): Promise<ConnectionSettings> => {
+      const mutationSeq = ++settingsMutationSeqRef.current;
       if (!isDesktop) {
         const next: ConnectionSettings = {
           ...settingsRef.current,
           active: index,
         };
+        settingsRef.current = next;
         setBootstrap((prev) => ({ ...prev, settings: next }));
         const targetEnv = next.environments[index];
         showToast(`已切换至「${targetEnv?.name ?? '目标环境'}」`);
         return next;
       }
       const saved = await selectEnvironment(index);
-      setBootstrap((prev) => ({ ...prev, settings: saved }));
+      if (mountedRef.current && mutationSeq === settingsMutationSeqRef.current) {
+        settingsRef.current = saved;
+        setBootstrap((prev) => ({ ...prev, settings: saved }));
+      }
       const targetEnv = saved.environments[saved.active];
       showToast(`已切换至「${targetEnv?.name ?? '目标环境'}」`);
       return saved;
@@ -292,16 +344,21 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const setTheme = useCallback(
     async (t: ThemeId) => {
       if (!VALID_THEMES.includes(t)) return;
+      const mutationSeq = ++settingsMutationSeqRef.current;
       document.documentElement.setAttribute('data-theme', t);
       const nextSettings: ConnectionSettings = {
         ...settingsRef.current,
         theme: t,
       };
-      setBootstrap((prev) => ({ ...prev, settings: nextSettings }));
+      settingsRef.current = nextSettings;
+      setBootstrap((prev) => ({ ...prev, settings: { ...prev.settings, theme: t } }));
       if (isDesktop) {
         try {
           const saved = await saveSettings(nextSettings);
-          setBootstrap((prev) => ({ ...prev, settings: saved }));
+          if (mountedRef.current && mutationSeq === settingsMutationSeqRef.current) {
+            settingsRef.current = saved;
+            setBootstrap((prev) => ({ ...prev, settings: saved }));
+          }
         } catch {
           // 主题已即时应用
         }
@@ -339,6 +396,25 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const clearReuploadPreset = useCallback(() => setReuploadPreset(null), []);
 
+  const sendToWorkQuery = useCallback(
+    (field: 'caseNo' | 'phoneNo' | 'sysAccept', value: string, autoRun = true) => {
+      const clean = value.trim();
+      if (!clean) return;
+      setWorkQueryPreset({ field, value: clean, autoRun });
+      setNavState('work');
+    },
+    [],
+  );
+
+  const clearWorkQueryPreset = useCallback(() => setWorkQueryPreset(null), []);
+
+  const sendToTableQuery = useCallback((preset: TableQueryPreset) => {
+    setTableQueryPreset(preset);
+    setNavState('tables');
+  }, []);
+
+  const clearTableQueryPreset = useCallback(() => setTableQueryPreset(null), []);
+
   const value = useMemo<AppStoreContextValue>(
     () => ({
       bootstrap,
@@ -350,6 +426,8 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cmdPaletteOpen,
       editorSeedPair,
       reuploadPreset,
+      workQueryPreset,
+      tableQueryPreset,
       repairDirty,
       settings,
       currentEnv,
@@ -385,6 +463,10 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearEditorSeedPair,
       sendToReupload,
       clearReuploadPreset,
+      sendToWorkQuery,
+      clearWorkQueryPreset,
+      sendToTableQuery,
+      clearTableQueryPreset,
       setRepairDirty,
     }),
     [
@@ -397,6 +479,8 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cmdPaletteOpen,
       editorSeedPair,
       reuploadPreset,
+      workQueryPreset,
+      tableQueryPreset,
       repairDirty,
       settings,
       currentEnv,
@@ -426,6 +510,10 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearEditorSeedPair,
       sendToReupload,
       clearReuploadPreset,
+      sendToWorkQuery,
+      clearWorkQueryPreset,
+      sendToTableQuery,
+      clearTableQueryPreset,
     ],
   );
 

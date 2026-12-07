@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Button, Card, Col, Form, Input, Popconfirm, Row, Space, Tag } from 'antd';
 import { KeyRound, Trash2, Upload } from 'lucide-react';
 import {
@@ -9,7 +9,10 @@ import {
 } from '../../lib/ipc';
 import type { KeyStatus } from '../../types/ipc';
 
+const MAX_KEY_FILE_BYTES = 5 * 1024 * 1024;
+
 interface SettingsKeyTabProps {
+  modalOpen: boolean;
   keyStatus: KeyStatus;
   updateKeyStatus: (status: KeyStatus) => void;
   setFormError: (msg: string | null) => void;
@@ -17,7 +20,7 @@ interface SettingsKeyTabProps {
 }
 
 export const SettingsKeyTab: React.FC<SettingsKeyTabProps> = React.memo(
-  ({ keyStatus, updateKeyStatus, setFormError, showToast }) => {
+  ({ modalOpen, keyStatus, updateKeyStatus, setFormError, showToast }) => {
     const [keyForm] = Form.useForm<{
       alias: string;
       storePassword: string;
@@ -29,10 +32,23 @@ export const SettingsKeyTab: React.FC<SettingsKeyTabProps> = React.memo(
     const [removingKey, setRemovingKey] = useState(false);
     const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+    // 设置弹窗关闭时立即清空内存中的私钥 Base64 与口令明文
+    useEffect(() => {
+      if (!modalOpen) {
+        setKeyBytesBase64('');
+        setKeyFileName('');
+        keyForm.resetFields();
+      }
+    }, [modalOpen, keyForm]);
+
     const handleKeyFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
       if (!file) return;
       try {
+        if (file.size > MAX_KEY_FILE_BYTES) {
+          setFormError(`密钥文件过大（${(file.size / (1024 * 1024)).toFixed(1)} MB），仅允许不超过 5 MB 的密钥文件`);
+          return;
+        }
         const buf = await file.arrayBuffer();
         const b64 = uint8ArrayToBase64(new Uint8Array(buf));
         setKeyBytesBase64(b64);

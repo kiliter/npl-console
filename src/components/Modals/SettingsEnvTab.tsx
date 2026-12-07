@@ -13,8 +13,10 @@ import {
   Tooltip,
   type TableColumnsType,
 } from 'antd';
-import { Edit3, Palette, Plus, Trash2 } from 'lucide-react';
+import { CheckCircle2, Copy, CopyPlus, Edit3, Palette, Plus, Trash2 } from 'lucide-react';
 import { inferEnvRiskLevel } from '../../store/appStore';
+import { copyTextToClipboard } from '../../lib/ipc';
+import { useContextMenu } from '../ContextMenu';
 import type { ConnectionSettings, EnvironmentConfig, ThemeId } from '../../types/ipc';
 import { SettingsEnvFormModal } from './SettingsEnvFormModal';
 
@@ -67,7 +69,44 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
   ({ draft, setDraft, onSelectTheme, showToast }) => {
     const [envModalOpen, setEnvModalOpen] = useState(false);
     const [editingEnvIdx, setEditingEnvIdx] = useState<number | null>(null);
+    const [envModalInitial, setEnvModalInitial] = useState<EnvironmentConfig>({
+      name: '',
+      baseUrl: 'http://',
+      webBaseUrl: '',
+    });
     const [envForm] = Form.useForm<EnvironmentConfig>();
+    const { showContextMenu } = useContextMenu();
+
+    const copyText = useCallback(
+      (text: string, label: string) => {
+        if (!text) return;
+        void copyTextToClipboard(text)
+          .then(() => showToast(`已复制${label}`))
+          .catch(() => showToast(`复制${label}失败`, true));
+      },
+      [showToast]
+    );
+
+    const handleCloneEnv = useCallback(
+      (row: EnvTableRow) => {
+        setDraft((prev) => {
+          let candidate = `${row.name} 副本`;
+          let n = 2;
+          while (prev.environments.some((item) => item.name.trim() === candidate)) {
+            candidate = `${row.name} 副本 ${n++}`;
+          }
+          return {
+            ...prev,
+            environments: [
+              ...prev.environments,
+              { name: candidate, baseUrl: row.baseUrl, webBaseUrl: row.webBaseUrl },
+            ],
+          };
+        });
+        showToast(`已克隆环境「${row.name}」`);
+      },
+      [setDraft, showToast]
+    );
 
     const envRows: EnvTableRow[] = useMemo(
       () => draft.environments.map((e, idx) => ({ ...e, _idx: idx })),
@@ -76,26 +115,23 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
 
     const openAddEnvModal = useCallback(() => {
       setEditingEnvIdx(null);
-      envForm.setFieldsValue({
+      setEnvModalInitial({
         name: `新环境 ${draft.environments.length + 1}`,
         baseUrl: 'http://',
         webBaseUrl: '',
       });
       setEnvModalOpen(true);
-    }, [draft.environments.length, envForm]);
+    }, [draft.environments.length]);
 
-    const openEditEnvModal = useCallback(
-      (row: EnvTableRow) => {
-        setEditingEnvIdx(row._idx);
-        envForm.setFieldsValue({
-          name: row.name,
-          baseUrl: row.baseUrl,
-          webBaseUrl: row.webBaseUrl,
-        });
-        setEnvModalOpen(true);
-      },
-      [envForm]
-    );
+    const openEditEnvModal = useCallback((row: EnvTableRow) => {
+      setEditingEnvIdx(row._idx);
+      setEnvModalInitial({
+        name: row.name,
+        baseUrl: row.baseUrl,
+        webBaseUrl: row.webBaseUrl,
+      });
+      setEnvModalOpen(true);
+    }, []);
 
     const handleConfirmEnvModal = async () => {
       try {
@@ -295,6 +331,57 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
               dataSource={envRows}
               pagination={false}
               scroll={{ x: 'max-content' }}
+              onRow={(row) => ({
+                onContextMenu: (e) => {
+                  const isActive = draft.active === row._idx;
+                  showContextMenu(e, [
+                    { type: 'header', label: row.name },
+                    {
+                      key: 'activate',
+                      label: isActive ? '已是当前环境' : '设为当前环境',
+                      icon: <CheckCircle2 size={13} />,
+                      disabled: isActive,
+                      onClick: () => setDraft((prev) => ({ ...prev, active: row._idx })),
+                    },
+                    {
+                      key: 'edit',
+                      label: '编辑环境配置',
+                      icon: <Edit3 size={13} />,
+                      onClick: () => openEditEnvModal(row),
+                    },
+                    {
+                      key: 'clone',
+                      label: '克隆为新环境',
+                      icon: <CopyPlus size={13} />,
+                      onClick: () => handleCloneEnv(row),
+                    },
+                    { type: 'divider' },
+                    {
+                      key: 'copy-base',
+                      label: '复制服务基址 (baseUrl)',
+                      icon: <Copy size={13} />,
+                      disabled: !row.baseUrl,
+                      onClick: () => copyText(row.baseUrl, '服务基址'),
+                    },
+                    {
+                      key: 'copy-web',
+                      label: '复制 Web 地址 (webBaseUrl)',
+                      icon: <Copy size={13} />,
+                      disabled: !row.webBaseUrl,
+                      onClick: () => copyText(row.webBaseUrl, 'Web 地址'),
+                    },
+                    { type: 'divider' },
+                    {
+                      key: 'delete',
+                      label: '删除该环境',
+                      icon: <Trash2 size={13} />,
+                      danger: true,
+                      disabled: draft.environments.length <= 1,
+                      onClick: () => handleRemoveEnv(row._idx),
+                    },
+                  ]);
+                },
+              })}
             />
           </Card>
 
@@ -439,6 +526,7 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
           open={envModalOpen}
           isEdit={editingEnvIdx !== null}
           form={envForm}
+          initialValues={envModalInitial}
           onCancel={() => setEnvModalOpen(false)}
           onConfirm={() => void handleConfirmEnvModal()}
         />

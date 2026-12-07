@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use super::client::{load_auth_context, post_json_logged, value_as_string};
+use super::client::{load_auth_context_async, post_json_logged, value_as_string};
 use super::{
     ENDPOINT_BIZ_DOWNLOAD, ENDPOINT_INTER_RESULT_QUERY, ENDPOINT_WOBIZ_QUERY,
     ENDPOINT_WOPIC_QUERY, ENDPOINT_WOSIGN_QUERY, ENDPOINT_WO_QUERY,
@@ -16,19 +16,23 @@ use crate::models::{TableQueryRequest, WorkQueryRequest, WorkQueryResponse};
 /// 跨月查询并发上限：复用 HTTP 连接池同时避免压垮内网后端。
 const MAX_CONCURRENT_MONTH_QUERIES: usize = 4;
 
-fn parse_year_month(text: &str) -> Result<(i32, i32), String> {
+fn parse_year_month(text: &str) -> Result<(u32, u32), String> {
     let trimmed = text.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.len() != 7 || bytes[4] != b'-' {
+    if bytes.len() != 7
+        || bytes[4] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+    {
         return Err("月份格式应为 YYYY-MM，例如 2026-09".to_string());
     }
-    let year: i32 = trimmed[0..4]
+    let year: u32 = trimmed[0..4]
         .parse()
         .map_err(|_| "月份格式应为 YYYY-MM，例如 2026-09".to_string())?;
-    let month: i32 = trimmed[5..7]
+    let month: u32 = trimmed[5..7]
         .parse()
         .map_err(|_| "月份格式应为 YYYY-MM，例如 2026-09".to_string())?;
-    if !(1..=12).contains(&month) {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
         return Err("月份格式应为 YYYY-MM，例如 2026-09".to_string());
     }
     Ok((year, month))
@@ -167,17 +171,28 @@ pub async fn query_works(
     req: &WorkQueryRequest,
 ) -> Result<WorkQueryResponse, String> {
     let bodies = build_work_query_bodies(req)?;
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
 
-    // 持久化查询历史（非关键路径失败不阻断查询）。
-    if let Ok(guard) = db.lock() {
-        let _ = guard.add_query_history(
-            req.field.trim(),
-            req.value.trim(),
-            req.start_month.trim(),
-            req.end_month.trim(),
-            req.range_mode,
-        );
+    // 持久化查询历史（卸载到阻塞线程池，非关键路径失败不阻断查询）。
+    {
+        let db_hist = Arc::clone(db);
+        let field = req.field.trim().to_string();
+        let value = req.value.trim().to_string();
+        let start_month = req.start_month.trim().to_string();
+        let end_month = req.end_month.trim().to_string();
+        let range_mode = req.range_mode;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(guard) = db_hist.lock() {
+                let _ = guard.add_query_history(
+                    &field,
+                    &value,
+                    &start_month,
+                    &end_month,
+                    range_mode,
+                );
+            }
+        })
+        .await;
     }
 
     let total_months = bodies.len();
@@ -293,7 +308,7 @@ pub async fn query_work_linked(
     if case_no.is_empty() {
         return Err("工单缺少单据号，无法查询关联记录".to_string());
     }
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
 
     let mut body = Map::with_capacity(2);
     body.insert("caseNo".to_string(), Value::String(case_no.to_string()));
@@ -320,7 +335,7 @@ pub async fn query_table(
     req: &TableQueryRequest,
 ) -> Result<Vec<Value>, String> {
     let (endpoint, body) = build_table_query_endpoint_and_body(req)?;
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
     let bytes = post_json_logged(db, client, &auth, endpoint, &body).await?;
     parse_records_array(bytes.as_ref())
 }
@@ -405,7 +420,7 @@ pub async fn download_full_biz(
     if case_no.is_empty() {
         return Err("请先选择一份工单，再下载全量报文".to_string());
     }
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
     let bytes = post_json_logged(
         db,
         client,
@@ -414,5 +429,8 @@ pub async fn download_full_biz(
         &json!({ "caseNo": case_no }),
     )
     .await?;
-    unwrap_full_biz_response(bytes.as_ref())
+    let raw = bytes.as_ref().to_vec();
+    tokio::task::spawn_blocking(move || unwrap_full_biz_response(&raw))
+        .await
+        .map_err(|e| format!("解析全量报文线程异常：{e}"))?
 }

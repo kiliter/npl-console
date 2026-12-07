@@ -3,9 +3,11 @@ import {
   backupFileLocally,
   extractErrorMessage,
   formatByteSize,
+  isTauriRuntime,
   saveBytesWithDialog,
   uploadObsFile,
 } from '../../lib/ipc';
+import { sanitizeFileName } from '../../lib/platform';
 import {
   bytesToBase64,
   composeEditedPdfBase64,
@@ -66,8 +68,9 @@ export function useEditorExportUpload({
         pageOps,
         erasedRegions,
       );
+      const safeName = sanitizeFileName(`${newDoc.caseNo}_repaired.pdf`, 'repaired.pdf');
       const savedPath = await saveBytesWithDialog(
-        `${newDoc.caseNo}_repaired.pdf`,
+        safeName,
         base64,
         'application/pdf',
         [{ name: 'PDF 文档', extensions: ['pdf'] }],
@@ -112,11 +115,14 @@ export function useEditorExportUpload({
       const origBytes = newDoc.originalBytes;
       const origBase64 = bytesToBase64(origBytes);
       const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-      const fileName = `${newDoc.caseNo}_orig_${stamp}.pdf`;
+      const fileName = sanitizeFileName(`${newDoc.caseNo}_orig_${stamp}.pdf`, `orig_${stamp}.pdf`);
       try {
         const res = await backupFileLocally(fileName, origBase64, '单据修复');
         setBackupResult(res);
-      } catch {
+      } catch (backupErr) {
+        if (isTauriRuntime()) {
+          throw new Error(`原件本地备份失败，已阻断覆盖上传：${extractErrorMessage(backupErr)}`);
+        }
         const sha256 = await computeSha256Hex(origBytes);
         setBackupResult({
           path: `下载/单据修复备份/单据修复/${fileName}`,

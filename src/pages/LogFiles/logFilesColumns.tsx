@@ -16,11 +16,11 @@ export function fastStrCompare(a: string, b: string): number {
 }
 
 export function buildLogFileColumns(opts: {
-  downloadingKey: string | null;
+  downloadingKeys: ReadonlySet<string>;
   onEnterDir: (entry: LogFileEntry) => void;
   onDownload: (row: FlatLogRow) => void;
 }): TableColumnsType<FlatLogRow> {
-  const { downloadingKey, onEnterDir, onDownload } = opts;
+  const { downloadingKeys, onEnterDir, onDownload } = opts;
   return [
     {
       title: '中心',
@@ -115,7 +115,7 @@ export function buildLogFileColumns(opts: {
       key: 'actions',
       width: 126,
       render: (_, row) => {
-        const isDownloading = downloadingKey === row.rowKey;
+        const isDownloading = downloadingKeys.has(row.rowKey);
         return row.entry.isDir ? (
           <Button
             size="small"

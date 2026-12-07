@@ -1,6 +1,7 @@
 import React from 'react';
 import { Alert, Button, Card, Descriptions, Space, Tag } from 'antd';
 import { Copy, RefreshCw } from 'lucide-react';
+import { copyTextToClipboard } from '../../lib/ipc';
 import type { MigrationReport } from '../../types/ipc';
 
 interface SettingsStorageTabProps {
@@ -12,8 +13,7 @@ interface SettingsStorageTabProps {
 export const SettingsStorageTab: React.FC<SettingsStorageTabProps> = React.memo(
   ({ migration, onReloadBootstrap, showToast }) => {
     const copyPath = (text: string) => {
-      navigator.clipboard
-        ?.writeText(text)
+      void copyTextToClipboard(text)
         .then(() => showToast('已复制数据库路径'))
         .catch(() => showToast('复制失败', true));
     };

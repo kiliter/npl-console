@@ -44,12 +44,14 @@ export function useWorkPdfSyncScroll({
       el.addEventListener('pointerdown', fn, { passive: true });
       el.addEventListener('wheel', fn, { passive: true });
       el.addEventListener('touchstart', fn, { passive: true });
+      el.addEventListener('scrollend', fn, { passive: true });
     };
     const unbind = (el: HTMLElement | null, fn: () => void) => {
       if (!el) return;
       el.removeEventListener('pointerdown', fn);
       el.removeEventListener('wheel', fn);
       el.removeEventListener('touchstart', fn);
+      el.removeEventListener('scrollend', fn);
     };
     bind(well, unlockWell);
     bind(thumbEl, unlockThumb);
@@ -104,7 +106,7 @@ export function useWorkPdfSyncScroll({
     const maxTop = Math.max(0, well.scrollHeight - well.clientHeight);
     const ratioY = maxTop > 0 ? clamp(well.scrollTop / maxTop, 0, 1) : 0;
     if (thumbRailRef.current) {
-      thumbSupRef.current = { until: Date.now() + 48, ratio: ratioY };
+      thumbSupRef.current = { until: Date.now() + 120, ratio: ratioY };
       thumbRailRef.current.setScrollRatio(ratioY);
     }
     scheduleDetectActivePage();
@@ -115,7 +117,7 @@ export function useWorkPdfSyncScroll({
     const sup = thumbSupRef.current;
     if (Date.now() < sup.until) {
       if (sup.ratio < 0) return;
-      if (Math.abs(ratio - sup.ratio) <= 0.015) {
+      if (Math.abs(ratio - sup.ratio) <= 0.025) {
         sup.until = 0;
         return;
       }
@@ -124,8 +126,10 @@ export function useWorkPdfSyncScroll({
     if (!well) return;
     const maxTop = Math.max(0, well.scrollHeight - well.clientHeight);
     const targetTop = ratio * maxTop;
-    wellSupRef.current = { until: Date.now() + 48, top: targetTop, isSmooth: false };
-    well.scrollTop = targetTop;
+    if (Math.abs(well.scrollTop - targetTop) > 1) {
+      wellSupRef.current = { until: Date.now() + 120, top: targetTop, isSmooth: false };
+      well.scrollTop = targetTop;
+    }
     scheduleDetectActivePage();
   }, [scheduleDetectActivePage, wellRef]);
 
@@ -142,10 +146,10 @@ export function useWorkPdfSyncScroll({
       const wellRect = well.getBoundingClientRect();
       const elRect = el.getBoundingClientRect();
       const top = Math.max(0, well.scrollTop + (elRect.top - wellRect.top) - 12);
-      wellSupRef.current = { until: Date.now() + 480, top, isSmooth: true };
+      wellSupRef.current = { until: Date.now() + 650, top, isSmooth: true };
       well.scrollTo({ top, behavior: 'smooth' });
     }
-    thumbSupRef.current = { until: Date.now() + 480, ratio: -1 };
+    thumbSupRef.current = { until: Date.now() + 650, ratio: -1 };
     thumbRailRef.current?.scrollToPage(clamped - 1, 'smooth');
   }, [onActivePageChange, pageCount, pageWrapperRefs, thumbRailRef, wellRef]);
 

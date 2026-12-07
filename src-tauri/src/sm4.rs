@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 pub const INTER_RESULT_FIELDS: [&str; 3] = ["retMsg", "retDetail", "paramInt"];
 
@@ -133,17 +134,17 @@ fn decrypt_sm4_with_schedule(value: &str, schedule: &[u32; 36]) -> Result<String
         }
 
         let plain_len = output.len() - padding;
-        output[plain_len..].fill(0);
+        output[plain_len..].zeroize();
         output.truncate(plain_len);
         let owned = std::mem::take(&mut output);
         String::from_utf8(owned).map_err(|err| {
             let mut bad = err.into_bytes();
-            bad.fill(0);
+            bad.zeroize();
         })
     })();
 
-    state.fill(0);
-    output.fill(0);
+    state.zeroize();
+    output.zeroize();
 
     result.map_err(|_| SM4_DECRYPT_ERROR.to_string())
 }
@@ -155,7 +156,7 @@ pub fn decrypt_sm4_value(value: &str, key: &str) -> Result<String, String> {
     }
     let mut schedule = build_sm4_schedule(key)?;
     let res = decrypt_sm4_with_schedule(value, &schedule);
-    schedule.fill(0);
+    schedule.zeroize();
     res
 }
 
@@ -183,7 +184,7 @@ pub fn decrypt_inter_result_rows(
         }
     }
 
-    schedule.fill(0);
+    schedule.zeroize();
     Ok((rows, failures))
 }
 

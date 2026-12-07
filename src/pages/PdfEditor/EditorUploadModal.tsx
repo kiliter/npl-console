@@ -281,6 +281,7 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
           >
             <Input
               className="mono"
+              data-disable-paste="true"
               value={uploadPhrase}
               onChange={(e) => onChangePhrase(e.target.value)}
               onPaste={(e) => {

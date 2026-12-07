@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { PdfDetectedImage, PlacedOverlay } from '../../lib/pdfEngine';
+import type { PdfDetectedImage } from '../../lib/pdfEngine';
 import {
   clamp,
   commitEditorSnapshot,
   redoEditorHistory,
+  rotateRect90Cw,
   undoEditorHistory,
 } from './editorHelpers';
-import type { EditorHistoryState, SelectedTargetNativeImg } from './types';
+import type { EditorHistoryState, EditorOverlay, SelectedTargetNativeImg } from './types';
 
 export interface UseOverlayDragAndKeysOptions {
   hasNewDoc: boolean;
+  modalOpen: boolean;
   history: EditorHistoryState;
   setHistory: React.Dispatch<React.SetStateAction<EditorHistoryState>>;
   selectedOverlayId: string | null;
@@ -29,6 +31,7 @@ export interface UseOverlayDragAndKeysOptions {
  */
 export function useOverlayDragAndKeys({
   hasNewDoc,
+  modalOpen,
   history,
   setHistory,
   selectedOverlayId,
@@ -42,15 +45,17 @@ export function useOverlayDragAndKeys({
   newPaperRefs,
   showToast,
 }: UseOverlayDragAndKeysOptions) {
-  const [liveOverlays, setLiveOverlays] = useState<PlacedOverlay[] | null>(null);
-  const liveOverlaysRef = useRef<PlacedOverlay[] | null>(null);
+  const [liveOverlays, setLiveOverlays] = useState<EditorOverlay[] | null>(null);
+  const liveOverlaysRef = useRef<EditorOverlay[] | null>(null);
+  const historyRef = useRef<EditorHistoryState>(history);
+  historyRef.current = history;
   const dragMovedRef = useRef<boolean>(false);
   const dragStateRef = useRef<{
     mode: 'move' | 'resize';
     overlayId: string;
     startClientX: number;
     startClientY: number;
-    origin: PlacedOverlay;
+    origin: EditorOverlay;
     containerWidth: number;
     containerHeight: number;
   } | null>(null);
@@ -58,7 +63,7 @@ export function useOverlayDragAndKeys({
   const displayedOverlays = liveOverlays ?? history.present.overlays;
 
   const startOverlayDrag = useCallback(
-    (e: React.PointerEvent, overlay: PlacedOverlay, mode: 'move' | 'resize') => {
+    (e: React.PointerEvent, overlay: EditorOverlay, mode: 'move' | 'resize') => {
       e.stopPropagation();
       e.preventDefault();
       const container = newPaperRefs.current.get(overlay.pageIndex);
@@ -131,18 +136,29 @@ export function useOverlayDragAndKeys({
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('blur', onUp);
     return () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
     };
   }, [history.present.overlays, setHistory]);
 
   const handleRotateTargetPage = useCallback(
     (idx: number) => {
       if (!hasNewDoc) return;
+      // 顺时针旋转页面 90° 时，同步将同页已有补入叠层与纯白擦除遮罩坐标旋转到新视觉坐标系
       setHistory((prev) =>
         commitEditorSnapshot(prev, {
           ...prev.present,
+          overlays: prev.present.overlays.map((ov) =>
+            ov.pageIndex === idx ? rotateRect90Cw(ov) : ov,
+          ),
+          erasedRegions: prev.present.erasedRegions.map((r) =>
+            r.pageIndex === idx ? rotateRect90Cw(r) : r,
+          ),
           pageOps: [...prev.present.pageOps, { type: 'rotate', pageIndex: idx, deltaDegrees: 90 }],
         }),
       );
@@ -177,23 +193,20 @@ export function useOverlayDragAndKeys({
   );
 
   const handleUndo = useCallback(() => {
-    setHistory((prev) => {
-      if (prev.past.length === 0) return prev;
-      showToast('已撤销上一步 PDF 编辑操作');
-      return undoEditorHistory(prev);
-    });
+    if (historyRef.current.past.length === 0) return;
+    setHistory((prev) => undoEditorHistory(prev));
+    showToast('已撤销上一步 PDF 编辑操作');
   }, [setHistory, showToast]);
 
   const handleRedo = useCallback(() => {
-    setHistory((prev) => {
-      if (prev.future.length === 0) return prev;
-      showToast('已重做 PDF 编辑操作');
-      return redoEditorHistory(prev);
-    });
+    if (historyRef.current.future.length === 0) return;
+    setHistory((prev) => redoEditorHistory(prev));
+    showToast('已重做 PDF 编辑操作');
   }, [setHistory, showToast]);
 
-  // 全局 PC 快捷键：Esc 清空选择、Ctrl/⌘+Z 撤销重做、Delete/Backspace 删除选中补入图或目标原生图
+  // 全局 PC 快捷键：弹窗打开时屏蔽底层快捷键；支持 Ctrl/⌘+Z、Ctrl/⌘+Shift+Z、Windows Ctrl+Y 及 Delete/Backspace
   useEffect(() => {
+    if (modalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
@@ -208,10 +221,16 @@ export function useOverlayDragAndKeys({
       }
       if (inInput) return;
 
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+      const lower = e.key.toLowerCase();
+      if ((e.metaKey || e.ctrlKey) && lower === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && lower === 'y') {
+        e.preventDefault();
+        handleRedo();
         return;
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -228,6 +247,7 @@ export function useOverlayDragAndKeys({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    modalOpen,
     clearSourceSelection,
     setSelectedOverlayId,
     selectedTargetNativeImg,

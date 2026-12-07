@@ -1,5 +1,6 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { extractErrorMessage } from '../../lib/ipc';
+import { copyTextToClipboard } from '../../lib/platform';
 import {
   bytesToBase64,
   computeMd5Hex,
@@ -28,12 +29,24 @@ export function useEditorImageInspect({
     open: false,
     title: '',
   });
+  const inspectSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      inspectSeqRef.current += 1;
+    };
+  }, []);
 
   const handleCloseInspect = useCallback(() => {
+    inspectSeqRef.current += 1;
     setInspectState((prev) => ({ ...prev, open: false }));
   }, []);
 
   const handleInspectMaterial = useCallback((asset: SharedMaterial) => {
+    inspectSeqRef.current += 1;
     setInspectState({
       open: true,
       title: asset.label,
@@ -55,6 +68,7 @@ export function useEditorImageInspect({
   }, []);
 
   const handleInspectOverlay = useCallback((ov: PlacedOverlay) => {
+    inspectSeqRef.current += 1;
     setInspectState({
       open: true,
       title: ov.label,
@@ -74,6 +88,7 @@ export function useEditorImageInspect({
     async (side: 'old' | 'new', pageIndex: number, image: PdfDetectedImage) => {
       const pdfBytes = side === 'old' ? oldBytes : newBytes;
       if (!pdfBytes) return;
+      const seq = ++inspectSeqRef.current;
       const sideTitle = side === 'old' ? '来源老单' : '目标新单';
       setInspectState({
         open: true,
@@ -89,6 +104,7 @@ export function useEditorImageInspect({
           scale: 2.5,
           removeWhiteBg: false,
         });
+        if (!mountedRef.current || seq !== inspectSeqRef.current) return;
         setInspectState({
           open: true,
           title: `${sideTitle} P${pageIndex + 1} · ${image.label}`,
@@ -105,6 +121,7 @@ export function useEditorImageInspect({
           error: null,
         });
       } catch (err) {
+        if (!mountedRef.current || seq !== inspectSeqRef.current) return;
         setInspectState((prev) => ({
           ...prev,
           loading: false,
@@ -125,7 +142,7 @@ export function useEditorImageInspect({
           removeWhiteBg: false,
         });
         const b64 = bytesToBase64(res.pngBytes);
-        await navigator.clipboard.writeText(b64);
+        await copyTextToClipboard(b64);
         showToast(`已复制「P${pageIndex + 1} · ${image.label}」Base64（${b64.length} 字符）`);
       } catch (err) {
         showToast(`复制 Base64 失败：${extractErrorMessage(err)}`, true);

@@ -59,6 +59,21 @@ export function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
+/**
+ * 页面顺时针旋转 90° 后，将归一化左上角坐标 (x, y, width, height) 同步映射到旋转后的视觉坐标系。
+ */
+export function rotateRect90Cw<T extends { x: number; y: number; width: number; height: number }>(
+  rect: T,
+): T {
+  return {
+    ...rect,
+    x: clamp(1 - rect.y - rect.height, 0, 1),
+    y: clamp(rect.x, 0, 1),
+    width: rect.height,
+    height: rect.width,
+  };
+}
+
 export function makeBezierPath(
   a: { x: number; y: number },
   b: { x: number; y: number },

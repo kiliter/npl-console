@@ -65,23 +65,48 @@ impl Database {
                     if let Some(raw) = read_legacy_file(&config_dir.join(file_name)) {
                         let entries = parse_legacy_query_history(&raw);
                         if !entries.is_empty() {
-                            // 旧列表按最新在前存储；倒序写入使 ORDER BY created_at DESC, id DESC 保持最新在前。
-                            for item in entries.iter().rev() {
-                                self.insert_query_history_raw(
-                                    &item.field,
-                                    &item.value,
-                                    &item.start_month,
-                                    &item.end_month,
-                                    item.range_mode,
-                                    &item.created_at,
-                                )?;
+                            // 单事务批量迁移旧历史并落标，避免中途失败陷入永久半迁移状态。
+                            let tx = self
+                                .conn
+                                .unchecked_transaction()
+                                .map_err(|e| format!("开启查询历史迁移事务失败：{e}"))?;
+                            {
+                                let mut insert_stmt = tx
+                                    .prepare_cached(
+                                        "INSERT INTO query_history (field, value, start_month, end_month, range_mode, created_at)
+                                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                    )
+                                    .map_err(|e| format!("准备迁移查询历史失败：{e}"))?;
+                                // 旧列表按最新在前存储；倒序写入使 ORDER BY created_at DESC, id DESC 保持最新在前。
+                                for item in entries.iter().rev() {
+                                    insert_stmt
+                                        .execute(params![
+                                            item.field,
+                                            item.value,
+                                            item.start_month,
+                                            item.end_month,
+                                            if item.range_mode { 1 } else { 0 },
+                                            item.created_at,
+                                        ])
+                                        .map_err(|e| format!("迁移查询历史失败：{e}"))?;
+                                }
                             }
+                            let count_str = entries.len().to_string();
+                            tx.execute(
+                                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                params!["migrated_history_count", count_str],
+                            )
+                            .map_err(|e| format!("写入历史迁移计数失败：{e}"))?;
+                            tx.execute(
+                                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                                params!["migrated_history_done", "1"],
+                            )
+                            .map_err(|e| format!("写入历史迁移标记失败：{e}"))?;
+                            tx.commit()
+                                .map_err(|e| format!("提交查询历史迁移事务失败：{e}"))?;
                             migrated_history_count = entries.len();
-                            self.set_meta(
-                                "migrated_history_count",
-                                &migrated_history_count.to_string(),
-                            )?;
-                            self.set_meta("migrated_history_done", "1")?;
                             break;
                         }
                     }
@@ -137,7 +162,9 @@ fn read_legacy_file(path: &Path) -> Option<String> {
             return None;
         }
     }
-    fs::read_to_string(path).ok()
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim_start_matches('\u{feff}').to_string())
 }
 
 fn parse_legacy_connection(raw: &str) -> Result<ConnectionSettings, String> {

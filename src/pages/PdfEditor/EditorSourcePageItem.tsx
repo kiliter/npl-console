@@ -1,6 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import { Button, Space, Tag, Tooltip } from 'antd';
-import { Copy, Image as ImageIcon, X, ZoomIn } from 'lucide-react';
+import {
+  ArrowRight,
+  CheckSquare,
+  Copy,
+  Crop,
+  Image as ImageIcon,
+  ImagePlus,
+  Sparkles,
+  Square,
+  X,
+  ZoomIn,
+} from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import {
   PDF_PAGE_KIND_META,
   type CropRectNormalized,
@@ -42,6 +54,7 @@ export interface EditorSourcePageItemProps {
   onInspectSourceImage: (pageIndex: number, image: PdfDetectedImage) => void;
   onCopySourceImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
   onSelectActiveAsset: (assetId: string) => void;
+  onToggleManualCrop: () => void;
   onPageRendered: () => void;
 }
 
@@ -73,9 +86,11 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
     onInspectSourceImage,
     onCopySourceImageBase64,
     onSelectActiveAsset,
+    onToggleManualCrop,
     onPageRendered,
   }) => {
     const [hoveredImgId, setHoveredImgId] = useState<string | null>(null);
+    const { showContextMenu } = useContextMenu();
 
     // 热区按归一化面积从大到小排序：大图在底层，小图永远压在大图之上
     const sortedImages = useMemo(() => {
@@ -102,6 +117,98 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
     const expectedH = Math.max(180, Math.round(page.heightPt * zoomScale));
     const isCurrentPage = activePage === page.pageIndex + 1;
 
+    const openSourcePageMenu = (e: React.MouseEvent) => {
+      showContextMenu(e, [
+        {
+          type: 'header',
+          label: `老单 P${page.pageIndex + 1}/${totalPages} · ${kindMeta.label} (${page.images.length} 图)`,
+        },
+        {
+          key: 'toggle-crop',
+          label: manualCropMode ? '退出手动框选模式' : '开启手动框选区域',
+          icon: <Crop size={13} />,
+          onClick: onToggleManualCrop,
+        },
+        selectedCount > 0
+          ? {
+              key: 'clear-sel',
+              label: `清空当前已选 (${selectedCount} 张)`,
+              icon: <X size={13} />,
+              shortcut: 'Esc',
+              onClick: onClearSelection,
+            }
+          : null,
+      ]);
+    };
+
+    const openSourceImageMenu = (e: React.MouseEvent, img: PdfDetectedImage) => {
+      const isSelected = selectedIndexMap.has(img.id);
+      const label = `P${page.pageIndex + 1} · ${img.label}`;
+      const sourceKey = `old-img:${page.pageIndex}:${img.id}`;
+      showContextMenu(e, [
+        {
+          type: 'header',
+          label: `${img.label} · ${img.pixelWidth}×${img.pixelHeight}`,
+        },
+        {
+          key: 'extract-insert',
+          label: '提取并插入右侧新单',
+          icon: <ArrowRight size={13} />,
+          disabled: extracting,
+          onClick: () =>
+            onExtractSingleImage(page.pageIndex, img.rect, label, {
+              removeWhiteBg: false,
+              autoInsert: true,
+              sourceKey,
+            }),
+        },
+        {
+          key: 'extract-nobg',
+          label: '透明去背并插入右侧新单',
+          icon: <Sparkles size={13} />,
+          disabled: extracting,
+          onClick: () =>
+            onExtractSingleImage(page.pageIndex, img.rect, label, {
+              removeWhiteBg: true,
+              autoInsert: true,
+              sourceKey,
+            }),
+        },
+        {
+          key: 'to-shared-only',
+          label: '仅收入共享素材区',
+          icon: <ImagePlus size={13} />,
+          disabled: extracting,
+          onClick: () =>
+            onExtractSingleImage(page.pageIndex, img.rect, label, {
+              removeWhiteBg: false,
+              autoInsert: false,
+              sourceKey,
+            }),
+        },
+        { type: 'divider' },
+        {
+          key: 'toggle-multi',
+          label: isSelected ? '从多选中移出' : '加入批量多选队列',
+          icon: isSelected ? <CheckSquare size={13} /> : <Square size={13} />,
+          onClick: () => onClickSourceImage(page.pageIndex, img, true),
+        },
+        { type: 'divider' },
+        {
+          key: 'inspect',
+          label: '放大查看 / 大小与 Base64',
+          icon: <ZoomIn size={13} />,
+          onClick: () => onInspectSourceImage(page.pageIndex, img),
+        },
+        {
+          key: 'copy-b64',
+          label: '复制图片 Base64',
+          icon: <Copy size={13} />,
+          onClick: () => onCopySourceImageBase64(page.pageIndex, img),
+        },
+      ]);
+    };
+
     return (
       <div
         ref={(el) => setWrapperRef(page.pageIndex, el)}
@@ -116,6 +223,7 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
       >
         {/* 每页类型标头 */}
         <div
+          onContextMenu={openSourcePageMenu}
           style={{
             width: expectedW,
             maxWidth: '100%',
@@ -166,9 +274,11 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
           onClick={() => {
             if (!manualCropMode) onClearSelection();
           }}
+          onContextMenu={openSourcePageMenu}
           onPointerDown={(e) => onPointerDown(page.pageIndex, e)}
           onPointerMove={(e) => onPointerMove(page.pageIndex, e)}
           onPointerUp={() => onPointerUp(page.pageIndex)}
+          onPointerCancel={() => onPointerUp(page.pageIndex)}
         >
           <PdfPageCanvas
             bytes={pdfBytes}
@@ -223,6 +333,7 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
                     e.stopPropagation();
                     onClickSourceImage(page.pageIndex, img, e.ctrlKey || e.metaKey);
                   }}
+                  onContextMenu={(e) => openSourceImageMenu(e, img)}
                   style={{
                     position: 'absolute',
                     left: `${img.rect.x * 100}%`,

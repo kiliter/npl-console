@@ -195,7 +195,10 @@ export async function analyzeSingleOrder(
   );
 
   const analyzedList: AnalyzedPdf[] = [];
-  for (const w of sortedWorks.slice(0, 4)) {
+  let firstError: unknown = null;
+  const candidates = sortedWorks.slice(0, 4);
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const w = candidates[idx];
     const caseNo = String(w.caseNo ?? '').trim();
     if (!caseNo) continue;
     const bucketName = resolveWorkObsBucket(w, settings);
@@ -203,29 +206,35 @@ export async function analyzeSingleOrder(
     const ext8 = String(w.ext8 ?? '0').trim() || '0';
     const opMonth = String(w.opMonth ?? '').trim();
 
-    const [pdfObs, signRows, picRows] = await Promise.all([
-      downloadObsFile({ bucketName, objectName, ext8, expectedKind: 'pdf' }),
-      queryWorkLinked('sign', caseNo, opMonth).catch(() => []),
-      queryWorkLinked('picture', caseNo, opMonth).catch(() => []),
-    ]);
-    const bytes = base64ToBytes(pdfObs.bytesBase64);
-    const analyzed = await analyzePdfDocument(bytes);
-    analyzedList.push({
-      work: w,
-      caseNo,
-      bucketName,
-      objectName,
-      ext8,
-      opTime: String(w.opTime ?? w.createTime ?? ''),
-      bytes,
-      pageCount: analyzed.pageCount,
-      pages: analyzed.pages,
-      signCount: signRows.length,
-      picCount: picRows.length,
-    });
+    try {
+      const [pdfObs, signRows, picRows] = await Promise.all([
+        downloadObsFile({ bucketName, objectName, ext8, expectedKind: 'pdf' }),
+        queryWorkLinked('sign', caseNo, opMonth).catch(() => []),
+        queryWorkLinked('picture', caseNo, opMonth).catch(() => []),
+      ]);
+      const bytes = base64ToBytes(pdfObs.bytesBase64);
+      const analyzed = await analyzePdfDocument(bytes);
+      analyzedList.push({
+        work: w,
+        caseNo,
+        bucketName,
+        objectName,
+        ext8,
+        opTime: String(w.opTime ?? w.createTime ?? ''),
+        bytes,
+        pageCount: analyzed.pageCount,
+        pages: analyzed.pages,
+        signCount: signRows.length,
+        picCount: picRows.length,
+      });
+    } catch (err) {
+      // 最新目标单据下载失败记录异常；历史老单单份 404/损坏仅降级跳过，不拖垮整笔订单诊断
+      if (idx === 0) firstError = err;
+    }
   }
 
   if (analyzedList.length === 0) {
+    if (firstError) throw firstError;
     return {
       orderNo,
       status: 'notFound',
@@ -245,10 +254,8 @@ export async function analyzeSingleOrder(
       historyDocs.find(
         (d) => d.signCount > target.signCount || d.bytes.length > target.bytes.length,
       ) ?? historyDocs[0];
-    const orderedHistory = [
-      oldestOrBetter,
-      ...historyDocs.filter((d) => d.caseNo !== oldestOrBetter.caseNo),
-    ];
+    // 仅保留最优一份历史源单字节，释放其余未使用历史单 PDF 字节以控制内存占用
+    const keptHistory = [oldestOrBetter];
 
     const missingMainSign =
       target.signCount === 0 ||
@@ -279,14 +286,14 @@ export async function analyzeSingleOrder(
         });
       }
 
-      const synthesized = await synthesizeOrderPdf(target, orderedHistory, items);
+      const synthesized = await synthesizeOrderPdf(target, keptHistory, items);
       return {
         orderNo,
         status: 'repaired',
         stageText: '已合成修复件',
         summary: `检测到 ${items.length} 处可从历史单 ${oldestOrBetter.caseNo} 补齐项，已在本地合成修复 PDF`,
         target,
-        history: orderedHistory,
+        history: keptHistory,
         items,
         repairedBytes: synthesized.bytes,
         repairedPages: synthesized.pages,
@@ -299,7 +306,7 @@ export async function analyzeSingleOrder(
       stageText: '完整',
       summary: `最新单据 ${target.caseNo}（${target.pageCount} 页 · ${target.signCount} 条签字）完整，无需修补`,
       target,
-      history: orderedHistory,
+      history: [],
       items: [],
     };
   }

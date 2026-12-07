@@ -6,7 +6,8 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use super::client::{
-    load_auth_context, record_post_log, truncate_log_bytes, value_as_string, AuthContext,
+    load_auth_context_async, record_post_log_async, truncate_log_bytes, value_as_string,
+    AuthContext,
 };
 use super::ENDPOINT_LOG_LIST;
 use crate::db::Database;
@@ -215,10 +216,26 @@ pub(crate) async fn list_log_center(
     match send_result {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取日志列表响应失败：{e}"))?;
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    let err_msg = format!("读取日志列表响应失败：{e}");
+                    record_post_log_async(
+                        db,
+                        &auth.env_name,
+                        url_str,
+                        "application/json",
+                        payload,
+                        Some(status),
+                        false,
+                        duration_ms,
+                        err_msg.clone(),
+                    )
+                    .await;
+                    return Err(err_msg);
+                }
+            };
             let duration_ms = started.elapsed().as_millis() as i64;
             let ok = status == 200;
             let log_response = if ok && bytes.len() >= LARGE_LOG_LIST_SUMMARY_BYTES {
@@ -229,7 +246,7 @@ pub(crate) async fn list_log_center(
             } else {
                 truncate_log_bytes(&bytes)
             };
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 url_str,
@@ -239,7 +256,8 @@ pub(crate) async fn list_log_center(
                 ok,
                 duration_ms,
                 log_response,
-            );
+            )
+            .await;
             let app_label_owned = app_label.to_string();
             let center_owned = center_flag.to_string();
             tokio::task::spawn_blocking(move || {
@@ -251,7 +269,7 @@ pub(crate) async fn list_log_center(
         Err(err) => {
             let duration_ms = started.elapsed().as_millis() as i64;
             let err_msg = format!("中心 {center_flag} 请求失败：{err}");
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 url_str,
@@ -261,7 +279,8 @@ pub(crate) async fn list_log_center(
                 false,
                 duration_ms,
                 err_msg.clone(),
-            );
+            )
+            .await;
             Err(err_msg)
         }
     }
@@ -274,7 +293,7 @@ pub async fn list_log_files(
     app: &str,
     dir: &str,
 ) -> Result<Vec<LogInstanceEntry>, String> {
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
     let (app_label, app_base_url) = log_app_label_and_base_url(&auth.settings, app)?;
 
     let (res_n, res_y) = tokio::join!(

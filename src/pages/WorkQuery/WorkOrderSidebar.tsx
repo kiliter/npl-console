@@ -15,7 +15,24 @@ import {
   Tooltip,
   type TableColumnsType,
 } from 'antd';
-import { ArrowRight, History, RefreshCw, Trash2, X } from 'lucide-react';
+import {
+  ArrowRight,
+  CheckSquare,
+  CloudUpload,
+  Code2,
+  Copy,
+  Eye,
+  History,
+  PenTool,
+  RefreshCw,
+  Search,
+  Square,
+  Table2,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
+import type { ReuploadPreset, TableQueryPreset } from '../../store/appStore';
 import type { JsonRecord, QueryHistoryEntry } from '../../types/ipc';
 
 export type QueryField = 'caseNo' | 'phoneNo' | 'sysAccept';
@@ -71,6 +88,10 @@ interface WorkOrderSidebarProps {
   onTogglePickCase: (caseNo: string) => void;
   onClearPicked: () => void;
   onSendPickedToEditor: () => void;
+  onCopyField: (label: string, val: unknown) => void;
+  onSendToEditor: (oldCaseNo: string, newCaseNo: string) => void;
+  onSendToReupload: (preset: ReuploadPreset) => void;
+  onSendToTableQuery: (preset: TableQueryPreset) => void;
 }
 
 export const WorkOrderSidebar: React.FC<WorkOrderSidebarProps> = React.memo(
@@ -101,7 +122,12 @@ export const WorkOrderSidebar: React.FC<WorkOrderSidebarProps> = React.memo(
     onTogglePickCase,
     onClearPicked,
     onSendPickedToEditor,
+    onCopyField,
+    onSendToEditor,
+    onSendToReupload,
+    onSendToTableQuery,
   }) => {
+    const { showContextMenu } = useContextMenu();
     const historyColumns: TableColumnsType<QueryHistoryEntry> = useMemo(
       () => [
         {
@@ -173,6 +199,43 @@ export const WorkOrderSidebar: React.FC<WorkOrderSidebarProps> = React.memo(
           }}
           onRow={(entry) => ({
             onClick: () => onApplyHistory(entry),
+            onContextMenu: (e) =>
+              showContextMenu(e, [
+                { type: 'header', label: `${fieldLabel(entry.field)} · ${entry.value}` },
+                {
+                  key: 'run',
+                  label: '立即重新查询',
+                  icon: <Search size={13} />,
+                  onClick: () => onApplyHistory(entry),
+                },
+                {
+                  key: 'fill',
+                  label: '仅填充到搜索框',
+                  icon: <ArrowRight size={13} />,
+                  onClick: () => {
+                    onFieldChange(entry.field);
+                    onValueChange(entry.value);
+                    if (entry.startMonth) onStartMonthChange(entry.startMonth);
+                    if (entry.endMonth) onEndMonthChange(entry.endMonth);
+                    onRangeModeChange(entry.rangeMode);
+                    onHistoryOpenChange(false);
+                  },
+                },
+                {
+                  key: 'copy',
+                  label: `复制${fieldLabel(entry.field)}`,
+                  icon: <Copy size={13} />,
+                  onClick: () => onCopyField(fieldLabel(entry.field), entry.value),
+                },
+                { type: 'divider' },
+                {
+                  key: 'delete',
+                  label: '删除该条历史',
+                  icon: <Trash2 size={13} />,
+                  danger: true,
+                  onClick: () => onDeleteHistory(e, entry.id),
+                },
+              ]),
             style: { cursor: 'pointer' },
           })}
         />
@@ -372,11 +435,110 @@ export const WorkOrderSidebar: React.FC<WorkOrderSidebarProps> = React.memo(
               const statusText = String(w.status ?? w.woState ?? '').trim();
               const opMonth = String(w.opMonth ?? '').trim();
 
+              const phoneNo = String(w.phoneNo ?? '').trim();
+              const sysAccept = String(w.sysAccept ?? '').trim();
+              const crmId = String(w.crmId ?? w.sysAccept ?? '').trim();
+
               return (
                 <div
                   key={cNo || `work-${idx}`}
                   className={`w-card ${isSelected ? 'active' : ''}`}
                   onClick={() => onSelectCase(cNo)}
+                  onContextMenu={(e) => {
+                    if (cNo) onSelectCase(cNo);
+                    showContextMenu(e, [
+                      { type: 'header', label: cNo ? `工单 ${cNo}` : '工单记录' },
+                      {
+                        key: 'select',
+                        label: '查看工单详情',
+                        icon: <Eye size={13} />,
+                        onClick: () => onSelectCase(cNo),
+                      },
+                      {
+                        key: 'toggle-pick',
+                        label: isPicked ? '取消勾选双单据比对' : '勾选用于双单据比对修复',
+                        icon: isPicked ? <CheckSquare size={13} /> : <Square size={13} />,
+                        disabled: !cNo,
+                        onClick: () => onTogglePickCase(cNo),
+                      },
+                      pickedCases.length === 2
+                        ? {
+                            key: 'send-picked',
+                            label: '将已双选的 2 单送入双单据修复',
+                            icon: <PenTool size={13} />,
+                            onClick: onSendPickedToEditor,
+                          }
+                        : null,
+                      { type: 'divider' },
+                      {
+                        key: 'copy-case',
+                        label: '复制单据号 (caseNo)',
+                        icon: <Copy size={13} />,
+                        disabled: !cNo,
+                        onClick: () => onCopyField('单据号', cNo),
+                      },
+                      phoneNo
+                        ? {
+                            key: 'copy-phone',
+                            label: `复制手机号 (${phoneNo})`,
+                            icon: <Copy size={13} />,
+                            onClick: () => onCopyField('手机号', phoneNo),
+                          }
+                        : null,
+                      sysAccept
+                        ? {
+                            key: 'copy-accept',
+                            label: '复制受理流水 (sysAccept)',
+                            icon: <Copy size={13} />,
+                            onClick: () => onCopyField('受理流水', sysAccept),
+                          }
+                        : null,
+                      {
+                        key: 'copy-json',
+                        label: '复制完整工单 JSON',
+                        icon: <Code2 size={13} />,
+                        onClick: () => onCopyField('工单 JSON', JSON.stringify(w, null, 2)),
+                      },
+                      { type: 'divider' },
+                      {
+                        key: 'as-old-editor',
+                        label: '作为老单载入「单据修复」',
+                        icon: <PenTool size={13} />,
+                        disabled: !cNo,
+                        onClick: () => onSendToEditor(cNo, ''),
+                      },
+                      {
+                        key: 'as-new-editor',
+                        label: '作为新单载入「单据修复」',
+                        icon: <PenTool size={13} />,
+                        disabled: !cNo,
+                        onClick: () => onSendToEditor('', cNo),
+                      },
+                      {
+                        key: 'to-tables',
+                        label: '在「五表数据查」中检索此单',
+                        icon: <Table2 size={13} />,
+                        disabled: !cNo,
+                        onClick: () =>
+                          onSendToTableQuery({
+                            table: 'woinfo',
+                            caseNo: cNo,
+                            opMonth: opMonth || undefined,
+                            autoRun: true,
+                          }),
+                      },
+                      {
+                        key: 'to-reupload',
+                        label: '携参跳转「业务补传中心」',
+                        icon: <CloudUpload size={13} />,
+                        onClick: () =>
+                          onSendToReupload({
+                            region: regionCode || undefined,
+                            crmId: crmId || undefined,
+                          }),
+                      },
+                    ]);
+                  }}
                 >
                   <div className="w-card-hd">
                     <input

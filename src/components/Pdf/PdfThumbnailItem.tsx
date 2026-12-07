@@ -31,6 +31,7 @@ export interface PdfThumbnailItemProps {
   highlightLabel: string;
   scrollRootRef: React.RefObject<HTMLDivElement | null>;
   onSelect: (pageIndex: number) => void;
+  onContextMenu?: (pageIndex: number, e: React.MouseEvent) => void;
   registerItemEl: (pageIndex: number, el: HTMLButtonElement | null) => void;
 }
 
@@ -50,12 +51,24 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
     highlightLabel,
     scrollRootRef,
     onSelect,
+    onContextMenu,
     registerItemEl,
   }) => {
     const itemRef = useRef<HTMLButtonElement | null>(null);
     const [visible, setVisible] = useState<boolean>(page.pageIndex < 6);
     const [thumbUrl, setThumbUrl] = useState<string>('');
     const loadedKeyRef = useRef<string>('');
+    const docIdRef = useRef<string>(`${bytesFp}|${docToken ?? ''}`);
+
+    useEffect(() => {
+      const nextDocId = `${bytesFp}|${docToken ?? ''}`;
+      if (docIdRef.current !== nextDocId) {
+        docIdRef.current = nextDocId;
+        loadedKeyRef.current = '';
+        setThumbUrl('');
+        setVisible(page.pageIndex < 6);
+      }
+    }, [bytesFp, docToken, page.pageIndex]);
 
     useEffect(() => {
       const target = itemRef.current;
@@ -140,6 +153,7 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
         ref={bindRef}
         type="button"
         onClick={() => onSelect(page.pageIndex)}
+        onContextMenu={onContextMenu ? (e) => onContextMenu(page.pageIndex, e) : undefined}
         title={`第 ${page.pageIndex + 1} 页 · ${kindMeta.label}${isHighlighted ? `（${highlightLabel}）` : ''}${isPadded ? '（自动补齐）' : ''}`}
         style={{
           flexShrink: 0,

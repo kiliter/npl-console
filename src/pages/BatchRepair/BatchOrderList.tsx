@@ -3,14 +3,26 @@ import { Button, Card, Empty, Input, Space, Table, Tabs, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
   ClipboardList,
+  ClipboardPaste,
   CloudUpload,
+  Copy,
+  Download,
+  Eraser,
+  ExternalLink,
+  Eye,
   History,
+  ListFilter,
   Loader2,
   Play,
+  Search,
   Square,
+  Table2,
 } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
+import { copyTextToClipboard, modShortcut } from '../../lib/platform';
+import type { TableQueryPreset } from '../../store/appStore';
 import type { BatchRunSummary } from '../../types/ipc';
-import { statusMeta, type BatchOrderItem, type OrderStatus } from './batchHelpers';
+import { extractOrderNumbers, statusMeta, type BatchOrderItem, type OrderStatus } from './batchHelpers';
 
 interface BatchOrderListProps {
   rawInput: string;
@@ -35,6 +47,11 @@ interface BatchOrderListProps {
   onChangeStatusFilter: (filter: 'all' | OrderStatus) => void;
   onSelectOrder: (orderNo: string) => void;
   onSelectHistoryRun: (run: BatchRunSummary) => void;
+  onExportSingleRepaired: (order: BatchOrderItem) => void;
+  onSendToEditor: (oldCaseNo: string, newCaseNo: string) => void;
+  onSendToWorkQuery: (field: 'caseNo' | 'phoneNo' | 'sysAccept', value: string, autoRun?: boolean) => void;
+  onSendToTableQuery: (preset: TableQueryPreset) => void;
+  showToast: (msg: string, isError?: boolean) => void;
 }
 
 export const BatchOrderList: React.FC<BatchOrderListProps> = React.memo(
@@ -61,7 +78,20 @@ export const BatchOrderList: React.FC<BatchOrderListProps> = React.memo(
     onChangeStatusFilter,
     onSelectOrder,
     onSelectHistoryRun,
+    onExportSingleRepaired,
+    onSendToEditor,
+    onSendToWorkQuery,
+    onSendToTableQuery,
+    showToast,
   }) => {
+    const { showContextMenu } = useContextMenu();
+
+    const copyText = (text: string, label: string) => {
+      if (!text) return;
+      void copyTextToClipboard(text)
+        .then(() => showToast(`已复制${label}`))
+        .catch(() => showToast(`复制${label}失败`, true));
+    };
     const queueColumns: ColumnsType<BatchOrderItem> = useMemo(
       () => [
         {
@@ -164,7 +194,10 @@ export const BatchOrderList: React.FC<BatchOrderListProps> = React.memo(
         ...(counts.uploaded > 0
           ? [{ key: 'uploaded' as const, label: '已上传', count: counts.uploaded, color: 'green' }]
           : []),
-        ...(counts.failed + counts.notFound > 0
+        ...(counts.notFound > 0
+          ? [{ key: 'notFound' as const, label: '未查到', count: counts.notFound, color: 'orange' }]
+          : []),
+        ...(counts.failed > 0
           ? [{ key: 'failed' as const, label: '失败', count: counts.failed, color: 'red' }]
           : []),
       ],
@@ -191,6 +224,62 @@ export const BatchOrderList: React.FC<BatchOrderListProps> = React.memo(
             value={rawInput}
             onChange={(e) => onChangeRawInput(e.target.value)}
             onPaste={onPasteOrders}
+            onContextMenu={(e) => {
+              showContextMenu(e, [
+                { type: 'header', label: `批量订单输入框（已识别 ${parsedCount} 笔）` },
+                {
+                  key: 'paste-extract',
+                  label: '从剪贴板粘贴并自动去重拆行',
+                  icon: <ClipboardPaste size={13} />,
+                  disabled: running,
+                  onClick: () => {
+                    if (!navigator.clipboard?.readText) {
+                      showToast(`当前环境不支持直接读取剪贴板，请使用 ${modShortcut('V')} 粘贴`, true);
+                      return;
+                    }
+                    void navigator.clipboard
+                      .readText()
+                      .then((clip) => {
+                        if (!clip) return;
+                        const extracted = extractOrderNumbers(clip);
+                        if (extracted.length > 0) {
+                          const merged = Array.from(
+                            new Set([...extractOrderNumbers(rawInput), ...extracted]),
+                          );
+                          onChangeRawInput(merged.join('\n'));
+                          showToast(`已从剪贴板提取并去重拆行：共 ${merged.length} 笔订单`);
+                        } else {
+                          onChangeRawInput(rawInput ? `${rawInput}\n${clip}` : clip);
+                        }
+                      })
+                      .catch(() => showToast(`读取剪贴板失败，请使用 ${modShortcut('V')} 粘贴`, true));
+                  },
+                },
+                {
+                  key: 'normalize',
+                  label: '规范化提取并去重拆行',
+                  icon: <ListFilter size={13} />,
+                  disabled: running || parsedCount === 0,
+                  onClick: onNormalizeOrders,
+                },
+                {
+                  key: 'copy-all',
+                  label: '复制全部已识别订单号',
+                  icon: <Copy size={13} />,
+                  disabled: parsedCount === 0,
+                  onClick: () => copyText(extractOrderNumbers(rawInput).join('\n'), '全部订单号'),
+                },
+                { type: 'divider' },
+                {
+                  key: 'clear-input',
+                  label: '清空输入框',
+                  icon: <Eraser size={13} />,
+                  danger: true,
+                  disabled: running || !rawInput,
+                  onClick: () => onChangeRawInput(''),
+                },
+              ]);
+            }}
             placeholder="粘贴任意包含订单号/受理流水的文本（如 2 开头的 18 位数字），粘贴后自动提取并去重拆行…"
             disabled={running}
           />
@@ -325,6 +414,85 @@ export const BatchOrderList: React.FC<BatchOrderListProps> = React.memo(
                   }
                   onRow={(record) => ({
                     onClick: () => onSelectOrder(record.orderNo),
+                    onContextMenu: (e) => {
+                      onSelectOrder(record.orderNo);
+                      const targetCaseNo = record.target?.caseNo ?? '';
+                      const historyCaseNo = record.history[0]?.caseNo ?? '';
+                      showContextMenu(e, [
+                        { type: 'header', label: `订单 ${record.orderNo} · ${statusMeta(record.status).label}` },
+                        {
+                          key: 'view',
+                          label: '查看双栏修复对照',
+                          icon: <Eye size={13} />,
+                          onClick: () => onSelectOrder(record.orderNo),
+                        },
+                        targetCaseNo && historyCaseNo
+                          ? {
+                              key: 'to-editor',
+                              label: '送入「单据修复」精细微调',
+                              icon: <ExternalLink size={13} />,
+                              onClick: () => onSendToEditor(historyCaseNo, targetCaseNo),
+                            }
+                          : null,
+                        record.repairedBytes
+                          ? {
+                              key: 'export-pdf',
+                              label: '导出本单本地修复 PDF…',
+                              icon: <Download size={13} />,
+                              onClick: () => onExportSingleRepaired(record),
+                            }
+                          : null,
+                        { type: 'divider' },
+                        {
+                          key: 'copy-order',
+                          label: `复制订单号 (${record.orderNo})`,
+                          icon: <Copy size={13} />,
+                          onClick: () => copyText(record.orderNo, '订单号'),
+                        },
+                        targetCaseNo
+                          ? {
+                              key: 'copy-target',
+                              label: `复制目标单据号 (${targetCaseNo})`,
+                              icon: <Copy size={13} />,
+                              onClick: () => copyText(targetCaseNo, '目标单据号'),
+                            }
+                          : null,
+                        historyCaseNo
+                          ? {
+                              key: 'copy-history',
+                              label: `复制历史源单据号 (${historyCaseNo})`,
+                              icon: <Copy size={13} />,
+                              onClick: () => copyText(historyCaseNo, '历史源单据号'),
+                            }
+                          : null,
+                        { type: 'divider' },
+                        targetCaseNo
+                          ? {
+                              key: 'go-work',
+                              label: '在「工单核查」中查看目标单',
+                              icon: <Search size={13} />,
+                              onClick: () => onSendToWorkQuery('caseNo', targetCaseNo, true),
+                            }
+                          : {
+                              key: 'go-work-order',
+                              label: '在「工单核查」按受理流水查',
+                              icon: <Search size={13} />,
+                              onClick: () => onSendToWorkQuery('sysAccept', record.orderNo, true),
+                            },
+                        {
+                          key: 'go-tables',
+                          label: '在「五表数据查」中检索',
+                          icon: <Table2 size={13} />,
+                          onClick: () =>
+                            onSendToTableQuery({
+                              table: 'woinfo',
+                              caseNo: targetCaseNo || undefined,
+                              acceptance: targetCaseNo ? undefined : record.orderNo,
+                              autoRun: true,
+                            }),
+                        },
+                      ]);
+                    },
                     style: { cursor: 'pointer' },
                   })}
                 />
@@ -351,6 +519,28 @@ export const BatchOrderList: React.FC<BatchOrderListProps> = React.memo(
                 }
                 onRow={(record) => ({
                   onClick: () => onSelectHistoryRun(record),
+                  onContextMenu: (e) => {
+                    onSelectHistoryRun(record);
+                    showContextMenu(e, [
+                      { type: 'header', label: `历史批次 #${record.id} · ${record.envName || '默认环境'}` },
+                      {
+                        key: 'view-run',
+                        label: '查看批次上传明细',
+                        icon: <Eye size={13} />,
+                        onClick: () => onSelectHistoryRun(record),
+                      },
+                      {
+                        key: 'copy-summary',
+                        label: '复制批次摘要信息',
+                        icon: <Copy size={13} />,
+                        onClick: () =>
+                          copyText(
+                            `批次 #${record.id} | 环境: ${record.envName || '默认'} | 时间: ${record.createdAt} | 总计 ${record.totalOrders} 笔 / 可修 ${record.repairedCount} 笔 / 已传 ${record.uploadedCount} 笔`,
+                            '批次摘要',
+                          ),
+                      },
+                    ]);
+                  },
                   style: { cursor: 'pointer' },
                 })}
               />

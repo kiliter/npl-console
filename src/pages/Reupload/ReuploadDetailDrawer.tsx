@@ -1,8 +1,10 @@
 import React, { useMemo } from 'react';
 import { Alert, Button, Descriptions, Drawer, Space, Tag, Typography } from 'antd';
 import { Copy, FileCode2, RotateCcw } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import type { ReuploadHistoryEntry } from '../../types/ipc';
 import { formatByteSize, formatJsonHtml } from '../../lib/ipc';
+import { modShortcut } from '../../lib/platform';
 import type { SignPicModalInitialValues } from './SignPicReuploadModal';
 
 interface ReuploadDetailDrawerProps {
@@ -14,6 +16,7 @@ interface ReuploadDetailDrawerProps {
 
 export const ReuploadDetailDrawer: React.FC<ReuploadDetailDrawerProps> = React.memo(
   ({ entry, onClose, onCopy, onRetry }) => {
+    const { showContextMenu } = useContextMenu();
     const responseHtml = useMemo(
       () => (entry ? formatJsonHtml(entry.responseDetail || entry.message) : ''),
       [entry],
@@ -140,7 +143,7 @@ export const ReuploadDetailDrawer: React.FC<ReuploadDetailDrawerProps> = React.m
                   label: '推送时间',
                   children: (
                     <span className="mono">
-                      {entry.createdAt.replace('T', ' ').slice(0, 19)}
+                      {entry.createdAt ? entry.createdAt.replace('T', ' ').slice(0, 19) : '—'}
                     </span>
                   ),
                 },
@@ -197,6 +200,43 @@ export const ReuploadDetailDrawer: React.FC<ReuploadDetailDrawerProps> = React.m
               <pre
                 className="v4-code"
                 style={{ maxHeight: 360, margin: 0 }}
+                onContextMenu={(e) => {
+                  const sel = window.getSelection()?.toString().trim() ?? '';
+                  showContextMenu(e, [
+                    { type: 'header', label: `补传响应 · #${entry.id}` },
+                    sel
+                      ? {
+                          key: 'copy-sel',
+                          label: '复制选中文本',
+                          icon: <Copy size={13} />,
+                          shortcut: modShortcut('C'),
+                          onClick: () => onCopy(sel, '选中文本'),
+                        }
+                      : null,
+                    {
+                      key: 'copy-res',
+                      label: '复制原始响应详情',
+                      icon: <Copy size={13} />,
+                      onClick: () => onCopy(entry.responseDetail || entry.message, '原始响应'),
+                    },
+                    {
+                      key: 'retry',
+                      label: '复用参数重新发起补传',
+                      icon: <RotateCcw size={13} />,
+                      onClick: () => {
+                        const target = entry;
+                        onClose();
+                        onRetry({
+                          crmId: target.crmId,
+                          region: target.region,
+                          picSeq: target.picSeq,
+                          custType: target.custType || '3',
+                          signType: target.signType || '1',
+                        });
+                      },
+                    },
+                  ]);
+                }}
                 dangerouslySetInnerHTML={{ __html: responseHtml }}
               />
             </div>

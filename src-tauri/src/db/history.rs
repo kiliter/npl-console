@@ -1,6 +1,6 @@
 use rusqlite::{params, OptionalExtension, Row};
 
-use super::{now_iso, Database, NewApiLog, MAX_API_LOGS, MAX_QUERY_HISTORY};
+use super::{clamp_limit, now_iso, Database, NewApiLog, MAX_API_LOGS, MAX_QUERY_HISTORY};
 use crate::models::{ApiLogEntry, QueryHistoryEntry};
 
 fn map_query_history_row(row: &Row<'_>) -> rusqlite::Result<QueryHistoryEntry> {
@@ -149,7 +149,7 @@ impl Database {
 
     /// 严格按首次插入时间倒排（`ORDER BY created_at DESC, id DESC`）返回查询历史。
     pub fn list_query_history(&self, limit: usize) -> Result<Vec<QueryHistoryEntry>, String> {
-        let cap = if limit == 0 { 50 } else { limit as i64 };
+        let cap = clamp_limit(limit, 50);
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -186,9 +186,12 @@ impl Database {
     }
 
     fn insert_api_log_row(&self, entry: &NewApiLog, created_at: &str) -> Result<i64, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启接口日志写入事务失败：{e}"))?;
         {
-            let mut stmt = self
-                .conn
+            let mut stmt = tx
                 .prepare_cached(
                     "INSERT INTO api_logs
                      (created_at, env_name, label, method, url, content_type, request_body, status, state, duration_ms, response_body)
@@ -211,14 +214,16 @@ impl Database {
             .map_err(|e| format!("写入接口日志失败：{e}"))?;
         }
 
-        let id = self.conn.last_insert_rowid();
-        // 基于 rowid B-Tree 直接范围裁剪，避免 NOT IN 物化 500 行子集。
-        if let Ok(mut prune) = self.conn.prepare_cached(
+        let id = tx.last_insert_rowid();
+        // 基于 rowid B-Tree 直接范围裁剪，并与 INSERT 合并单次事务减少 WAL 写放大。
+        if let Ok(mut prune) = tx.prepare_cached(
             "DELETE FROM api_logs
              WHERE id <= (SELECT id FROM api_logs ORDER BY id DESC LIMIT 1 OFFSET ?1)",
         ) {
             let _ = prune.execute(params![MAX_API_LOGS]);
         }
+        tx.commit()
+            .map_err(|e| format!("提交接口日志写入事务失败：{e}"))?;
         Ok(id)
     }
 
@@ -249,7 +254,7 @@ impl Database {
     }
 
     pub fn list_api_logs(&self, limit: usize) -> Result<Vec<ApiLogEntry>, String> {
-        let cap = if limit == 0 { 200 } else { limit as i64 };
+        let cap = clamp_limit(limit, 200);
         let mut stmt = self
             .conn
             .prepare_cached(

@@ -108,7 +108,8 @@ pub fn compute_pic_md5(pic_content: &str) -> String {
     out
 }
 
-/// 1:1 移植 `lib/core/contracts.dart` 的 `detectType`，基于实际文件魔数判断类型。
+/// 1:1 移植 `lib/core/contracts.dart` 的 `detectType`，基于实际文件魔数判断类型，
+/// 并拦截网关/SSO 返回的 HTML 页面（覆盖 text / pdf / image / binary）。
 pub fn detect_file_type(bytes: &[u8], expected: &str) -> Result<&'static str, String> {
     if bytes.starts_with(&[37, 80, 68, 70]) {
         return Ok("pdf");
@@ -120,17 +121,23 @@ pub fn detect_file_type(bytes: &[u8], expected: &str) -> Result<&'static str, St
     {
         return Ok("image");
     }
-    if bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Ok("image");
     }
+
+    let sample_len = bytes.len().min(256);
+    let sample = String::from_utf8_lossy(&bytes[..sample_len])
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .to_lowercase();
+    if sample.starts_with("<!doctype html")
+        || sample.starts_with("<html")
+        || sample.starts_with("<script")
+    {
+        return Err("服务返回 HTML 页面，请检查地址或登录状态".to_string());
+    }
+
     if expected == "text" {
-        let sample_len = bytes.len().min(100);
-        let sample = String::from_utf8_lossy(&bytes[..sample_len])
-            .trim_start()
-            .to_lowercase();
-        if sample.starts_with("<!doctype html") || sample.starts_with("<html") {
-            return Err("服务返回 HTML 页面，请检查地址或登录状态".to_string());
-        }
         return Ok("text");
     }
     Ok("binary")

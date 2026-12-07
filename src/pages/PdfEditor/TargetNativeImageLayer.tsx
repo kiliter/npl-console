@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Button, Dropdown } from 'antd';
-import type { MenuProps } from 'antd';
+import { Button } from 'antd';
 import { Copy, ImagePlus, RotateCcw, Trash2, X, ZoomIn } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import type { PdfDetectedImage } from '../../lib/pdfEngine';
 import type { EditorErasedRegion } from './types';
 
@@ -39,6 +39,7 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
   }) => {
     const [hoveredImgId, setHoveredImgId] = useState<string | null>(null);
     const [hoveredErasedId, setHoveredErasedId] = useState<string | null>(null);
+    const { showContextMenu } = useContextMenu();
 
     const erasedSourceIds = useMemo(() => {
       const set = new Set<string>();
@@ -73,90 +74,93 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
       [selectedNativeImgId, visibleImages],
     );
 
-    const buildNativeContextMenu = (img: PdfDetectedImage): MenuProps['items'] => [
-      {
-        key: 'inspect',
-        icon: <ZoomIn size={13} />,
-        label: '放大查看 / 大小与 Base64',
-        onClick: () => {
-          onInspectTargetImage(pageIndex, img);
-          onSelectNativeImg(null);
+    const openNativeContextMenu = (e: React.MouseEvent, img: PdfDetectedImage) => {
+      onSelectNativeImg(img);
+      showContextMenu(e, [
+        {
+          type: 'header',
+          label: `${img.label} · ${img.pixelWidth}×${img.pixelHeight}`,
         },
-      },
-      {
-        key: 'copy-b64',
-        icon: <Copy size={13} />,
-        label: '复制 Base64',
-        onClick: () => {
-          onCopyTargetImageBase64(pageIndex, img);
-          onSelectNativeImg(null);
+        {
+          key: 'inspect',
+          icon: <ZoomIn size={13} />,
+          label: '放大查看 / 大小与 Base64',
+          onClick: () => {
+            onInspectTargetImage(pageIndex, img);
+            onSelectNativeImg(null);
+          },
         },
-      },
-      {
-        key: 'to-shared',
-        icon: <ImagePlus size={13} />,
-        label: '收入共享素材区',
-        onClick: () => {
-          onExtractTargetImageToShared(pageIndex, img);
-          onSelectNativeImg(null);
+        {
+          key: 'copy-b64',
+          icon: <Copy size={13} />,
+          label: '复制图片 Base64',
+          onClick: () => {
+            onCopyTargetImageBase64(pageIndex, img);
+            onSelectNativeImg(null);
+          },
         },
-      },
-      { type: 'divider' },
-      {
-        key: 'delete-native',
-        icon: <Trash2 size={13} />,
-        label: '删除此原图（纯白擦除）',
-        danger: true,
-        onClick: () => {
-          onDeleteTargetImage(pageIndex, img);
-          onSelectNativeImg(null);
+        {
+          key: 'to-shared',
+          icon: <ImagePlus size={13} />,
+          label: '收入共享素材区',
+          onClick: () => {
+            onExtractTargetImageToShared(pageIndex, img);
+            onSelectNativeImg(null);
+          },
         },
-      },
-    ];
+        { type: 'divider' },
+        {
+          key: 'delete-native',
+          icon: <Trash2 size={13} />,
+          label: '删除此原图（纯白擦除）',
+          shortcut: 'Del',
+          danger: true,
+          onClick: () => {
+            onDeleteTargetImage(pageIndex, img);
+            onSelectNativeImg(null);
+          },
+        },
+      ]);
+    };
 
     return (
       <>
-        {/* 1. 未删除的目标原生图热区（支持单击菜单 + 右键菜单） */}
+        {/* 1. 未删除的目标原生图热区（支持单击菜单 + 统一全局右键菜单） */}
         {visibleImages.map((img, rank) => {
           const isSelected = selectedNativeImgId === img.id;
           const isHovered = hoveredImgId === img.id;
           return (
-            <Dropdown
+            <div
               key={`target-native-${img.id}`}
-              trigger={['contextMenu']}
-              menu={{ items: buildNativeContextMenu(img) }}
-            >
-              <div
-                onMouseEnter={() => setHoveredImgId(img.id)}
-                onMouseLeave={() => setHoveredImgId((prev) => (prev === img.id ? null : prev))}
-                onContextMenu={() => onSelectNativeImg(img)}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectNativeImg(isSelected ? null : img);
-                }}
-                style={{
-                  position: 'absolute',
-                  left: `${img.rect.x * 100}%`,
-                  top: `${img.rect.y * 100}%`,
-                  width: `${img.rect.width * 100}%`,
-                  height: `${img.rect.height * 100}%`,
-                  borderRadius: 3,
-                  cursor: 'pointer',
-                  border: isSelected
-                    ? '1.5px solid #0284c7'
-                    : isHovered
-                      ? '1.5px dashed #0284c7'
-                      : '1px dashed rgba(2, 132, 199, 0.22)',
-                  background: isSelected
-                    ? 'rgba(2, 132, 199, 0.08)'
-                    : isHovered
-                      ? 'rgba(2, 132, 199, 0.05)'
-                      : 'transparent',
-                  transition: 'border-color 0.1s, background-color 0.1s',
-                  zIndex: 4 + rank,
-                }}
-              />
-            </Dropdown>
+              onMouseEnter={() => setHoveredImgId(img.id)}
+              onMouseLeave={() => setHoveredImgId((prev) => (prev === img.id ? null : prev))}
+              onContextMenu={(e) => openNativeContextMenu(e, img)}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectNativeImg(isSelected ? null : img);
+              }}
+              style={{
+                position: 'absolute',
+                left: `${img.rect.x * 100}%`,
+                top: `${img.rect.y * 100}%`,
+                width: `${img.rect.width * 100}%`,
+                height: `${img.rect.height * 100}%`,
+                borderRadius: 3,
+                cursor: 'pointer',
+                border: isSelected
+                  ? '1.5px solid #0284c7'
+                  : isHovered
+                    ? '1.5px dashed #0284c7'
+                    : '1px dashed rgba(2, 132, 199, 0.22)',
+                background: isSelected
+                  ? 'rgba(2, 132, 199, 0.08)'
+                  : isHovered
+                    ? 'rgba(2, 132, 199, 0.05)'
+                    : 'transparent',
+                transition: 'border-color 0.1s, background-color 0.1s',
+                zIndex: 4 + rank,
+              }}
+            />
           );
         })}
 
@@ -171,6 +175,20 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
                 setHoveredErasedId((prev) => (prev === region.id ? null : prev))
               }
               onClick={(e) => e.stopPropagation()}
+              onContextMenu={(e) =>
+                showContextMenu(e, [
+                  {
+                    type: 'header',
+                    label: `已擦除区域${region.label ? ` · ${region.label}` : ''}`,
+                  },
+                  {
+                    key: 'restore',
+                    label: '恢复被擦除的原图',
+                    icon: <RotateCcw size={13} />,
+                    onClick: () => onRestoreErasedRegion(region.id),
+                  },
+                ])
+              }
               style={{
                 position: 'absolute',
                 left: `${region.x * 100}%`,

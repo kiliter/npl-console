@@ -232,7 +232,7 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = React.memo(
           <Tooltip title="撤销 (Ctrl/⌘+Z)">
             <Button size="small" disabled={!canUndo} icon={<Undo2 size={12} />} onClick={onUndo} />
           </Tooltip>
-          <Tooltip title="重做 (Ctrl/⌘+Shift+Z)">
+          <Tooltip title="重做 (Ctrl/⌘+Shift+Z 或 Ctrl+Y)">
             <Button size="small" disabled={!canRedo} icon={<Redo2 size={12} />} onClick={onRedo} />
           </Tooltip>
 

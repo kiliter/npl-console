@@ -14,6 +14,16 @@ use crate::models::{MigrationReport, DEFAULT_THEME};
 
 pub(crate) const MAX_QUERY_HISTORY: i64 = 50;
 pub(crate) const MAX_API_LOGS: i64 = 500;
+pub(crate) const MAX_LIST_LIMIT: usize = 1000;
+
+pub(crate) fn clamp_limit(limit: usize, default: usize) -> i64 {
+    let effective = if limit == 0 {
+        default
+    } else {
+        limit.min(MAX_LIST_LIMIT)
+    };
+    effective as i64
+}
 
 /// 写入 `api_logs` 表的输入结构（绝不含 JWT / 密钥明文）。
 #[derive(Debug, Clone)]
@@ -281,7 +291,7 @@ pub(crate) fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
-fn reject_symlink(path: &Path, message: &str) -> Result<(), String> {
+pub(crate) fn reject_symlink(path: &Path, message: &str) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(message.to_string());

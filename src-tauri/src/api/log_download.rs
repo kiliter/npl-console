@@ -1,20 +1,21 @@
-use std::fs;
-use std::io::Write as _;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Map, Value};
+use tokio::io::AsyncWriteExt as _;
 use url::Url;
 
 use super::client::{
-    default_downloads_dir, header_str, header_str_by_name, load_auth_context, record_post_log,
-    sanitize_path_component, truncate_log_bytes, value_as_string,
+    default_downloads_dir, format_display_path, header_str, header_str_by_name,
+    load_auth_context_async, record_post_log_async, sanitize_path_component, truncate_log_bytes,
+    unique_temp_path, value_as_string,
 };
 use super::logs::{base_name, list_log_center, log_app_label_and_base_url};
 use super::ENDPOINT_LOG_DOWNLOAD;
-use crate::db::Database;
+use crate::db::{reject_symlink, Database};
 use crate::models::{LogDownloadRequest, LogDownloadResponse};
 
 const MAX_LOG_RELOCATE: usize = 3;
@@ -32,7 +33,11 @@ fn resolve_log_target_path(
     let prefix = if center_flag.is_empty() {
         sanitize_path_component(instance)
     } else {
-        format!("中心{}_{}", center_flag, sanitize_path_component(instance))
+        format!(
+            "中心{}_{}",
+            sanitize_path_component(center_flag),
+            sanitize_path_component(instance)
+        )
     };
     default_downloads_dir().join(format!("{prefix}_{}", sanitize_path_component(file_name)))
 }
@@ -69,13 +74,56 @@ fn build_download_chunk_url(
     Ok((url, Value::Object(query_summary).to_string()))
 }
 
-/// 分片流式下载日志文件（1.5MB 分片，支持 HTTP 409 轮转按 `fileKey` 重新定位）。
+async fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match tokio::fs::rename(from, to).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == ErrorKind::PermissionDenied && attempt < 3 => {
+                last_err = Some(err);
+                tokio::time::sleep(Duration::from_millis(60 * (attempt + 1) as u64)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::new(ErrorKind::PermissionDenied, "rename failed")))
+}
+
+async fn finalize_downloaded_file(part_path: &Path, target_path: &Path) -> Result<(), String> {
+    if tokio::fs::try_exists(target_path).await.unwrap_or(false) {
+        let bak_path = unique_temp_path(target_path, "bak");
+        if let Err(err) = rename_with_retry(target_path, &bak_path).await {
+            return Err(format!(
+                "替换已有日志文件失败（目标可能被其他程序占用，临时分片保留于 {}）：{err}",
+                format_display_path(part_path)
+            ));
+        }
+        if let Err(err) = rename_with_retry(part_path, target_path).await {
+            let _ = rename_with_retry(&bak_path, target_path).await;
+            return Err(format!(
+                "保存最终日志文件失败（已回滚原文件，临时分片保留于 {}）：{err}",
+                format_display_path(part_path)
+            ));
+        }
+        let _ = tokio::fs::remove_file(&bak_path).await;
+    } else if let Err(err) = rename_with_retry(part_path, target_path).await {
+        return Err(format!(
+            "保存最终日志文件失败（临时分片保留于 {}）：{err}",
+            format_display_path(part_path)
+        ));
+    }
+    Ok(())
+}
+
+/// 分片流式下载日志文件（1.5MB 分片，异步写盘，支持 HTTP 409 轮转按 `fileKey` 重新定位，
+/// 长耗时下载自动刷新 JWT，且汇总记录单条 `api_logs` 避免写放大与刷屏）。
 pub async fn download_log_file(
     db: &Arc<Mutex<Database>>,
     client: &reqwest::Client,
     req: &LogDownloadRequest,
 ) -> Result<LogDownloadResponse, String> {
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
     let (app_label, app_base_url) = log_app_label_and_base_url(&auth.settings, &req.app)?;
 
     let instance = req.instance.trim();
@@ -94,24 +142,33 @@ pub async fn download_log_file(
     let target_path =
         resolve_log_target_path(req.save_path.as_deref(), center_flag, instance, &file_name);
 
+    reject_symlink(&target_path, "目标日志路径不能是符号链接")?;
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("创建目标目录失败：{e}"))?;
         }
     }
 
-    let part_path = PathBuf::from(format!("{}.part", target_path.to_string_lossy()));
-    let mut sink = fs::File::create(&part_path).map_err(|e| format!("创建临时分片文件失败：{e}"))?;
+    let part_path = unique_temp_path(&target_path, "part");
+    let mut sink = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("创建临时分片文件失败：{e}"))?;
+
+    let base_download_url = format!(
+        "{}{}",
+        app_base_url.trim_end_matches('/'),
+        ENDPOINT_LOG_DOWNLOAD
+    );
+    let overall_started = Instant::now();
+    let mut chunks_count: usize = 0;
+    let mut relocations: usize = 0;
+    let mut last_status: Option<u16> = None;
 
     let download_result: Result<(String, u64), String> = async {
         let mut offset: u64 = 0;
         let mut total: Option<u64> = None;
-        let mut relocations: usize = 0;
-        let base_download_url = format!(
-            "{}{}",
-            app_base_url.trim_end_matches('/'),
-            ENDPOINT_LOG_DOWNLOAD
-        );
 
         while total.map(|t| offset < t).unwrap_or(true) {
             let (url, req_log_body) = build_download_chunk_url(
@@ -124,19 +181,21 @@ pub async fn download_log_file(
             )?;
             let url_str = url.to_string();
             let started = Instant::now();
+            // 长耗时下载分片循环内按需刷新缓存 JWT（O(1) 命中，超过 10 分钟窗口自动重签）。
+            let token = auth.fresh_token()?;
 
             let resp = match client
                 .post(url)
                 .header(CONTENT_TYPE, FORM_CONTENT_TYPE)
-                .header("kkk", &auth.token)
-                .header("agAuthorization", &auth.token)
+                .header("kkk", &token)
+                .header("agAuthorization", &token)
                 .send()
                 .await
             {
                 Ok(r) => r,
                 Err(err) => {
                     let msg = format!("请求未完成：{err}");
-                    record_post_log(
+                    record_post_log_async(
                         db,
                         &auth.env_name,
                         url_str,
@@ -146,58 +205,57 @@ pub async fn download_log_file(
                         false,
                         started.elapsed().as_millis() as i64,
                         msg.clone(),
-                    );
+                    )
+                    .await;
                     return Err(msg);
                 }
             };
 
             let status = resp.status().as_u16();
+            last_status = Some(status);
             let resp_ct = header_str(resp.headers(), CONTENT_TYPE);
             let x_file_size = header_str_by_name(resp.headers(), "x-file-size");
             let x_chunk_offset = header_str_by_name(resp.headers(), "x-chunk-offset");
             let raw_key = header_str_by_name(resp.headers(), "x-file-key");
             let raw_name = header_str_by_name(resp.headers(), "x-file-name");
 
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取日志分片字节失败：{e}"))?;
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!("读取日志分片字节失败：{e}");
+                    record_post_log_async(
+                        db,
+                        &auth.env_name,
+                        url_str,
+                        FORM_CONTENT_TYPE,
+                        req_log_body,
+                        Some(status),
+                        false,
+                        started.elapsed().as_millis() as i64,
+                        msg.clone(),
+                    )
+                    .await;
+                    return Err(msg);
+                }
+            };
             let duration_ms = started.elapsed().as_millis() as i64;
             let is_binary = resp_ct.starts_with("application/octet-stream");
-            let log_response = if is_binary {
-                format!(
-                    "日志分片 · {} 字节 · offset {} / 文件 {} 字节",
-                    bytes.len(),
-                    if x_chunk_offset.is_empty() {
-                        "—"
-                    } else {
-                        x_chunk_offset.as_str()
-                    },
-                    if x_file_size.is_empty() {
-                        "—"
-                    } else {
-                        x_file_size.as_str()
-                    }
-                )
-            } else {
-                truncate_log_bytes(&bytes)
-            };
-
-            record_post_log(
-                db,
-                &auth.env_name,
-                url_str,
-                FORM_CONTENT_TYPE,
-                req_log_body,
-                Some(status),
-                status == 200,
-                duration_ms,
-                log_response,
-            );
 
             // 文件轮转（409）：按 fileKey 重新定位同副本同目录中的新文件名，从当前 offset 续传。
             if status == 409 && !file_key.is_empty() && relocations < MAX_LOG_RELOCATE {
                 relocations += 1;
+                record_post_log_async(
+                    db,
+                    &auth.env_name,
+                    url_str,
+                    FORM_CONTENT_TYPE,
+                    req_log_body,
+                    Some(status),
+                    false,
+                    duration_ms,
+                    format!("文件轮转（HTTP 409），触发第 {relocations} 次 fileKey 重定位"),
+                )
+                .await;
                 let dir = path.rfind('/').map(|idx| &path[..idx]).unwrap_or("");
                 let instances = list_log_center(
                     db,
@@ -230,6 +288,18 @@ pub async fn download_log_file(
             }
 
             if status != 200 {
+                record_post_log_async(
+                    db,
+                    &auth.env_name,
+                    url_str,
+                    FORM_CONTENT_TYPE,
+                    req_log_body,
+                    Some(status),
+                    false,
+                    duration_ms,
+                    truncate_log_bytes(&bytes),
+                )
+                .await;
                 let desc = serde_json::from_slice::<Value>(&bytes)
                     .ok()
                     .and_then(|v| v.get("resultDesc").cloned())
@@ -239,6 +309,18 @@ pub async fn download_log_file(
                 return Err(format!("日志下载失败（HTTP {status}）：{desc}"));
             }
             if !is_binary {
+                record_post_log_async(
+                    db,
+                    &auth.env_name,
+                    url_str,
+                    FORM_CONTENT_TYPE,
+                    req_log_body,
+                    Some(status),
+                    false,
+                    duration_ms,
+                    truncate_log_bytes(&bytes),
+                )
+                .await;
                 return Err(format!(
                     "下载接口未返回文件分片，请检查{app_label}地址或登录状态"
                 ));
@@ -272,36 +354,59 @@ pub async fn download_log_file(
                 ));
             }
 
-            let take = bytes.len().min((expected_total - offset) as usize);
+            let remaining = usize::try_from(expected_total - offset).unwrap_or(usize::MAX);
+            let take = bytes.len().min(remaining);
             sink.write_all(&bytes[..take])
+                .await
                 .map_err(|e| format!("写入本地日志分片失败：{e}"))?;
             offset += take as u64;
+            chunks_count += 1;
         }
 
         sink.flush()
+            .await
             .map_err(|e| format!("刷新日志文件缓冲失败：{e}"))?;
         Ok((file_name, offset))
     }
     .await;
 
     drop(sink);
+    let summary_req_body = json!({
+        "app": req.app.trim(),
+        "instance": instance,
+        "path": path,
+        "centerflag": center_flag,
+        "chunks": chunks_count,
+        "relocations": relocations,
+    })
+    .to_string();
+
     match download_result {
         Ok((final_name, size)) => {
-            if target_path.exists() {
-                let _ = fs::remove_file(&target_path);
-            }
-            fs::rename(&part_path, &target_path).map_err(|e| {
-                let _ = fs::remove_file(&part_path);
-                format!("保存最终日志文件失败：{e}")
-            })?;
+            finalize_downloaded_file(&part_path, &target_path).await?;
+            let total_ms = overall_started.elapsed().as_millis() as i64;
+            record_post_log_async(
+                db,
+                &auth.env_name,
+                base_download_url,
+                FORM_CONTENT_TYPE,
+                summary_req_body,
+                last_status.or(Some(200)),
+                true,
+                total_ms,
+                format!(
+                    "日志下载完成 · {size} 字节 · {chunks_count} 分片 · 轮转重定位 {relocations} 次 · {final_name}"
+                ),
+            )
+            .await;
             Ok(LogDownloadResponse {
                 file_name: final_name,
-                saved_path: target_path.to_string_lossy().into_owned(),
+                saved_path: format_display_path(&target_path),
                 size,
             })
         }
         Err(err) => {
-            let _ = fs::remove_file(&part_path);
+            let _ = tokio::fs::remove_file(&part_path).await;
             Err(err)
         }
     }

@@ -1,8 +1,9 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from 'antd';
 import { CloudUpload, Code2, FileText, Image as ImageIcon, PenLine, Search, Upload } from 'lucide-react';
 import { useAppStore } from '../../store/appStore';
 import { deleteQueryHistory, extractErrorMessage, queryWorks } from '../../lib/ipc';
+import { copyTextToClipboard } from '../../lib/platform';
 import type { JsonRecord, QueryHistoryEntry } from '../../types/ipc';
 import { WorkPdfPanel } from './WorkPdfPanel';
 import { WorkMessagePanel } from './WorkMessagePanel';
@@ -30,10 +31,13 @@ export const WorkQueryPage: React.FC = () => {
   const {
     settings,
     queryHistory,
+    workQueryPreset,
+    clearWorkQueryPreset,
     refreshQueryHistory,
     refreshLogs,
     sendToEditor,
     sendToReupload,
+    sendToTableQuery,
     showToast,
   } = useAppStore();
 
@@ -52,6 +56,17 @@ export const WorkQueryPage: React.FC = () => {
   const [subTab, setSubTab] = useState<WorkSubTab>('details');
   const [detailFilter, setDetailFilter] = useState<string>('');
   const [uploadModalOpen, setUploadModalOpen] = useState<boolean>(false);
+
+  const querySeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      querySeqRef.current += 1;
+    };
+  }, []);
 
   const activeWork = useMemo<JsonRecord | null>(() => {
     if (!works.length) return null;
@@ -80,6 +95,7 @@ export const WorkQueryPage: React.FC = () => {
         return;
       }
 
+      const seq = ++querySeqRef.current;
       setLoading(true);
       setHistoryOpen(false);
       try {
@@ -92,6 +108,7 @@ export const WorkQueryPage: React.FC = () => {
           rangeMode: isCaseNo ? false : qRange,
           forceRefresh,
         });
+        if (!mountedRef.current || seq !== querySeqRef.current) return;
         void refreshLogs();
         void refreshQueryHistory();
         setWorks(res.works);
@@ -107,9 +124,12 @@ export const WorkQueryPage: React.FC = () => {
           showToast('未查询到匹配工单', true);
         }
       } catch (err) {
+        if (!mountedRef.current || seq !== querySeqRef.current) return;
         showToast(`工单查询失败：${extractErrorMessage(err)}`, true);
       } finally {
-        setLoading(false);
+        if (mountedRef.current && seq === querySeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [endMonth, field, rangeMode, refreshLogs, refreshQueryHistory, showToast, startMonth, value]
@@ -121,6 +141,37 @@ export const WorkQueryPage: React.FC = () => {
     },
     [executeQuery]
   );
+
+  useEffect(() => {
+    if (!workQueryPreset) return;
+    const { field: nextField, value: nextValue, autoRun = true } = workQueryPreset;
+    clearWorkQueryPreset();
+    setField(nextField);
+    setValue(nextValue);
+    if (nextField !== 'caseNo') {
+      const range = getRecentMonthsRange(3);
+      setRangeMode(true);
+      setStartMonth(range.startMonth);
+      setEndMonth(range.endMonth);
+      if (autoRun) {
+        void executeQuery({
+          field: nextField,
+          value: nextValue,
+          startMonth: range.startMonth,
+          endMonth: range.endMonth,
+          rangeMode: true,
+        });
+      }
+    } else if (autoRun) {
+      void executeQuery({
+        field: nextField,
+        value: nextValue,
+        startMonth,
+        endMonth,
+        rangeMode: false,
+      });
+    }
+  }, [workQueryPreset, clearWorkQueryPreset, endMonth, executeQuery, startMonth]);
 
   const handleApplyHistory = useCallback(
     (entry: QueryHistoryEntry) => {
@@ -194,8 +245,7 @@ export const WorkQueryPage: React.FC = () => {
     (label: string, val: unknown) => {
       const text = String(val ?? '');
       if (!text || text === '—') return;
-      navigator.clipboard
-        ?.writeText(text)
+      void copyTextToClipboard(text)
         .then(() => showToast(`已复制${label}：${text.slice(0, 42)}`))
         .catch(() => showToast('复制失败', true));
     },
@@ -237,6 +287,10 @@ export const WorkQueryPage: React.FC = () => {
         onTogglePickCase={togglePickCase}
         onClearPicked={handleClearPicked}
         onSendPickedToEditor={handleSendPickedToEditor}
+        onCopyField={copyField}
+        onSendToEditor={sendToEditor}
+        onSendToReupload={sendToReupload}
+        onSendToTableQuery={sendToTableQuery}
       />
 
       <section className="work-main">
@@ -308,6 +362,26 @@ export const WorkQueryPage: React.FC = () => {
             detailFilter={detailFilter}
             onDetailFilterChange={setDetailFilter}
             onCopyField={copyField}
+            onQuickQuery={(qField, qVal) => {
+              setField(qField);
+              setValue(qVal);
+              if (qField === 'caseNo') {
+                void executeQuery({ field: qField, value: qVal, startMonth, endMonth, rangeMode: false });
+              } else {
+                const range = getRecentMonthsRange(3);
+                setRangeMode(true);
+                setStartMonth(range.startMonth);
+                setEndMonth(range.endMonth);
+                void executeQuery({
+                  field: qField,
+                  value: qVal,
+                  startMonth: range.startMonth,
+                  endMonth: range.endMonth,
+                  rangeMode: true,
+                });
+              }
+            }}
+            onSendToTableQuery={sendToTableQuery}
           />
         ) : subTab === 'pdf' ? (
           <div className="sec-fill">

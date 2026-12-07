@@ -31,6 +31,8 @@ export interface PdfThumbnailRailProps {
   activePageIndex: number;
   /** 点击某页缩略图回调（0-based） */
   onSelectPage: (pageIndex: number) => void;
+  /** 可选：右键点击某页缩略图回调（0-based） */
+  onPageContextMenu?: (pageIndex: number, event: React.MouseEvent) => void;
   /** 排布方向：vertical（纵向左侧导航栏）或 horizontal（横向紧凑条），默认 vertical */
   orientation?: 'vertical' | 'horizontal';
   /** 可选文档变更令牌 */
@@ -69,6 +71,7 @@ const PdfThumbnailRailBase = React.forwardRef<
       pages,
       activePageIndex,
       onSelectPage,
+      onPageContextMenu,
       orientation = 'vertical',
       docToken,
       scrollRef,
@@ -195,7 +198,7 @@ const PdfThumbnailRailBase = React.forwardRef<
 
         expectedProgrammaticPosRef.current = targetPos;
         isSmoothScrollingRef.current = behavior === 'smooth';
-        suppressUntilRef.current = Date.now() + (behavior === 'smooth' ? 220 : 32);
+        suppressUntilRef.current = Date.now() + (behavior === 'smooth' ? 520 : 32);
 
         if (isHorizontal) {
           container.scrollTo({ left: targetPos, behavior });
@@ -278,7 +281,7 @@ const PdfThumbnailRailBase = React.forwardRef<
       >
         {pages.map((page) => (
           <PdfThumbnailItem
-            key={page.pageIndex}
+            key={`${bytesFp}-${docToken ?? ''}-${page.pageIndex}`}
             bytes={bytes}
             bytesFp={bytesFp}
             docToken={docToken}
@@ -293,6 +296,7 @@ const PdfThumbnailRailBase = React.forwardRef<
             highlightLabel={highlightLabel}
             scrollRootRef={internalScrollRef}
             onSelect={onSelectPage}
+            onContextMenu={onPageContextMenu}
             registerItemEl={registerItemEl}
           />
         ))}

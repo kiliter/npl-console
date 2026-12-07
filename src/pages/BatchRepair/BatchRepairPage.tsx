@@ -1,6 +1,7 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BatchRunSummary } from '../../types/ipc';
 import { extractErrorMessage, saveBytesWithDialog } from '../../lib/ipc';
+import { sanitizeFileName } from '../../lib/platform';
 import { bytesToBase64 } from '../../lib/pdfEngine';
 import { useAppStore } from '../../store/appStore';
 import {
@@ -23,6 +24,8 @@ export const BatchRepairPage: React.FC = () => {
     refreshBatchRuns,
     refreshLogs,
     sendToEditor,
+    sendToWorkQuery,
+    sendToTableQuery,
     showToast,
   } = useAppStore();
 
@@ -36,6 +39,19 @@ export const BatchRepairPage: React.FC = () => {
   const [rebuilding, setRebuilding] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
   const stopAnalyzeRef = useRef(false);
+  const analyzeSeqRef = useRef(0);
+  const rebuildSeqMapRef = useRef<Map<string, number>>(new Map());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopAnalyzeRef.current = true;
+      analyzeSeqRef.current += 1;
+      rebuildSeqMapRef.current.clear();
+    };
+  }, []);
 
   const parsedNumbers = useMemo(() => extractOrderNumbers(rawInput), [rawInput]);
 
@@ -101,6 +117,7 @@ export const BatchRepairPage: React.FC = () => {
       return;
     }
 
+    const batchSeq = ++analyzeSeqRef.current;
     setSideTab('queue');
     setSelectedHistoryRun(null);
     setStatusFilter('all');
@@ -121,7 +138,7 @@ export const BatchRepairPage: React.FC = () => {
 
     let repaired = 0;
     for (const orderNo of nums) {
-      if (stopAnalyzeRef.current) break;
+      if (stopAnalyzeRef.current || !mountedRef.current || batchSeq !== analyzeSeqRef.current) break;
       setOrders((prev) =>
         prev.map((o) =>
           o.orderNo === orderNo
@@ -137,9 +154,11 @@ export const BatchRepairPage: React.FC = () => {
 
       try {
         const result = await analyzeSingleOrder(orderNo, settings);
+        if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
         if (result.status === 'repaired') repaired += 1;
         setOrders((prev) => prev.map((o) => (o.orderNo === orderNo ? result : o)));
       } catch (err) {
+        if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
         const msg = extractErrorMessage(err);
         setOrders((prev) =>
           prev.map((o) =>
@@ -157,6 +176,20 @@ export const BatchRepairPage: React.FC = () => {
       }
     }
 
+    if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
+    if (stopAnalyzeRef.current) {
+      setOrders((prev) =>
+        prev.map((o) =>
+          o.status === 'pending'
+            ? {
+                ...o,
+                stageText: '已停止',
+                summary: '批量诊断已手动停止，可重新点击「近三月只读分析」继续',
+              }
+            : o,
+        ),
+      );
+    }
     setRunning(false);
     void refreshLogs();
     showToast(
@@ -172,17 +205,20 @@ export const BatchRepairPage: React.FC = () => {
 
   const handleToggleRepairItem = useCallback(
     async (order: BatchOrderItem, itemId: string) => {
-      if (!order.target || order.history.length === 0) return;
+      if (rebuilding || order.status === 'uploaded' || !order.target || order.history.length === 0) return;
       const nextItems = order.items.map((it) =>
         it.id === itemId ? { ...it, checked: !it.checked } : it,
       );
+      const nextSeq = (rebuildSeqMapRef.current.get(order.orderNo) ?? 0) + 1;
+      rebuildSeqMapRef.current.set(order.orderNo, nextSeq);
       setRebuilding(true);
       try {
         const checkedCount = nextItems.filter((it) => it.fixable && it.checked).length;
         const synthesized = await synthesizeOrderPdf(order.target, order.history, nextItems);
+        if (!mountedRef.current || rebuildSeqMapRef.current.get(order.orderNo) !== nextSeq) return;
         setOrders((prev) =>
           prev.map((o) =>
-            o.orderNo === order.orderNo
+            o.orderNo === order.orderNo && o.status !== 'uploaded'
               ? {
                   ...o,
                   items: nextItems,
@@ -199,20 +235,27 @@ export const BatchRepairPage: React.FC = () => {
         );
         showToast('已更新补齐勾选并实时重新合成修复 PDF');
       } catch (err) {
+        if (!mountedRef.current || rebuildSeqMapRef.current.get(order.orderNo) !== nextSeq) return;
         showToast(`重新合成失败：${extractErrorMessage(err)}`, true);
       } finally {
-        setRebuilding(false);
+        if (mountedRef.current && rebuildSeqMapRef.current.get(order.orderNo) === nextSeq) {
+          setRebuilding(false);
+        }
       }
     },
-    [showToast],
+    [rebuilding, showToast],
   );
 
   const handleExportSingleRepaired = useCallback(
     async (order: BatchOrderItem) => {
       if (!order.repairedBytes || !order.target) return;
       try {
-        const saved = await saveBytesWithDialog(
+        const safeName = sanitizeFileName(
           `${order.target.caseNo}-${order.orderNo}.pdf`,
+          `${order.orderNo}.pdf`,
+        );
+        const saved = await saveBytesWithDialog(
+          safeName,
           bytesToBase64(order.repairedBytes),
           'application/pdf',
           [{ name: 'PDF 文档', extensions: ['pdf'] }],
@@ -252,7 +295,16 @@ export const BatchRepairPage: React.FC = () => {
     setOrders((prev) =>
       prev.map((o) =>
         o.orderNo === orderNo
-          ? { ...o, status: 'uploaded', stageText: '已上传', uploadedAt }
+          ? {
+              ...o,
+              status: 'uploaded',
+              stageText: '已上传',
+              uploadedAt,
+              // 已完成上传的订单释放修复件字节与多余历史单字节，降低长队列常驻内存占用
+              repairedBytes: undefined,
+              repairedPages: undefined,
+              history: o.history.slice(0, 1),
+            }
           : o,
       ),
     );
@@ -288,6 +340,11 @@ export const BatchRepairPage: React.FC = () => {
         onChangeStatusFilter={setStatusFilter}
         onSelectOrder={handleSelectOrder}
         onSelectHistoryRun={setSelectedHistoryRun}
+        onExportSingleRepaired={(o) => void handleExportSingleRepaired(o)}
+        onSendToEditor={sendToEditor}
+        onSendToWorkQuery={sendToWorkQuery}
+        onSendToTableQuery={sendToTableQuery}
+        showToast={showToast}
       />
 
       <BatchDetailPanel

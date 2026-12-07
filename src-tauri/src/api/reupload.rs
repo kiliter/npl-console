@@ -6,7 +6,8 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use super::client::{
-    header_str, load_auth_context, lock_db, record_post_log, value_as_string,
+    header_str, load_auth_context_async, lock_db, record_post_log_async, truncate_log_body,
+    value_as_string,
 };
 use super::obs::decode_base64_payload;
 use super::ENDPOINT_SIGN_PIC_SAVE;
@@ -140,6 +141,28 @@ pub fn parse_sign_pic_save_response(
         }
     }
 
+    let lower_head: String = trimmed
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .to_lowercase();
+    if lower_head.starts_with("<!doctype html")
+        || lower_head.starts_with("<html")
+        || lower_head.starts_with("<script")
+    {
+        return ParsedSignPicResponse {
+            status_code,
+            raw_body: raw_body.to_string(),
+            location,
+            success: false,
+            message: "服务返回 HTML 页面，请检查地址或登录状态".to_string(),
+            detail,
+            duration_ms,
+        };
+    }
+
     ParsedSignPicResponse {
         status_code,
         raw_body: raw_body.to_string(),
@@ -194,16 +217,23 @@ pub async fn save_sign_picture(
         return Err("请先选择本地图片或从 OBS 加载图片".to_string());
     }
 
-    let pic_md5 = compute_pic_md5(pic_content);
-    let image_size = if req.image_size > 0 {
-        req.image_size
-    } else {
-        decode_base64_payload(pic_content)
-            .map(|b| b.len() as i64)
-            .unwrap_or(0)
-    };
+    let pic_content_owned = pic_content.to_string();
+    let req_image_size = req.image_size;
+    let (pic_md5, image_size) = tokio::task::spawn_blocking(move || {
+        let md5 = compute_pic_md5(&pic_content_owned);
+        let size = if req_image_size > 0 {
+            req_image_size
+        } else {
+            decode_base64_payload(&pic_content_owned)
+                .map(|b| b.len() as i64)
+                .unwrap_or(0)
+        };
+        (md5, size)
+    })
+    .await
+    .map_err(|e| format!("计算图片摘要线程异常：{e}"))?;
 
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
     let request_url = build_sign_pic_save_url(&auth.base_url);
 
     // 直接通过借用结构体序列化，避免把大 Base64 拷贝到临时 serde_json::Value。
@@ -250,15 +280,39 @@ pub async fn save_sign_picture(
         Ok(resp) => {
             let status_code = resp.status().as_u16();
             let location = header_str(resp.headers(), LOCATION);
-            let raw_bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取补传响应失败：{e}"))?;
+            let resp_ct = header_str(resp.headers(), CONTENT_TYPE).to_lowercase();
+            let raw_bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    let err_msg = format!("读取补传响应失败：{e}");
+                    record_post_log_async(
+                        db,
+                        &auth.env_name,
+                        request_url,
+                        "application/json",
+                        log_request_body,
+                        Some(status_code),
+                        false,
+                        duration_ms,
+                        err_msg.clone(),
+                    )
+                    .await;
+                    return Err(err_msg);
+                }
+            };
             let duration_ms = started.elapsed().as_millis() as i64;
             let raw_body = String::from_utf8_lossy(&raw_bytes).into_owned();
 
-            let parsed =
+            let mut parsed =
                 parse_sign_pic_save_response(status_code, &raw_body, duration_ms, &location);
+            if parsed.success
+                && resp_ct.contains("text/html")
+                && serde_json::from_str::<Value>(raw_body.trim()).is_err()
+            {
+                parsed.success = false;
+                parsed.message = "服务返回 HTML 页面，请检查地址或登录状态".to_string();
+            }
 
             let log_response = if !parsed.location.is_empty() && raw_body.trim().is_empty() {
                 format!("Location: {}", parsed.location)
@@ -268,7 +322,7 @@ pub async fn save_sign_picture(
                 raw_body.clone()
             };
 
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 request_url.clone(),
@@ -278,28 +332,33 @@ pub async fn save_sign_picture(
                 parsed.success,
                 duration_ms,
                 log_response,
-            );
+            )
+            .await;
 
-            let record = {
-                let guard = lock_db(db)?;
-                guard.insert_reupload_record(&NewReuploadRecord {
-                    env_name: auth.env_name,
-                    request_url: request_url.clone(),
-                    crm_id: crm_id.to_string(),
-                    pic_seq: pic_seq.to_string(),
-                    region: region.to_string(),
-                    cust_type: cust_type.to_string(),
-                    sign_type: sign_type.to_string(),
-                    pic_md5: pic_md5.clone(),
-                    source_label: source_label.to_string(),
-                    image_size,
-                    status_code: parsed.status_code,
-                    success: parsed.success,
-                    message: parsed.message.clone(),
-                    response_detail: parsed.detail.clone(),
-                    duration_ms: parsed.duration_ms,
-                })?
+            let new_record = NewReuploadRecord {
+                env_name: auth.env_name,
+                request_url: request_url.clone(),
+                crm_id: crm_id.to_string(),
+                pic_seq: pic_seq.to_string(),
+                region: region.to_string(),
+                cust_type: cust_type.to_string(),
+                sign_type: sign_type.to_string(),
+                pic_md5: pic_md5.clone(),
+                source_label: source_label.to_string(),
+                image_size,
+                status_code: parsed.status_code,
+                success: parsed.success,
+                message: parsed.message.clone(),
+                response_detail: truncate_log_body(parsed.detail.clone()),
+                duration_ms: parsed.duration_ms,
             };
+            let db_rec = Arc::clone(db);
+            let record = tokio::task::spawn_blocking(move || {
+                let guard = lock_db(&db_rec)?;
+                guard.insert_reupload_record(&new_record)
+            })
+            .await
+            .map_err(|e| format!("保存补传流水线程异常：{e}"))??;
 
             Ok(SignPicSaveResponse {
                 status_code: parsed.status_code,
@@ -317,7 +376,7 @@ pub async fn save_sign_picture(
         Err(err) => {
             let duration_ms = started.elapsed().as_millis() as i64;
             let err_msg = format!("请求未完成：{err}");
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 request_url,
@@ -327,7 +386,8 @@ pub async fn save_sign_picture(
                 false,
                 duration_ms,
                 err_msg.clone(),
-            );
+            )
+            .await;
             Err(err_msg)
         }
     }

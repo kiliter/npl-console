@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { Button, Space, Tag } from 'antd';
 import { CloudUpload, Copy, Image as ImageIcon, Maximize2, X } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import {
   PDF_PAGE_KIND_META,
   type CropRectNormalized,
@@ -40,6 +41,7 @@ interface WorkPdfPageItemProps {
   onStartManualCrop: (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => void;
   onMoveManualCrop: (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => void;
   onEndManualCrop: (pageIndex: number) => void;
+  onPageContextMenu: (pageIndex: number, e: React.MouseEvent) => void;
   registerWrapper: (pageIndex: number, el: HTMLDivElement | null) => void;
   registerPaper: (pageIndex: number, el: HTMLDivElement | null) => void;
 }
@@ -82,9 +84,11 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
     onStartManualCrop,
     onMoveManualCrop,
     onEndManualCrop,
+    onPageContextMenu,
     registerWrapper,
     registerPaper,
   }) => {
+    const { showContextMenu } = useContextMenu();
     const expectedWidth = Math.max(160, Math.round(page.widthPt * scale));
     const expectedHeight = Math.max(200, Math.round(page.heightPt * scale));
     const isActive = activePage === page.pageIndex + 1;
@@ -171,9 +175,11 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
               : 'var(--shadow-paper)',
           }}
           onClick={() => !manualCropMode && onClearSelection()}
+          onContextMenu={(e) => onPageContextMenu(page.pageIndex, e)}
           onPointerDown={(e) => manualCropMode && onStartManualCrop(page.pageIndex, e)}
           onPointerMove={(e) => manualCropMode && onMoveManualCrop(page.pageIndex, e)}
           onPointerUp={() => manualCropMode && onEndManualCrop(page.pageIndex)}
+          onPointerCancel={() => manualCropMode && onEndManualCrop(page.pageIndex)}
         >
           <PdfPageCanvas
             bytes={pdfBytes}
@@ -201,6 +207,47 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectDetected(page.pageIndex, img);
+                  }}
+                  onContextMenu={(e) => {
+                    onSelectDetected(page.pageIndex, img);
+                    const payload: SelectedSourceItem = {
+                      pageIndex: page.pageIndex,
+                      rect: img.rect,
+                      label: img.label,
+                      isDetected: true,
+                      dimsText: `${img.pixelWidth}×${img.pixelHeight}`,
+                    };
+                    showContextMenu(e, [
+                      {
+                        type: 'header',
+                        label: `${img.label} · ${img.pixelWidth}×${img.pixelHeight}`,
+                      },
+                      {
+                        key: 'inspect',
+                        label: '放大查看 / 大小与 Base64',
+                        icon: <Maximize2 size={13} />,
+                        onClick: () => onInspectSelection(payload),
+                      },
+                      {
+                        key: 'copy-b64',
+                        label: '复制图片 Base64',
+                        icon: <Copy size={13} />,
+                        onClick: () => onCopySelectionBase64(payload),
+                      },
+                      {
+                        key: 'upload-obs',
+                        label: '提取并补传至 OBS…',
+                        icon: <CloudUpload size={13} />,
+                        onClick: () => onOpenUploadSelection(payload),
+                      },
+                      { type: 'divider' },
+                      {
+                        key: 'clear-sel',
+                        label: '取消选中',
+                        icon: <X size={13} />,
+                        onClick: onClearSelection,
+                      },
+                    ]);
                   }}
                   style={{
                     position: 'absolute',
@@ -253,7 +300,7 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
             </div>
           )}
 
-          {/* 3) 独立兄弟浮层：选中图片完整快捷菜单（zIndex: 220，永不被热区遮挡） */}
+          {/* 3) 独立兄弟浮层：选中图片完整快捷菜单（zIndex: 220，小窗右侧自动翻转防止右溢遮挡） */}
           {selectedImage && (() => {
             const selPayload: SelectedSourceItem = {
               pageIndex: page.pageIndex,
@@ -262,12 +309,20 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
               isDetected: true,
               dimsText: `${selectedImage.pixelWidth}×${selectedImage.pixelHeight}`,
             };
+            const alignRight = selectedImage.rect.x > 0.32;
             return (
               <div
                 onClick={(e) => e.stopPropagation()}
                 style={{
                   ...FLOAT_BAR_STYLE,
-                  left: `${Math.min(selectedImage.rect.x * 100, 44)}%`,
+                  ...(alignRight
+                    ? {
+                        right: `${Math.max(
+                          0,
+                          (1 - (selectedImage.rect.x + selectedImage.rect.width)) * 100,
+                        )}%`,
+                      }
+                    : { left: `${selectedImage.rect.x * 100}%` }),
                   top:
                     selectedImage.rect.y < 0.09
                       ? `${(selectedImage.rect.y + selectedImage.rect.height) * 100}%`
@@ -326,6 +381,37 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
             return (
               <div
                 onClick={(e) => e.stopPropagation()}
+                onContextMenu={(e) =>
+                  showContextMenu(e, [
+                    { type: 'header', label: `手动框选 · P${page.pageIndex + 1}` },
+                    {
+                      key: 'inspect-crop',
+                      label: '放大查看 / 大小与 Base64',
+                      icon: <Maximize2 size={13} />,
+                      onClick: () => onInspectSelection(cropPayload),
+                    },
+                    {
+                      key: 'copy-crop-b64',
+                      label: '复制框选图片 Base64',
+                      icon: <Copy size={13} />,
+                      onClick: () => onCopySelectionBase64(cropPayload),
+                    },
+                    {
+                      key: 'upload-crop-obs',
+                      label: '提取并补传至 OBS…',
+                      icon: <CloudUpload size={13} />,
+                      onClick: () => onOpenUploadSelection(cropPayload),
+                    },
+                    { type: 'divider' },
+                    {
+                      key: 'clear-crop',
+                      label: '清除当前框选',
+                      icon: <X size={13} />,
+                      danger: true,
+                      onClick: onClearSelection,
+                    },
+                  ])
+                }
                 style={{
                   position: 'absolute',
                   left: `${manualCropRect.x * 100}%`,
@@ -338,7 +424,13 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
                   zIndex: 15,
                 }}
               >
-                <div style={{ ...FLOAT_BAR_STYLE, left: 0, [manualCropRect.y < 0.09 ? 'bottom' : 'top']: -34 }}>
+                <div
+                  style={{
+                    ...FLOAT_BAR_STYLE,
+                    ...(manualCropRect.x > 0.35 ? { right: 0 } : { left: 0 }),
+                    [manualCropRect.y < 0.09 ? 'bottom' : 'top']: -34,
+                  }}
+                >
                   <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--ink)' }}>手动框选</span>
                   <Button
                     size="small"

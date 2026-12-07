@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert,
   Button,
@@ -104,6 +104,19 @@ export const PdfImageObsModal: React.FC<PdfImageObsModalProps> = React.memo(
     const [confirmOverwrite, setConfirmOverwrite] = useState(false);
     const [uploading, setUploading] = useState(false);
 
+    const onCloseRef = useRef(onClose);
+    onCloseRef.current = onClose;
+    const showToastRef = useRef(showToast);
+    showToastRef.current = showToast;
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+      };
+    }, []);
+
     useEffect(() => {
       if (!open || !pdfBytes || !selection) return;
       let cancelled = false;
@@ -124,8 +137,8 @@ export const PdfImageObsModal: React.FC<PdfImageObsModalProps> = React.memo(
         })
         .catch((err) => {
           if (cancelled) return;
-          showToast(`提取高清图片失败：${extractErrorMessage(err)}`, true);
-          onClose();
+          showToastRef.current(`提取高清图片失败：${extractErrorMessage(err)}`, true);
+          onCloseRef.current();
         })
         .finally(() => {
           if (!cancelled) setExtracting(false);
@@ -152,7 +165,7 @@ export const PdfImageObsModal: React.FC<PdfImageObsModalProps> = React.memo(
         })
         .catch((err) => {
           if (cancelled) return;
-          showToast(`查询 WO_PIC_INFO 失败，请手动填写目标对象：${extractErrorMessage(err)}`, true);
+          showToastRef.current(`查询 WO_PIC_INFO 失败，请手动填写目标对象：${extractErrorMessage(err)}`, true);
           setPicRecords([]);
           setCustomBucket(resolvedBucket);
           setCustomObject(`${caseNo}_p${selection.pageIndex + 1}.jpg`);
@@ -163,7 +176,7 @@ export const PdfImageObsModal: React.FC<PdfImageObsModalProps> = React.memo(
       return () => {
         cancelled = true;
       };
-    }, [open, pdfBytes, selection, caseNo, opMonth, work, settings, resolvedBucket, ext8, showToast, onClose]);
+    }, [open, pdfBytes, selection, caseNo, opMonth, work, settings, resolvedBucket, ext8]);
 
     const selectPicRecord = (idx: number) => {
       setSelectedPicIdx(idx);
@@ -205,9 +218,11 @@ export const PdfImageObsModal: React.FC<PdfImageObsModalProps> = React.memo(
         showToast(`已成功补传图片至 OBS：${customBucket.trim()} / ${customObject.trim()}`);
         onClose();
       } catch (err) {
-        showToast(`补传 OBS 失败：${extractErrorMessage(err)}`, true);
+        if (mountedRef.current) {
+          showToast(`补传 OBS 失败：${extractErrorMessage(err)}`, true);
+        }
       } finally {
-        setUploading(false);
+        if (mountedRef.current) setUploading(false);
       }
     };
 

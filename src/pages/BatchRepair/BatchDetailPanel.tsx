@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert, Badge, Button, Card, Empty, Popover, Segmented, Space, Switch, Tag, Tooltip, Typography,
 } from 'antd';
@@ -7,6 +7,7 @@ import {
 } from 'lucide-react';
 import type { BatchRunSummary } from '../../types/ipc';
 import { extractErrorMessage, formatByteSize } from '../../lib/ipc';
+import { copyTextToClipboard, sanitizeFileName } from '../../lib/platform';
 import { extractRegionAsPng, type CropRectNormalized } from '../../lib/pdfEngine';
 import { PdfImageInspectModal } from '../../components/Pdf';
 import { getRepairedPageIndices, statusMeta, type BatchOrderItem } from './batchHelpers';
@@ -64,6 +65,16 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
     const [inspectState, setInspectState] = useState<InspectModalState>({
       open: false, loading: false, error: null, title: '', subtitle: '',
     });
+    const inspectSeqRef = useRef(0);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        inspectSeqRef.current += 1;
+      };
+    }, []);
 
     const repairedPageIndices = useMemo(() => getRepairedPageIndices(selectedOrder), [selectedOrder]);
     const highlightedPageSet = useMemo(() => new Set<number>(repairedPageIndices), [repairedPageIndices]);
@@ -85,10 +96,24 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
     });
 
     const handleWheelZoom = useCallback((deltaY: number) => {
-      setZoom((z) => clamp(z + (deltaY < 0 ? 10 : -10), 60, 180));
+      // 兼容 macOS 触控板双指捏合高频微小 deltaY 与鼠标离散滚轮刻度
+      const step =
+        Math.abs(deltaY) < 40
+          ? Math.round(clamp(-deltaY * 0.6, -8, 8))
+          : deltaY < 0
+            ? 10
+            : -10;
+      if (step === 0) return;
+      setZoom((z) => clamp(z + step, 60, 180));
     }, []);
+    const handleResetZoom = useCallback(() => setZoom(100), []);
 
     const handleInspectImage = useCallback(async (payload: BatchPdfImageActionPayload) => {
+      const seq = ++inspectSeqRef.current;
+      const safeName = sanitizeFileName(
+        `${payload.label.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_p${payload.pageIndex + 1}.png`,
+        `p${payload.pageIndex + 1}.png`,
+      );
       setInspectState({
         open: true,
         loading: true,
@@ -99,13 +124,14 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
         rect: payload.rect,
         pixelWidth: payload.pixelWidth,
         pixelHeight: payload.pixelHeight,
-        downloadFileName: `${payload.label.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_p${payload.pageIndex + 1}.png`,
+        downloadFileName: safeName,
       });
       try {
         const extracted = await extractRegionAsPng(payload.bytes, payload.pageIndex + 1, payload.rect, {
           scale: 2.6,
           removeWhiteBg: false,
         });
+        if (!mountedRef.current || seq !== inspectSeqRef.current) return;
         setInspectState((prev) => ({
           ...prev,
           loading: false,
@@ -115,6 +141,7 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
           pixelHeight: extracted.height,
         }));
       } catch (err) {
+        if (!mountedRef.current || seq !== inspectSeqRef.current) return;
         setInspectState((prev) => ({ ...prev, loading: false, error: extractErrorMessage(err) }));
       }
     }, []);
@@ -126,7 +153,7 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
             scale: 2.6,
             removeWhiteBg: false,
           });
-          await navigator.clipboard.writeText(extracted.dataUrl.replace(/^data:[^;]+;base64,/, ''));
+          await copyTextToClipboard(extracted.dataUrl.replace(/^data:[^;]+;base64,/, ''));
           showToast(`已复制图片 Base64（${extracted.width}×${extracted.height} · ${formatByteSize(extracted.pngBytes.length)}）`);
         } catch (err) {
           showToast(`复制图片 Base64 失败：${extractErrorMessage(err)}`, true);
@@ -183,7 +210,11 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
             <Tooltip title="点击复制订单号">
               <span
                 className="mono"
-                onClick={() => navigator.clipboard?.writeText(selectedOrder.orderNo).then(() => showToast(`已复制订单号：${selectedOrder.orderNo}`))}
+                onClick={() =>
+                  void copyTextToClipboard(selectedOrder.orderNo)
+                    .then(() => showToast(`已复制订单号：${selectedOrder.orderNo}`))
+                    .catch(() => showToast('复制订单号失败', true))
+                }
                 style={{ fontWeight: 800, fontSize: 13, color: 'var(--ink)', cursor: 'pointer' }}
               >
                 {selectedOrder.orderNo}
@@ -296,6 +327,7 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
               onScrollThumb={(ratio) => handleThumbScroll('left', ratio)}
               onSelectPage={(idx) => jumpToPage(idx, 'left')}
               onWheelZoom={handleWheelZoom}
+              onResetZoom={handleResetZoom}
               registerPageEl={registerLeftPage}
               onInspectImage={(p) => void handleInspectImage(p)}
               onCopyImageBase64={(p) => void handleCopyImageBase64(p)}
@@ -319,6 +351,7 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
                 onScrollThumb={(ratio) => handleThumbScroll('right', ratio)}
                 onSelectPage={(idx) => jumpToPage(idx, 'right')}
                 onWheelZoom={handleWheelZoom}
+                onResetZoom={handleResetZoom}
                 registerPageEl={registerRightPage}
                 onInspectImage={(p) => void handleInspectImage(p)}
                 onCopyImageBase64={(p) => void handleCopyImageBase64(p)}
@@ -334,7 +367,10 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
 
         <PdfImageInspectModal
           open={inspectState.open}
-          onClose={() => setInspectState((prev) => ({ ...prev, open: false }))}
+          onClose={() => {
+            inspectSeqRef.current += 1;
+            setInspectState((prev) => ({ ...prev, open: false }));
+          }}
           title={inspectState.title}
           subtitle={inspectState.subtitle}
           dataUrl={inspectState.dataUrl}

@@ -1,8 +1,11 @@
 import React, { useMemo } from 'react';
 import { Input, Space, Tag, Tooltip } from 'antd';
-import { Clock, Code2, Copy, FileText, HardDrive, Search, Shield } from 'lucide-react';
+import { Clock, Code2, Copy, FileText, HardDrive, Search, Shield, Table2 } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
+import type { TableQueryPreset } from '../../store/appStore';
 import { highlightTextHtml } from '../../lib/ipc';
 import type { JsonRecord } from '../../types/ipc';
+import type { QueryField } from './WorkOrderSidebar';
 
 const PRIMARY_DETAIL_KEYS = new Set([
   'caseNo',
@@ -33,6 +36,8 @@ interface WorkOrderDetailTabProps {
   detailFilter: string;
   onDetailFilterChange: (val: string) => void;
   onCopyField: (label: string, val: unknown) => void;
+  onQuickQuery: (field: QueryField, val: string) => void;
+  onSendToTableQuery: (preset: TableQueryPreset) => void;
 }
 
 export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
@@ -43,7 +48,66 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
     detailFilter,
     onDetailFilterChange,
     onCopyField,
+    onQuickQuery,
+    onSendToTableQuery,
   }) => {
+    const { showContextMenu } = useContextMenu();
+
+    const openFieldMenu = (
+      e: React.MouseEvent,
+      label: string,
+      str: string,
+      quickField?: QueryField,
+    ) => {
+      const hasVal = str !== '—' && str !== '';
+      const opMonth = String(activeWork.opMonth ?? '').trim() || undefined;
+      showContextMenu(e, [
+        { type: 'header', label },
+        {
+          key: 'copy-val',
+          label: '复制字段值',
+          icon: <Copy size={13} />,
+          disabled: !hasVal,
+          onClick: () => onCopyField(label, str),
+        },
+        {
+          key: 'copy-kv',
+          label: '复制「字段名: 值」',
+          icon: <Copy size={13} />,
+          disabled: !hasVal,
+          onClick: () => onCopyField(label, `${label}: ${str}`),
+        },
+        quickField && hasVal
+          ? {
+              key: 'quick-query',
+              label: `以此${label}重新查询工单`,
+              icon: <Search size={13} />,
+              onClick: () => onQuickQuery(quickField, str),
+            }
+          : null,
+        { type: 'divider' },
+        activeCaseNo
+          ? {
+              key: 'to-tables',
+              label: '在「五表数据查」中查本单',
+              icon: <Table2 size={13} />,
+              onClick: () =>
+                onSendToTableQuery({
+                  table: 'woinfo',
+                  caseNo: activeCaseNo,
+                  opMonth,
+                  autoRun: true,
+                }),
+            }
+          : null,
+        {
+          key: 'copy-all-json',
+          label: '复制整份工单 JSON',
+          icon: <Code2 size={13} />,
+          onClick: () => onCopyField('整份工单 JSON', JSON.stringify(activeWork, null, 2)),
+        },
+      ]);
+    };
     const extraFields = useMemo(() => {
       const q = detailFilter.trim().toLowerCase();
       return Object.entries(activeWork).filter(([k, v]) => {
@@ -53,7 +117,12 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
       });
     }, [activeWork, detailFilter]);
 
-    const renderKvRow = (label: string, val: unknown, mono = false) => {
+    const renderKvRow = (
+      label: string,
+      val: unknown,
+      mono = false,
+      quickField?: QueryField,
+    ) => {
       const str = val === null || val === undefined || val === '' ? '—' : String(val);
       const q = detailFilter.trim().toLowerCase();
       if (q && !`${label} ${str}`.toLowerCase().includes(q)) {
@@ -63,12 +132,14 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
         <React.Fragment key={label}>
           <div
             className="kv-k"
+            onContextMenu={(e) => openFieldMenu(e, label, str, quickField)}
             dangerouslySetInnerHTML={{ __html: highlightTextHtml(label, detailFilter) }}
           />
-          <Tooltip title={str !== '—' ? '点击复制' : undefined}>
+          <Tooltip title={str !== '—' ? '点击复制 · 右键更多操作' : undefined}>
             <div
               className={`kv-v ${mono ? 'mono' : ''}`}
               onClick={() => str !== '—' && onCopyField(label, str)}
+              onContextMenu={(e) => openFieldMenu(e, label, str, quickField)}
             >
               <span dangerouslySetInnerHTML={{ __html: highlightTextHtml(str, detailFilter) }} />
               {str !== '—' && (
@@ -105,6 +176,7 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
               <span
                 className="mono"
                 onClick={() => onCopyField('单据号', activeCaseNo)}
+                onContextMenu={(e) => openFieldMenu(e, '单据号', activeCaseNo || '—', 'caseNo')}
                 style={{
                   fontSize: 15,
                   fontWeight: 800,
@@ -153,10 +225,10 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
               <span className="badge mono">WO_INFO</span>
             </div>
             <div className="kv-table">
-              {renderKvRow('单据号', activeWork.caseNo, true)}
-              {renderKvRow('受理流水', activeWork.sysAccept, true)}
-              {renderKvRow('CRM 单号', activeWork.crmId, true)}
-              {renderKvRow('手机号码', activeWork.phoneNo, true)}
+              {renderKvRow('单据号', activeWork.caseNo, true, 'caseNo')}
+              {renderKvRow('受理流水', activeWork.sysAccept, true, 'sysAccept')}
+              {renderKvRow('CRM 单号', activeWork.crmId, true, 'sysAccept')}
+              {renderKvRow('手机号码', activeWork.phoneNo, true, 'phoneNo')}
               {renderKvRow('客户姓名', activeWork.custName)}
               {renderKvRow('业务月份', activeWork.opMonth, true)}
               {renderKvRow('受理时间', activeWork.opTime ?? activeWork.createTime, true)}
@@ -240,11 +312,12 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
                       style={{ fontSize: 11 }}
                       dangerouslySetInnerHTML={{ __html: highlightTextHtml(k, detailFilter) }}
                     />
-                    <Tooltip title={str !== '—' ? '点击复制' : undefined}>
+                    <Tooltip title={str !== '—' ? '点击复制 · 右键更多操作' : undefined}>
                       <div
                         className="kv-v mono"
                         style={{ fontSize: 11.5 }}
                         onClick={() => str !== '—' && onCopyField(k, str)}
+                        onContextMenu={(e) => openFieldMenu(e, k, str)}
                         dangerouslySetInnerHTML={{
                           __html: highlightTextHtml(str, detailFilter),
                         }}

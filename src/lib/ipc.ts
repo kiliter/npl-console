@@ -26,8 +26,10 @@ import type {
   WorkQueryResponse,
 } from '../types/ipc';
 import { base64ToUint8Array } from './formatters';
+import { sanitizeFileName } from './platform';
 
 export * from './formatters';
+export * from './platform';
 
 export interface BackupFileResponse {
   path: string;
@@ -87,7 +89,7 @@ async function callIpc<T>(cmd: string, args?: Record<string, unknown>): Promise<
 
 export function createBrowserFallbackBootstrap(): BootstrapPayload {
   return {
-    appVersion: '2.0.0-preview',
+    appVersion: '2.1.0-preview',
     settings: {
       environments: [
         {
@@ -303,8 +305,9 @@ export async function pickSaveFilePath(
   filters?: FileFilter[]
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
+  const safeDefaultPath = sanitizeFileName(defaultPath, 'download');
   const selected = await saveDialog({
-    defaultPath,
+    defaultPath: safeDefaultPath,
     filters,
   });
   return typeof selected === 'string' && selected.length > 0 ? selected : null;
@@ -333,18 +336,19 @@ export async function saveBytesWithDialog(
   mimeType = 'application/octet-stream',
   filters?: FileFilter[]
 ): Promise<string | null> {
+  const safeName = sanitizeFileName(defaultFileName, 'download');
   if (!isTauriRuntime()) {
     const bytes = base64ToUint8Array(bytesBase64);
     const blob = new Blob([bytes as BlobPart], { type: mimeType });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = defaultFileName;
+    a.download = safeName;
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    return defaultFileName;
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    return safeName;
   }
-  const target = await pickSaveFilePath(defaultFileName, filters);
+  const target = await pickSaveFilePath(safeName, filters);
   if (!target) return null;
   return saveLocalFile(target, bytesBase64);
 }

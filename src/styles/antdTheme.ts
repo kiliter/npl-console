@@ -53,7 +53,7 @@ export function buildAntdTheme(themeId: ThemeId): ThemeConfig {
       fontSize: 13,
       controlHeight: 34,
       fontFamily:
-        '"Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei UI", sans-serif',
+        '"Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif',
       fontFamilyCode: '"JetBrains Mono", "SF Mono", "Menlo", "Consolas", monospace',
     },
     components: {

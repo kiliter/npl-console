@@ -3,10 +3,9 @@ import {
   extractRegionAsPng,
   type CropRectNormalized,
   type PdfAnalyzedPage,
-  type PlacedOverlay,
 } from '../../lib/pdfEngine';
 import { clamp, computeAutoTargetPlacement } from './editorHelpers';
-import type { LoadedPdfDoc, SharedMaterial } from './types';
+import type { EditorOverlay, LoadedPdfDoc, SharedMaterial } from './types';
 
 export interface ExtractBatchItem {
   pageIndex: number;
@@ -24,12 +23,12 @@ export interface ExtractBatchContext {
   workingTargetPages: PdfAnalyzedPage[];
   workingTargetToken: number;
   existingAssets: SharedMaterial[];
-  existingOverlays: PlacedOverlay[];
+  existingOverlays: EditorOverlay[];
 }
 
 export interface ExtractBatchOutcome {
   createdAssets: SharedMaterial[];
-  createdOverlays: PlacedOverlay[];
+  createdOverlays: EditorOverlay[];
   reusedAssetCount: number;
   skippedOverlapCount: number;
   focusAssetId: string | null;
@@ -66,7 +65,7 @@ export async function runBatchExtraction(
 
   const workingPool: SharedMaterial[] = [...existingAssets];
   const createdAssets: SharedMaterial[] = [];
-  const createdOverlays: PlacedOverlay[] = [];
+  const createdOverlays: EditorOverlay[] = [];
   let reusedAssetCount = 0;
   let skippedOverlapCount = 0;
   let focusAssetId: string | null = null;
@@ -155,7 +154,7 @@ export async function runBatchExtraction(
         skippedOverlapCount++;
         if (!focusOverlayId) focusOverlayId = duplicateOv.id;
       } else {
-        const nextOv: PlacedOverlay = {
+        const nextOv: EditorOverlay = {
           id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           assetId: resolvedAsset.id,
           label: resolvedAsset.label,
@@ -166,6 +165,9 @@ export async function runBatchExtraction(
           height: spot.height,
           pngBytes: resolvedAsset.pngBytes,
           dataUrl: resolvedAsset.dataUrl,
+          flippedH: false,
+          rawBytes: resolvedAsset.rawBytes,
+          removeWhiteBg: resolvedAsset.removeWhiteBg,
         };
         createdOverlays.push(nextOv);
         if (!focusOverlayId) focusOverlayId = nextOv.id;

@@ -1,24 +1,25 @@
 import React from 'react';
-import { Button, Dropdown, Space, Tag, Tooltip } from 'antd';
-import type { MenuProps } from 'antd';
+import { Button, Space, Tag, Tooltip } from 'antd';
 import {
   Copy,
   CopyPlus,
   FlipHorizontal2,
+  RotateCcw,
   RotateCw,
   Sparkles,
   Trash2,
+  X,
   ZoomIn,
 } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import {
   PDF_PAGE_KIND_META,
   type PdfAnalyzedPage,
   type PdfDetectedImage,
-  type PlacedOverlay,
 } from '../../lib/pdfEngine';
 import { PdfPageCanvas } from '../../components/Pdf';
 import { TargetNativeImageLayer } from './TargetNativeImageLayer';
-import type { EditorErasedRegion, SelectedTargetNativeImg, SharedMaterial } from './types';
+import type { EditorErasedRegion, EditorOverlay, SelectedTargetNativeImg, SharedMaterial } from './types';
 
 export interface EditorTargetPageItemProps {
   pdfBytes: Uint8Array;
@@ -28,7 +29,7 @@ export interface EditorTargetPageItemProps {
   activePage: number; // 1-based
   zoomScale: number;
   isPadded: boolean;
-  pageOverlays: PlacedOverlay[];
+  pageOverlays: EditorOverlay[];
   pageErasedRegions: EditorErasedRegion[];
   assetMap: Map<string, SharedMaterial>;
   selectedOverlayId: string | null;
@@ -42,19 +43,20 @@ export interface EditorTargetPageItemProps {
   onSelectTargetNativeImg: (sel: SelectedTargetNativeImg | null) => void;
   onStartOverlayDrag: (
     e: React.PointerEvent,
-    overlay: PlacedOverlay,
+    overlay: EditorOverlay,
     mode: 'move' | 'resize',
   ) => void;
-  onInspectOverlay: (overlay: PlacedOverlay) => void;
+  onInspectOverlay: (overlay: EditorOverlay) => void;
   onFlipOverlayHorizontal: (overlayId: string) => void;
   onDuplicateOverlay: (overlayId: string) => void;
-  onToggleOverlayWhiteBg: (overlay: PlacedOverlay) => void;
+  onToggleOverlayWhiteBg: (overlay: EditorOverlay) => void;
   onDeleteOverlay: (overlayId: string) => void;
   onInspectTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
   onCopyTargetImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
   onExtractTargetImageToShared: (pageIndex: number, image: PdfDetectedImage) => void;
   onDeleteTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
   onRestoreErasedRegion: (regionId: string) => void;
+  onRestorePageErasedRegions: (pageIndex: number) => void;
   onPageRendered: () => void;
 }
 
@@ -90,6 +92,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
     onExtractTargetImageToShared,
     onDeleteTargetImage,
     onRestoreErasedRegion,
+    onRestorePageErasedRegions,
     onPageRendered,
   }) => {
     const selectedNativeImgId =
@@ -101,11 +104,15 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
     const expectedW = Math.max(140, Math.round(page.widthPt * zoomScale));
     const expectedH = Math.max(180, Math.round(page.heightPt * zoomScale));
     const isCurrentPage = activePage === page.pageIndex + 1;
+    const { showContextMenu } = useContextMenu();
 
-    const buildOverlayMenu = (ov: PlacedOverlay): MenuProps['items'] => {
+    const openOverlayContextMenu = (e: React.MouseEvent, ov: EditorOverlay) => {
+      onSelectTargetNativeImg(null);
+      onSelectOverlay(ov.id, ov.assetId);
       const linkedAsset = assetMap.get(ov.assetId);
-      const isWhiteBgRemoved = linkedAsset?.removeWhiteBg ?? false;
-      return [
+      const isWhiteBgRemoved = linkedAsset ? linkedAsset.removeWhiteBg : Boolean(ov.removeWhiteBg);
+      showContextMenu(e, [
+        { type: 'header', label: `补入叠层 · ${ov.label}` },
         {
           key: 'inspect',
           icon: <ZoomIn size={13} />,
@@ -115,13 +122,13 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
         {
           key: 'flip-h',
           icon: <FlipHorizontal2 size={13} />,
-          label: '水平镜像',
+          label: '水平镜像翻转',
           onClick: () => onFlipOverlayHorizontal(ov.id),
         },
         {
           key: 'duplicate',
           icon: <Copy size={13} />,
-          label: '复制一份',
+          label: '复制一份补入图',
           onClick: () => onDuplicateOverlay(ov.id),
         },
         {
@@ -135,10 +142,55 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
           key: 'delete',
           icon: <Trash2 size={13} />,
           label: '删除此补入图',
+          shortcut: 'Del',
           danger: true,
           onClick: () => onDeleteOverlay(ov.id),
         },
-      ];
+      ]);
+    };
+
+    const openPageBlankContextMenu = (e: React.MouseEvent) => {
+      showContextMenu(e, [
+        {
+          type: 'header',
+          label: `新单 P${page.pageIndex + 1}/${totalPages} · ${kindMeta.label}`,
+        },
+        {
+          key: 'rotate-page',
+          icon: <RotateCw size={13} />,
+          label: '顺时针旋转此页 90°',
+          onClick: () => onRotatePage(page.pageIndex),
+        },
+        {
+          key: 'dup-page',
+          icon: <CopyPlus size={13} />,
+          label: '复制此页并插入后方',
+          onClick: () => onDuplicatePage(page.pageIndex),
+        },
+        pageErasedRegions.length > 0
+          ? {
+              key: 'restore-all-erased',
+              icon: <RotateCcw size={13} />,
+              label: `恢复本页全部已删原图 (${pageErasedRegions.length} 处)`,
+              onClick: () => onRestorePageErasedRegions(page.pageIndex),
+            }
+          : null,
+        selectedOverlayId || selectedNativeImgId
+          ? { type: 'divider' }
+          : null,
+        selectedOverlayId || selectedNativeImgId
+          ? {
+              key: 'deselect',
+              icon: <X size={13} />,
+              label: '取消当前选中',
+              shortcut: 'Esc',
+              onClick: () => {
+                onSelectOverlay(null);
+                onSelectTargetNativeImg(null);
+              },
+            }
+          : null,
+      ]);
     };
 
     return (
@@ -155,6 +207,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
       >
         {/* 页面类型标头 */}
         <div
+          onContextMenu={openPageBlankContextMenu}
           style={{
             width: expectedW,
             maxWidth: '100%',
@@ -229,6 +282,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
             onSelectOverlay(null);
             onSelectTargetNativeImg(null);
           }}
+          onContextMenu={openPageBlankContextMenu}
         >
           <PdfPageCanvas
             bytes={pdfBytes}
@@ -258,151 +312,143 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
             onRestoreErasedRegion={onRestoreErasedRegion}
           />
 
-          {/* 已注入补入叠加层（层级 zIndex: 120+，拖拽移动/缩放 + 统一右键/浮标操作菜单） */}
+          {/* 已注入补入叠加层（层级 zIndex: 120+，拖拽移动/缩放 + 统一全局右键菜单） */}
           {pageOverlays.map((ov) => {
             const selected = selectedOverlayId === ov.id;
             return (
-              <Dropdown
+              <div
                 key={ov.id}
-                trigger={['contextMenu']}
-                menu={{ items: buildOverlayMenu(ov) }}
+                data-dst-anchor={ov.assetId}
+                onPointerDown={(e) => {
+                  if (e.button === 0) {
+                    onSelectTargetNativeImg(null);
+                    onStartOverlayDrag(e, ov, 'move');
+                  }
+                }}
+                onContextMenu={(e) => openOverlayContextMenu(e, ov)}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectTargetNativeImg(null);
+                  onSelectOverlay(ov.id, ov.assetId);
+                }}
+                style={{
+                  position: 'absolute',
+                  left: `${ov.x * 100}%`,
+                  top: `${ov.y * 100}%`,
+                  width: `${ov.width * 100}%`,
+                  height: `${ov.height * 100}%`,
+                  border: selected ? '2px solid var(--accent)' : '1.5px dashed var(--ok)',
+                  background: selected
+                    ? 'rgba(37, 99, 235, 0.08)'
+                    : 'rgba(5, 150, 105, 0.03)',
+                  borderRadius: 3,
+                  cursor: 'move',
+                  boxShadow: selected ? '0 0 0 2px rgba(37, 99, 235, 0.18)' : 'none',
+                  zIndex: selected ? 140 : 120,
+                }}
               >
-                <div
-                  data-dst-anchor={ov.assetId}
-                  onPointerDown={(e) => {
-                    if (e.button === 0) {
-                      onSelectTargetNativeImg(null);
-                      onStartOverlayDrag(e, ov, 'move');
-                    }
-                  }}
-                  onContextMenu={() => {
-                    onSelectTargetNativeImg(null);
-                    onSelectOverlay(ov.id, ov.assetId);
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectTargetNativeImg(null);
-                    onSelectOverlay(ov.id, ov.assetId);
-                  }}
+                <img
+                  src={ov.dataUrl}
+                  alt={ov.label}
+                  draggable={false}
                   style={{
-                    position: 'absolute',
-                    left: `${ov.x * 100}%`,
-                    top: `${ov.y * 100}%`,
-                    width: `${ov.width * 100}%`,
-                    height: `${ov.height * 100}%`,
-                    border: selected ? '2px solid var(--accent)' : '1.5px dashed var(--ok)',
-                    background: selected
-                      ? 'rgba(37, 99, 235, 0.08)'
-                      : 'rgba(5, 150, 105, 0.03)',
-                    borderRadius: 3,
-                    cursor: 'move',
-                    boxShadow: selected ? '0 0 0 2px rgba(37, 99, 235, 0.18)' : 'none',
-                    zIndex: selected ? 140 : 120,
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'fill',
+                    pointerEvents: 'none',
+                    display: 'block',
                   }}
-                >
-                  <img
-                    src={ov.dataUrl}
-                    alt={ov.label}
-                    draggable={false}
-                    style={{
-                      width: '100%',
-                      height: '100%',
-                      objectFit: 'fill',
-                      pointerEvents: 'none',
-                      display: 'block',
-                    }}
-                  />
+                />
 
-                  {selected ? (
-                    <>
-                      <div
-                        style={{
-                          position: 'absolute',
-                          [ov.y < 0.08 ? 'bottom' : 'top']: -25,
-                          left: 0,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 3,
-                          background: 'var(--accent)',
-                          color: '#ffffff',
-                          borderRadius: 4,
-                          padding: '2px 5px',
-                          fontSize: 10,
-                          fontWeight: 700,
-                          whiteSpace: 'nowrap',
-                          zIndex: 160,
-                        }}
+                {selected ? (
+                  <>
+                    <div
+                      style={{
+                        position: 'absolute',
+                        [ov.y < 0.08 ? 'bottom' : 'top']: -25,
+                        left: 0,
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 3,
+                        background: 'var(--accent)',
+                        color: '#ffffff',
+                        borderRadius: 4,
+                        padding: '2px 5px',
+                        fontSize: 10,
+                        fontWeight: 700,
+                        whiteSpace: 'nowrap',
+                        zIndex: 160,
+                      }}
+                    >
+                      <span
+                        style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' }}
                       >
-                        <span
-                          style={{ maxWidth: 110, overflow: 'hidden', textOverflow: 'ellipsis' }}
-                        >
-                          {ov.label}
-                        </span>
-                        <button
-                          type="button"
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onInspectOverlay(ov);
-                          }}
-                          style={{
-                            border: 'none',
-                            background: 'rgba(255,255,255,0.22)',
-                            color: '#ffffff',
-                            borderRadius: 3,
-                            cursor: 'pointer',
-                            padding: '1px 4px',
-                            lineHeight: 1.2,
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                          }}
-                          title="放大查看 / 大小与 Base64"
-                        >
-                          <ZoomIn size={10} />
-                        </button>
-                        <button
-                          type="button"
-                          onPointerDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onDeleteOverlay(ov.id);
-                          }}
-                          style={{
-                            border: 'none',
-                            background: 'rgba(255,255,255,0.22)',
-                            color: '#ffffff',
-                            borderRadius: 3,
-                            cursor: 'pointer',
-                            padding: '0 4px',
-                            lineHeight: 1.3,
-                          }}
-                          title="移除此补入对象"
-                        >
-                          ×
-                        </button>
-                      </div>
-                      <div
-                        onPointerDown={(e) => {
-                          if (e.button === 0) onStartOverlayDrag(e, ov, 'resize');
+                        {ov.label}
+                      </span>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onInspectOverlay(ov);
                         }}
                         style={{
-                          position: 'absolute',
-                          right: -6,
-                          bottom: -6,
-                          width: 13,
-                          height: 13,
+                          border: 'none',
+                          background: 'rgba(255,255,255,0.22)',
+                          color: '#ffffff',
                           borderRadius: 3,
-                          background: '#ffffff',
-                          border: '2px solid var(--accent)',
-                          cursor: 'nwse-resize',
-                          boxShadow: '0 2px 6px rgba(15, 23, 42, 0.2)',
+                          cursor: 'pointer',
+                          padding: '1px 4px',
+                          lineHeight: 1.2,
+                          display: 'inline-flex',
+                          alignItems: 'center',
                         }}
-                        title="拖拽缩放尺寸"
-                      />
-                    </>
-                  ) : null}
-                </div>
-              </Dropdown>
+                        title="放大查看 / 大小与 Base64"
+                      >
+                        <ZoomIn size={10} />
+                      </button>
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDeleteOverlay(ov.id);
+                        }}
+                        style={{
+                          border: 'none',
+                          background: 'rgba(255,255,255,0.22)',
+                          color: '#ffffff',
+                          borderRadius: 3,
+                          cursor: 'pointer',
+                          padding: '0 4px',
+                          lineHeight: 1.3,
+                        }}
+                        title="移除此补入对象"
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <div
+                      onPointerDown={(e) => {
+                        if (e.button === 0) onStartOverlayDrag(e, ov, 'resize');
+                      }}
+                      style={{
+                        position: 'absolute',
+                        right: -6,
+                        bottom: -6,
+                        width: 13,
+                        height: 13,
+                        borderRadius: 3,
+                        background: '#ffffff',
+                        border: '2px solid var(--accent)',
+                        cursor: 'nwse-resize',
+                        boxShadow: '0 2px 6px rgba(15, 23, 42, 0.2)',
+                      }}
+                      title="拖拽缩放尺寸"
+                    />
+                  </>
+                ) : null}
+              </div>
             );
           })}
         </div>

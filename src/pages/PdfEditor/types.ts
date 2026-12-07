@@ -12,8 +12,17 @@ import type {
 
 export type EditorErasedRegion = ErasedRegion;
 
+export interface EditorOverlay extends PlacedOverlay {
+  /** 是否执行过水平镜像（切换透明去背时保持镜像状态） */
+  flippedH?: boolean;
+  /** 独立原始底色 PNG 字节（共享素材删除后仍支持去背双向切换） */
+  rawBytes?: Uint8Array;
+  /** 独立去背状态（共享素材删除后作为回退状态） */
+  removeWhiteBg?: boolean;
+}
+
 export interface EditorHistorySnapshot {
-  overlays: PlacedOverlay[];
+  overlays: EditorOverlay[];
   pageOps: PdfPageOperation[];
   erasedRegions: EditorErasedRegion[];
 }

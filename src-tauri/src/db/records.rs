@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rusqlite::{params, params_from_iter};
 
-use super::{now_iso, Database, NewReuploadRecord};
+use super::{clamp_limit, now_iso, Database, NewReuploadRecord};
 use crate::models::{BatchRunItemRecord, BatchRunSummary, ReuploadHistoryEntry};
 
 impl Database {
@@ -68,7 +68,7 @@ impl Database {
         &self,
         limit: usize,
     ) -> Result<Vec<ReuploadHistoryEntry>, String> {
-        let cap = if limit == 0 { 100 } else { limit as i64 };
+        let cap = clamp_limit(limit, 100);
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -169,9 +169,9 @@ impl Database {
         })
     }
 
-    /// 批量拉取修复批次及其明细（2 条 SQL 合并拉取，消除原有 N+1 查询）。
+    /// 批量拉取修复批次及其明细（合并拉取，消除 N+1 查询并分批规避 SQLite 变量上限）。
     pub fn list_batch_runs(&self, limit: usize) -> Result<Vec<BatchRunSummary>, String> {
-        let cap = if limit == 0 { 50 } else { limit as i64 };
+        let cap = clamp_limit(limit, 50);
         let mut run_stmt = self
             .conn
             .prepare_cached(
@@ -216,38 +216,40 @@ impl Database {
         &self,
         run_ids: &[i64],
     ) -> Result<HashMap<i64, Vec<BatchRunItemRecord>>, String> {
-        let placeholders = vec!["?"; run_ids.len()].join(", ");
-        let sql = format!(
-            "SELECT run_id, order_no, status, old_case_no, new_case_no, summary
-             FROM batch_items
-             WHERE run_id IN ({placeholders})
-             ORDER BY run_id DESC, sort_order ASC, id ASC"
-        );
-        let mut stmt = self
-            .conn
-            .prepare(&sql)
-            .map_err(|e| format!("准备批量修复明细查询失败：{e}"))?;
-
-        let rows = stmt
-            .query_map(params_from_iter(run_ids.iter().copied()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    BatchRunItemRecord {
-                        order_no: row.get(1)?,
-                        status: row.get(2)?,
-                        old_case_no: row.get(3)?,
-                        new_case_no: row.get(4)?,
-                        summary: row.get(5)?,
-                    },
-                ))
-            })
-            .map_err(|e| format!("读取批量修复明细失败：{e}"))?;
-
         let mut grouped: HashMap<i64, Vec<BatchRunItemRecord>> =
             HashMap::with_capacity(run_ids.len());
-        for item in rows {
-            let (run_id, record) = item.map_err(|e| format!("解析批量修复明细失败：{e}"))?;
-            grouped.entry(run_id).or_default().push(record);
+        for chunk in run_ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT run_id, order_no, status, old_case_no, new_case_no, summary
+                 FROM batch_items
+                 WHERE run_id IN ({placeholders})
+                 ORDER BY run_id DESC, sort_order ASC, id ASC"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .map_err(|e| format!("准备批量修复明细查询失败：{e}"))?;
+
+            let rows = stmt
+                .query_map(params_from_iter(chunk.iter().copied()), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        BatchRunItemRecord {
+                            order_no: row.get(1)?,
+                            status: row.get(2)?,
+                            old_case_no: row.get(3)?,
+                            new_case_no: row.get(4)?,
+                            summary: row.get(5)?,
+                        },
+                    ))
+                })
+                .map_err(|e| format!("读取批量修复明细失败：{e}"))?;
+
+            for item in rows {
+                let (run_id, record) = item.map_err(|e| format!("解析批量修复明细失败：{e}"))?;
+                grouped.entry(run_id).or_default().push(record);
+            }
         }
         Ok(grouped)
     }

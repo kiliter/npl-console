@@ -2,6 +2,7 @@ import React, {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -34,6 +35,7 @@ export interface ToastActionsContextValue {
 }
 
 const InspectorStateContext = createContext<InspectorStoreContextValue | null>(null);
+const InspectorOpenContext = createContext<boolean>(false);
 const InspectorActionsContext = createContext<InspectorActionsContextValue | null>(null);
 const ToastStateContext = createContext<ToastState | null>(null);
 const ToastActionsContext = createContext<ToastActionsContextValue | null>(null);
@@ -48,6 +50,15 @@ export const InspectorAndToastProvider: React.FC<{ children: React.ReactNode }> 
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef<number>(1);
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const showToast = useCallback((msg: string, isError = false) => {
     const id = toastSeqRef.current++;
     setToast({ id, message: msg, isError });
@@ -55,11 +66,16 @@ export const InspectorAndToastProvider: React.FC<{ children: React.ReactNode }> 
       window.clearTimeout(toastTimerRef.current);
     }
     toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setToast((prev) => (prev && prev.id === id ? null : prev));
     }, isError ? 4200 : 2800);
   }, []);
 
   const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
     setToast(null);
   }, []);
 
@@ -119,14 +135,20 @@ export const InspectorAndToastProvider: React.FC<{ children: React.ReactNode }> 
     <ToastActionsContext.Provider value={toastActionsValue}>
       <ToastStateContext.Provider value={toast}>
         <InspectorActionsContext.Provider value={inspectorActionsValue}>
-          <InspectorStateContext.Provider value={inspectorValue}>
-            {children}
-          </InspectorStateContext.Provider>
+          <InspectorOpenContext.Provider value={inspectorOpen}>
+            <InspectorStateContext.Provider value={inspectorValue}>
+              {children}
+            </InspectorStateContext.Provider>
+          </InspectorOpenContext.Provider>
         </InspectorActionsContext.Provider>
       </ToastStateContext.Provider>
     </ToastActionsContext.Provider>
   );
 };
+
+export function useInspectorOpen(): boolean {
+  return useContext(InspectorOpenContext);
+}
 
 export function useInspectorStore(): InspectorStoreContextValue {
   const ctx = useContext(InspectorStateContext);

@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dayjs, { type Dayjs } from 'dayjs';
 import {
   Alert,
@@ -14,9 +14,21 @@ import {
   Tooltip,
   type TableColumnsType,
 } from 'antd';
-import { Eye, KeyRound, Lock, Search, Table2, Unlock } from 'lucide-react';
+import {
+  CloudUpload,
+  Code2,
+  Copy,
+  Eye,
+  KeyRound,
+  Lock,
+  Search,
+  Table2,
+  Unlock,
+} from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import { useAppStore } from '../../store/appStore';
 import { decryptInterResult, extractErrorMessage, queryTable } from '../../lib/ipc';
+import { copyTextToClipboard } from '../../lib/platform';
 import type { JsonRecord, TableKind } from '../../types/ipc';
 import { TABLE_SPECS, TableRowDetailDrawer } from './TableRowDetailDrawer';
 
@@ -29,7 +41,15 @@ function currentYearMonth(): string {
 }
 
 export const TableQueryPage: React.FC = () => {
-  const { refreshLogs, showToast } = useAppStore();
+  const {
+    tableQueryPreset,
+    clearTableQueryPreset,
+    sendToWorkQuery,
+    sendToReupload,
+    refreshLogs,
+    showToast,
+  } = useAppStore();
+  const { showContextMenu } = useContextMenu();
 
   const [activeTable, setActiveTable] = useState<TableKind>('woinfo');
   const [caseNo, setCaseNo] = useState('');
@@ -50,6 +70,19 @@ export const TableQueryPage: React.FC = () => {
 
   const [sm4Key, setSm4Key] = useState('');
   const [decrypting, setDecrypting] = useState(false);
+
+  const querySeqRef = useRef(0);
+  const decryptSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      querySeqRef.current += 1;
+      decryptSeqRef.current += 1;
+    };
+  }, []);
 
   const spec = useMemo(
     () => TABLE_SPECS.find((t) => t.id === activeTable) ?? TABLE_SPECS[0],
@@ -91,7 +124,11 @@ export const TableQueryPage: React.FC = () => {
   const sm4ByteLen = useMemo(() => new TextEncoder().encode(sm4Key).length, [sm4Key]);
 
   const handleSwitchTable = (next: TableKind) => {
+    querySeqRef.current += 1;
+    decryptSeqRef.current += 1;
     setActiveTable(next);
+    setLoading(false);
+    setDecrypting(false);
     setRawRows([]);
     setDecryptedRows(null);
     setShowDecrypted(false);
@@ -101,13 +138,24 @@ export const TableQueryPage: React.FC = () => {
     setError(null);
   };
 
-  const handleQuery = async () => {
+  const handleQuery = useCallback(async (override?: {
+    table: TableKind;
+    caseNo?: string;
+    acceptance?: string;
+    opMonth?: string;
+    interUrl?: string;
+    retCode?: string;
+  }) => {
     setError(null);
-    const trimmedCase = caseNo.trim();
-    const trimmedAccept = acceptance.trim();
-    const trimmedMonth = opMonth.trim();
+    const targetTable = override?.table ?? activeTable;
+    const targetSpec = TABLE_SPECS.find((t) => t.id === targetTable) ?? TABLE_SPECS[0];
+    const trimmedCase = (override?.caseNo ?? caseNo).trim();
+    const trimmedAccept = (override?.acceptance ?? acceptance).trim();
+    const trimmedMonth = (override?.opMonth ?? opMonth).trim();
+    const trimmedInterUrl = (override?.interUrl ?? interUrl).trim();
+    const trimmedRetCode = (override?.retCode ?? retCode).trim();
 
-    if (activeTable === 'interResult' && !trimmedCase && !trimmedAccept) {
+    if (targetTable === 'interResult' && !trimmedCase && !trimmedAccept) {
       setError('接口结果表查询请填写单据号或受理流水，避免整月扫描');
       return;
     }
@@ -120,17 +168,21 @@ export const TableQueryPage: React.FC = () => {
       return;
     }
 
+    const seq = ++querySeqRef.current;
+    decryptSeqRef.current += 1;
+    setDecrypting(false);
     setLoading(true);
     try {
       const rows = await queryTable({
-        table: activeTable,
+        table: targetTable,
         caseNo: trimmedCase || undefined,
-        sysAccept: activeTable === 'wopicinfo' ? undefined : trimmedAccept || undefined,
-        picSeq: activeTable === 'wopicinfo' ? trimmedAccept || undefined : undefined,
+        sysAccept: targetTable === 'wopicinfo' ? undefined : trimmedAccept || undefined,
+        picSeq: targetTable === 'wopicinfo' ? trimmedAccept || undefined : undefined,
         opMonth: trimmedMonth || undefined,
-        interUrl: activeTable === 'interResult' ? interUrl.trim() || undefined : undefined,
-        retCode: activeTable === 'interResult' ? retCode.trim() || undefined : undefined,
+        interUrl: targetTable === 'interResult' ? trimmedInterUrl || undefined : undefined,
+        retCode: targetTable === 'interResult' ? trimmedRetCode || undefined : undefined,
       });
+      if (!mountedRef.current || seq !== querySeqRef.current) return;
       void refreshLogs();
       setRawRows(rows);
       setDecryptedRows(null);
@@ -138,15 +190,43 @@ export const TableQueryPage: React.FC = () => {
       setDecryptFailures(0);
       setSelectedRowIdx(0);
       setDrawerOpen(false);
-      showToast(`${spec.tableName} 查询完成 · 共 ${rows.length} 条记录`);
+      showToast(`${targetSpec.tableName} 查询完成 · 共 ${rows.length} 条记录`);
     } catch (err) {
+      if (!mountedRef.current || seq !== querySeqRef.current) return;
       const msg = extractErrorMessage(err);
       setError(msg);
       showToast(`表查询失败：${msg}`, true);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === querySeqRef.current) {
+        setLoading(false);
+      }
     }
-  };
+  }, [acceptance, activeTable, caseNo, interUrl, opMonth, refreshLogs, retCode, showToast]);
+
+  useEffect(() => {
+    if (!tableQueryPreset) return;
+    const preset = tableQueryPreset;
+    clearTableQueryPreset();
+    setActiveTable(preset.table);
+    const nextCase = preset.caseNo ?? '';
+    const nextAccept = preset.acceptance ?? '';
+    const nextMonth = preset.opMonth ?? currentYearMonth();
+    setCaseNo(nextCase);
+    setAcceptance(nextAccept);
+    setOpMonth(nextMonth);
+    setInterUrl('');
+    setRetCode('');
+    if (preset.autoRun !== false) {
+      void handleQuery({
+        table: preset.table,
+        caseNo: nextCase,
+        acceptance: nextAccept,
+        opMonth: nextMonth,
+        interUrl: '',
+        retCode: '',
+      });
+    }
+  }, [tableQueryPreset, clearTableQueryPreset, handleQuery]);
 
   const handleDecryptSm4 = async () => {
     if (activeTable !== 'interResult') return;
@@ -164,10 +244,15 @@ export const TableQueryPage: React.FC = () => {
       return;
     }
 
+    const dSeq = ++decryptSeqRef.current;
+    const qSeq = querySeqRef.current;
     setDecrypting(true);
     setError(null);
     try {
       const res = await decryptInterResult(rawRows, sm4Key);
+      if (!mountedRef.current || dSeq !== decryptSeqRef.current || qSeq !== querySeqRef.current) {
+        return;
+      }
       setDecryptedRows(res.rows);
       setDecryptFailures(res.failures);
       setShowDecrypted(true);
@@ -177,21 +262,33 @@ export const TableQueryPage: React.FC = () => {
           : '已调用原生 SM4 ECB/PKCS7 解密 retMsg / retDetail / paramInt'
       );
     } catch (err) {
+      if (!mountedRef.current || dSeq !== decryptSeqRef.current || qSeq !== querySeqRef.current) {
+        return;
+      }
       const msg = extractErrorMessage(err);
       setError(msg);
       showToast(`SM4 解密失败：${msg}`, true);
     } finally {
-      setDecrypting(false);
+      if (mountedRef.current && dSeq === decryptSeqRef.current) {
+        setDecrypting(false);
+      }
     }
   };
 
+  const copyText = useCallback(
+    (text: string, label: string) => {
+      if (!text) return;
+      void copyTextToClipboard(text)
+        .then(() => showToast(`已复制${label}`))
+        .catch(() => showToast('复制失败', true));
+    },
+    [showToast],
+  );
+
   const copySelectedJson = useCallback(() => {
     if (!selectedRow) return;
-    navigator.clipboard
-      ?.writeText(JSON.stringify(selectedRow, null, 2))
-      .then(() => showToast('已复制选中行完整 JSON'))
-      .catch(() => showToast('复制失败', true));
-  }, [selectedRow, showToast]);
+    copyText(JSON.stringify(selectedRow, null, 2), '选中行完整 JSON');
+  }, [copyText, selectedRow]);
 
   const handleCloseDrawer = useCallback(() => setDrawerOpen(false), []);
 
@@ -258,9 +355,13 @@ export const TableQueryPage: React.FC = () => {
   );
 
   return (
-    <div className="full-scroll" style={{ padding: '14px 20px' }}>
-      <div style={{ maxWidth: 1480, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <Card className="v4-card" styles={{ body: { padding: '8px 16px 14px' } }}>
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '14px 20px' }}>
+      <div style={{ maxWidth: 1480, width: '100%', flex: 1, minHeight: 0, margin: '0 auto', display: 'flex', flexDirection: 'column' }}>
+        <Card
+          className="v4-card"
+          style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+          styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '8px 16px 14px' } }}
+        >
           <Tabs
             activeKey={activeTable}
             onChange={(k) => handleSwitchTable(k as TableKind)}
@@ -280,7 +381,7 @@ export const TableQueryPage: React.FC = () => {
             }))}
           />
 
-          <Space orientation="vertical" size={12} style={{ width: '100%' }}>
+          <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 12, overflow: 'hidden' }}>
             <Space size={8} wrap>
               <Input
                 className="mono"
@@ -405,20 +506,24 @@ export const TableQueryPage: React.FC = () => {
               />
             )}
 
-            <Table<IndexedRow>
-              size="small"
-              loading={loading}
-              rowKey="_rowIndex"
-              columns={tableColumns}
-              dataSource={indexedRows}
-              pagination={{
-                defaultPageSize: 50,
-                showSizeChanger: true,
-                pageSizeOptions: [50, 100, 200],
-                showQuickJumper: true,
-                showTotal: (t) => `共 ${t} 条`,
-              }}
-              scroll={{ x: 'max-content', y: 'calc(100vh - 340px)' }}
+            <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+              <Table<IndexedRow>
+                size="small"
+                loading={loading}
+                rowKey="_rowIndex"
+                columns={tableColumns}
+                dataSource={indexedRows}
+                pagination={{
+                  defaultPageSize: 50,
+                  showSizeChanger: true,
+                  pageSizeOptions: [50, 100, 200],
+                  showQuickJumper: true,
+                  showTotal: (t) => `共 ${t} 条`,
+                }}
+                scroll={{
+                  x: 'max-content',
+                  y: activeTable === 'interResult' ? 'max(180px, calc(100vh - 415px))' : 'max(200px, calc(100vh - 340px))',
+                }}
               locale={{
                 emptyText: (
                   <Empty
@@ -432,6 +537,106 @@ export const TableQueryPage: React.FC = () => {
                   setSelectedRowIdx(rec._rowIndex);
                   setDrawerOpen(true);
                 },
+                onContextMenu: (e) => {
+                  const rowObj = displayRows[rec._rowIndex] ?? rec;
+                  const rowCaseNo = String(rowObj.caseNo ?? '').trim();
+                  const rowAccept = String(rowObj.sysAccept ?? '').trim();
+                  const rowPicSeq = String(rowObj.picSeq ?? '').trim();
+                  const rowRegion = String(rowObj.regionCode ?? '').trim();
+                  const rowCrmId = String(rowObj.crmId ?? rowObj.sysAccept ?? '').trim();
+                  const td = (e.target as HTMLElement | null)?.closest('td');
+                  const cellText = td?.textContent?.trim() ?? '';
+
+                  setSelectedRowIdx(rec._rowIndex);
+                  showContextMenu(e, [
+                    { type: 'header', label: `${spec.tableName} · 第 ${rec._rowIndex + 1} 行` },
+                    {
+                      key: 'open-json',
+                      label: '查看完整 JSON 详情',
+                      icon: <Eye size={13} />,
+                      onClick: () => {
+                        setSelectedRowIdx(rec._rowIndex);
+                        setDrawerOpen(true);
+                      },
+                    },
+                    {
+                      key: 'copy-json',
+                      label: '复制本行完整 JSON',
+                      icon: <Code2 size={13} />,
+                      onClick: () => copyText(JSON.stringify(rowObj, null, 2), '本行完整 JSON'),
+                    },
+                    cellText && cellText !== '—' && cellText !== 'JSON'
+                      ? {
+                          key: 'copy-cell',
+                          label: `复制单元格内容 (${cellText.length > 16 ? `${cellText.slice(0, 14)}…` : cellText})`,
+                          icon: <Copy size={13} />,
+                          onClick: () => copyText(cellText, '单元格内容'),
+                        }
+                      : null,
+                    { type: 'divider' },
+                    rowCaseNo
+                      ? {
+                          key: 'copy-case',
+                          label: `复制单据号 (${rowCaseNo})`,
+                          icon: <Copy size={13} />,
+                          onClick: () => copyText(rowCaseNo, '单据号'),
+                        }
+                      : null,
+                    rowAccept
+                      ? {
+                          key: 'copy-accept',
+                          label: '复制受理流水 (sysAccept)',
+                          icon: <Copy size={13} />,
+                          onClick: () => copyText(rowAccept, '受理流水'),
+                        }
+                      : null,
+                    rowPicSeq
+                      ? {
+                          key: 'copy-seq',
+                          label: '复制图片流水 (picSeq)',
+                          icon: <Copy size={13} />,
+                          onClick: () => copyText(rowPicSeq, '图片流水'),
+                        }
+                      : null,
+                    { type: 'divider' },
+                    rowCaseNo
+                      ? {
+                          key: 'go-work',
+                          label: '在「工单核查」中查看此单',
+                          icon: <Search size={13} />,
+                          onClick: () => sendToWorkQuery('caseNo', rowCaseNo, true),
+                        }
+                      : rowAccept
+                        ? {
+                            key: 'go-work-accept',
+                            label: '在「工单核查」按受理流水查',
+                            icon: <Search size={13} />,
+                            onClick: () => sendToWorkQuery('sysAccept', rowAccept, true),
+                          }
+                        : null,
+                    rowPicSeq || rowCrmId
+                      ? {
+                          key: 'go-reupload',
+                          label: '携参跳转「业务补传中心」',
+                          icon: <CloudUpload size={13} />,
+                          onClick: () =>
+                            sendToReupload({
+                              region: rowRegion || undefined,
+                              picSeq: rowPicSeq || undefined,
+                              crmId: rowCrmId || undefined,
+                            }),
+                        }
+                      : null,
+                    activeTable === 'interResult'
+                      ? {
+                          key: 'sm4-toggle',
+                          label: showDecrypted ? '切回 SM4 原始密文' : '一键 SM4 解密结果',
+                          icon: showDecrypted ? <Lock size={13} /> : <Unlock size={13} />,
+                          onClick: () => void handleDecryptSm4(),
+                        }
+                      : null,
+                  ]);
+                },
                 style: {
                   cursor: 'pointer',
                   background:
@@ -441,7 +646,8 @@ export const TableQueryPage: React.FC = () => {
                 },
               })}
             />
-          </Space>
+            </div>
+          </div>
         </Card>
       </div>
 

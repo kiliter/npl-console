@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
-import { App as AntdApp, ConfigProvider, Spin } from 'antd';
+import { App as AntdApp, Button, ConfigProvider, Result, Space, Spin } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import dayjs from 'dayjs';
 import 'dayjs/locale/zh-cn';
@@ -7,6 +7,7 @@ import type { NavId } from './types/ipc';
 import { AppStoreProvider, useAppStore } from './store/appStore';
 import { buildAntdTheme } from './styles/antdTheme';
 import { AppShell } from './components/Layout/AppShell';
+import { ContextMenuProvider } from './components/ContextMenu';
 import { WorkQueryPage } from './pages/WorkQuery/WorkQueryPage';
 
 dayjs.locale('zh-cn');
@@ -27,6 +28,76 @@ const ReuploadPage = lazy(() =>
   import('./pages/Reupload/ReuploadPage').then((m) => ({ default: m.ReuploadPage })),
 );
 
+interface AppErrorBoundaryProps {
+  scopeName: string;
+  onResetToHome?: () => void;
+  children: React.ReactNode;
+}
+
+interface AppErrorBoundaryState {
+  error: Error | null;
+}
+
+class AppErrorBoundary extends React.Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
+  state: AppErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): AppErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    console.error(`[ErrorBoundary:${this.props.scopeName}]`, error, info.componentStack);
+  }
+
+  private handleRetry = () => {
+    this.setState({ error: null });
+  };
+
+  render(): React.ReactNode {
+    const { error } = this.state;
+    if (!error) return this.props.children;
+    return (
+      <div
+        style={{
+          flex: 1,
+          width: '100%',
+          height: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 24,
+          overflow: 'auto',
+          background: 'var(--bg-root)',
+        }}
+      >
+        <Result
+          status="error"
+          title={`${this.props.scopeName}发生异常`}
+          subTitle={error.message || '发生了未预期的渲染或模块加载错误，可点击重试恢复。'}
+          extra={
+            <Space>
+              <Button type="primary" onClick={this.handleRetry}>
+                重新加载本模块
+              </Button>
+              {this.props.onResetToHome && (
+                <Button
+                  onClick={() => {
+                    this.setState({ error: null });
+                    this.props.onResetToHome?.();
+                  }}
+                >
+                  返回工单核查
+                </Button>
+              )}
+              <Button onClick={() => window.location.reload()}>刷新整个应用</Button>
+            </Space>
+          }
+        />
+      </div>
+    );
+  }
+}
+
 const RouteLoadingFallback: React.FC = () => (
   <div
     style={{
@@ -45,8 +116,17 @@ const RouteLoadingFallback: React.FC = () => (
   </div>
 );
 
+const NAV_LABELS: Record<NavId, string> = {
+  work: '工单核查模块',
+  tables: '五表数据查模块',
+  logs: '双中心日志模块',
+  editor: '单据图片修复模块',
+  batch: '批量修复工作台',
+  reupload: '业务补传中心',
+};
+
 const WorkspaceRouter: React.FC = () => {
-  const { nav } = useAppStore();
+  const { nav, setNav } = useAppStore();
   // 首次访问后保活，跨模块切换时保留工单查询结果、PDF 修复画布与批量分析队列状态
   const [visited, setVisited] = useState<Set<NavId>>(() => new Set<NavId>(['work']));
 
@@ -61,6 +141,7 @@ const WorkspaceRouter: React.FC = () => {
 
   const slot = (id: NavId, node: React.ReactNode, lazyWrap = false) => {
     if (!visited.has(id) && nav !== id) return null;
+    const content = lazyWrap ? <Suspense fallback={<RouteLoadingFallback />}>{node}</Suspense> : node;
     return (
       <div
         key={id}
@@ -73,7 +154,12 @@ const WorkspaceRouter: React.FC = () => {
           height: '100%',
         }}
       >
-        {lazyWrap ? <Suspense fallback={<RouteLoadingFallback />}>{node}</Suspense> : node}
+        <AppErrorBoundary
+          scopeName={NAV_LABELS[id]}
+          onResetToHome={id !== 'work' ? () => setNav('work') : undefined}
+        >
+          {content}
+        </AppErrorBoundary>
       </div>
     );
   };
@@ -97,9 +183,13 @@ const ThemedAppShell: React.FC = () => {
   return (
     <ConfigProvider locale={zhCN} theme={antdTheme}>
       <AntdApp style={{ width: '100%', height: '100%' }}>
-        <AppShell>
-          <WorkspaceRouter />
-        </AppShell>
+        <AppErrorBoundary scopeName="无纸化维护工作台">
+          <ContextMenuProvider>
+            <AppShell>
+              <WorkspaceRouter />
+            </AppShell>
+          </ContextMenuProvider>
+        </AppErrorBoundary>
       </AntdApp>
     </ConfigProvider>
   );

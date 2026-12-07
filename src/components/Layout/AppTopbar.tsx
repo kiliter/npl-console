@@ -1,7 +1,9 @@
 import React, { useMemo } from 'react';
 import { Badge, Button, Dropdown, Segmented, Space, Tag, Tooltip, type MenuProps } from 'antd';
-import { Check, ChevronDown, Menu, Search, Settings } from 'lucide-react';
-import { inferEnvRiskLevel } from '../../store/appStore';
+import { Check, ChevronDown, Copy, Globe, KeyRound, Menu, Search, Settings } from 'lucide-react';
+import { inferEnvRiskLevel, useToastActions } from '../../store/appStore';
+import { copyTextToClipboard, modShortcut } from '../../lib/ipc';
+import { useContextMenu } from '../ContextMenu';
 import type { ConnectionSettings, EnvironmentConfig, KeyStatus, ThemeId } from '../../types/ipc';
 
 const LIGHT_THEMES: Array<{ id: ThemeId; short: string; color: string; title: string }> = [
@@ -48,6 +50,16 @@ export const AppTopbar: React.FC<AppTopbarProps> = React.memo(
     onOpenSettings,
     onSwitchEnv,
   }) => {
+    const { showContextMenu } = useContextMenu();
+    const { showToast } = useToastActions();
+
+    const copyText = (text: string, label: string) => {
+      if (!text) return;
+      void copyTextToClipboard(text)
+        .then(() => showToast(`已复制${label}`))
+        .catch(() => showToast(`复制${label}失败`, true));
+    };
+
     const envMenuItems: MenuProps['items'] = useMemo(() => {
       const curRisk = envRiskMeta(envLevel);
       return [
@@ -133,11 +145,11 @@ export const AppTopbar: React.FC<AppTopbarProps> = React.memo(
           <span className="crumb-sub">{subtitle}</span>
         </div>
 
-        <Tooltip title="快捷键 ⌘K / Ctrl+K 打开命令面板">
+        <Tooltip title={`快捷键 ${modShortcut('K')} 打开命令面板`}>
           <button type="button" className="cmd-box" onClick={onOpenCmdPalette}>
             <Search size={14} />
             <span className="cmd-hint">直达模块、切主题或补传…</span>
-            <span className="kbd">⌘K</span>
+            <span className="kbd">{modShortcut('K')}</span>
           </button>
         </Tooltip>
 
@@ -159,6 +171,25 @@ export const AppTopbar: React.FC<AppTopbarProps> = React.memo(
             <Button
               size="small"
               onClick={onOpenSettings}
+              onContextMenu={(e) =>
+                showContextMenu(e, [
+                  { type: 'header', label: keyStatus.loaded ? 'JWT 签名私钥已就绪' : '尚未导入私钥' },
+                  {
+                    key: 'open-key-settings',
+                    label: '打开密钥与连接设置',
+                    icon: <KeyRound size={13} />,
+                    onClick: onOpenSettings,
+                  },
+                  keyStatus.loaded && keyStatus.alias
+                    ? {
+                        key: 'copy-alias',
+                        label: `复制私钥别名 (${keyStatus.alias})`,
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(keyStatus.alias, '私钥别名'),
+                      }
+                    : null,
+                ])
+              }
               style={{ display: 'inline-flex', alignItems: 'center', gap: 5, height: 28, borderRadius: 7 }}
             >
               <Badge status={keyStatus.loaded ? 'success' : 'warning'} />
@@ -170,7 +201,50 @@ export const AppTopbar: React.FC<AppTopbarProps> = React.memo(
 
           <Dropdown menu={{ items: envMenuItems }} trigger={['click']} placement="bottomRight">
             <Tooltip title={`当前环境：${currentEnv.name} (${currentEnv.baseUrl || '未配置'})`}>
-              <button type="button" className="env-btn">
+              <button
+                type="button"
+                className="env-btn"
+                onContextMenu={(e) =>
+                  showContextMenu(e, [
+                    { type: 'header', label: currentEnv.name },
+                    currentEnv.baseUrl
+                      ? {
+                          key: 'copy-base',
+                          label: '复制服务基址 (baseUrl)',
+                          icon: <Copy size={13} />,
+                          onClick: () => copyText(currentEnv.baseUrl, '服务基址'),
+                        }
+                      : null,
+                    currentEnv.webBaseUrl
+                      ? {
+                          key: 'copy-web',
+                          label: '复制 Web 日志地址 (webBaseUrl)',
+                          icon: <Copy size={13} />,
+                          onClick: () => copyText(currentEnv.webBaseUrl, 'Web 地址'),
+                        }
+                      : null,
+                    { type: 'divider' },
+                    {
+                      key: 'switch-env',
+                      label: '切换后台环境',
+                      icon: <Globe size={13} />,
+                      children: settings.environments.map((env, idx) => ({
+                        key: `ctx-env-${idx}`,
+                        label: env.name,
+                        checked: idx === settings.active,
+                        onClick: () => onSwitchEnv(idx),
+                      })),
+                    },
+                    { type: 'divider' },
+                    {
+                      key: 'manage-env',
+                      label: '管理环境与密钥配置…',
+                      icon: <Settings size={13} />,
+                      onClick: onOpenSettings,
+                    },
+                  ])
+                }
+              >
                 <span className="pulse-dot env" />
                 <span>{currentEnv.name.split(' · ')[0]}</span>
                 <ChevronDown size={14} />

@@ -1,13 +1,13 @@
 [package]
 name = "npl-maintenance"
-version = "2.0.0"
+version = "2.1.0"
 description = "无纸化维护中心桌面端（Tauri v2 + SQLite）"
 authors = ["NPL Maintenance"]
 edition = "2021"
 
 [lib]
 name = "npl_maintenance_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -18,18 +18,19 @@ tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.35", features = ["bundled"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls"] }
-tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util", "time"] }
 base64 = "0.22"
 md-5 = "0.10"
 sha1 = "0.10"
 sha2 = "0.10"
 rsa = { version = "0.9", features = ["sha2"] }
-pkcs8 = { version = "0.10", features = ["pem"] }
 num-bigint-dig = "0.8"
+zeroize = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
-anyhow = "1"
-thiserror = "2"
 url = "2"
 urlencoding = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["net"] }

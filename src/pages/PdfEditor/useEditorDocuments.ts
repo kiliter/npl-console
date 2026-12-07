@@ -57,8 +57,20 @@ export function useEditorDocuments({
   const [loadingNew, setLoadingNew] = useState(false);
 
   const docTokenCounterRef = useRef<number>(1);
+  const oldLoadSeqRef = useRef<number>(0);
+  const newLoadSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
   const [alignResult, setAlignResult] = useState<SignatureAlignInfo | null>(null);
   const alignedPairKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      oldLoadSeqRef.current += 1;
+      newLoadSeqRef.current += 1;
+    };
+  }, []);
 
   const [workingTargetBytes, setWorkingTargetBytes] = useState<Uint8Array | null>(null);
   const [workingTargetPages, setWorkingTargetPages] = useState<PdfAnalyzedPage[]>([]);
@@ -168,6 +180,8 @@ export function useEditorDocuments({
         return;
       }
       const setBusy = side === 'old' ? setLoadingOld : setLoadingNew;
+      const seqRef = side === 'old' ? oldLoadSeqRef : newLoadSeqRef;
+      const seq = ++seqRef.current;
       setBusy(true);
       try {
         const res = await queryWorks({
@@ -177,6 +191,7 @@ export function useEditorDocuments({
           endMonth: '',
           rangeMode: false,
         });
+        if (!mountedRef.current || seq !== seqRef.current) return;
         const work = res.works[0];
         if (!work) throw new Error(`未查询到单据号 ${caseNo} 对应的工单记录`);
 
@@ -186,8 +201,10 @@ export function useEditorDocuments({
         const regionCode = String(work.regionCode ?? '').trim();
 
         const obs = await downloadObsFile({ bucketName, objectName, ext8, expectedKind: 'pdf' });
+        if (!mountedRef.current || seq !== seqRef.current) return;
         const bytes = base64ToBytes(obs.bytesBase64);
         const [meta, analyzed] = await Promise.all([loadPdfMeta(bytes), analyzePdfDocument(bytes)]);
+        if (!mountedRef.current || seq !== seqRef.current) return;
         const loaded: LoadedPdfDoc = {
           caseNo: String(work.caseNo ?? caseNo),
           bucketName,
@@ -209,24 +226,32 @@ export function useEditorDocuments({
         );
         void refreshLogs();
       } catch (err) {
+        if (!mountedRef.current || seq !== seqRef.current) return;
         showToast(`加载${side === 'old' ? '老单' : '新单'}失败：${extractErrorMessage(err)}`, true);
         void refreshLogs();
       } finally {
-        setBusy(false);
+        if (mountedRef.current && seq === seqRef.current) {
+          setBusy(false);
+        }
       }
     },
     [settings, showToast, refreshLogs, applyLoadedDoc],
   );
 
-  // 响应从工单核查双选送入的双单据对
+  // 响应从工单核查单侧或双选送入的单据对（仅对非空侧赋值与加载，避免清空对侧并误弹空单号报错）
   useEffect(() => {
     if (!editorSeedPair) return;
-    const { oldCaseNo, newCaseNo } = editorSeedPair;
-    setOldCaseInput(oldCaseNo);
-    setNewCaseInput(newCaseNo);
+    const oldCaseNo = editorSeedPair.oldCaseNo.trim();
+    const newCaseNo = editorSeedPair.newCaseNo.trim();
     clearEditorSeedPair();
-    void loadPdfByCaseNo('old', oldCaseNo);
-    void loadPdfByCaseNo('new', newCaseNo);
+    if (oldCaseNo) {
+      setOldCaseInput(oldCaseNo);
+      void loadPdfByCaseNo('old', oldCaseNo);
+    }
+    if (newCaseNo) {
+      setNewCaseInput(newCaseNo);
+      void loadPdfByCaseNo('new', newCaseNo);
+    }
   }, [editorSeedPair, clearEditorSeedPair, loadPdfByCaseNo]);
 
   const handleImportLocalPdf = useCallback(
@@ -235,10 +260,14 @@ export function useEditorDocuments({
       e.target.value = '';
       if (!file) return;
       const setBusy = side === 'old' ? setLoadingOld : setLoadingNew;
+      const seqRef = side === 'old' ? oldLoadSeqRef : newLoadSeqRef;
+      const seq = ++seqRef.current;
       setBusy(true);
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!mountedRef.current || seq !== seqRef.current) return;
         const [meta, analyzed] = await Promise.all([loadPdfMeta(bytes), analyzePdfDocument(bytes)]);
+        if (!mountedRef.current || seq !== seqRef.current) return;
         const baseName = file.name.replace(/\.pdf$/i, '');
         const loaded: LoadedPdfDoc = {
           caseNo: baseName,
@@ -257,9 +286,12 @@ export function useEditorDocuments({
         const totalImgs = analyzed.pages.reduce((sum, p) => sum + p.images.length, 0);
         showToast(`已导入本地 PDF「${file.name}」（${meta.pageCount} 页 · ${totalImgs} 张内嵌图）`);
       } catch (err) {
+        if (!mountedRef.current || seq !== seqRef.current) return;
         showToast(`解析本地 PDF 失败：${extractErrorMessage(err)}`, true);
       } finally {
-        setBusy(false);
+        if (mountedRef.current && seq === seqRef.current) {
+          setBusy(false);
+        }
       }
     },
     [settings.bucket, applyLoadedDoc, showToast],

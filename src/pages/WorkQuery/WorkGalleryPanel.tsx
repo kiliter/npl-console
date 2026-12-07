@@ -1,15 +1,18 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CloudUpload,
+  Copy,
   Download,
   Loader2,
   Maximize2,
   RefreshCw,
   X,
 } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import { useAppStore } from '../../store/appStore';
 import {
+  base64ToUint8Array,
   downloadObsFile,
   extractErrorMessage,
   formatByteSize,
@@ -17,8 +20,17 @@ import {
   resolvePicObsTarget,
   resolveWorkObsBucket,
   saveBytesWithDialog,
+  uint8ArrayToBase64,
 } from '../../lib/ipc';
+import { copyTextToClipboard, sanitizeFileName } from '../../lib/platform';
 import type { JsonRecord } from '../../types/ipc';
+
+const GALLERY_CONCURRENCY = 4;
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const buf = await blob.arrayBuffer();
+  return uint8ArrayToBase64(new Uint8Array(buf));
+}
 
 interface GalleryItemState {
   key: string;
@@ -31,8 +43,8 @@ interface GalleryItemState {
   ext8: string;
   loading: boolean;
   error: string | null;
-  dataUrl: string | null;
-  bytesBase64: string | null;
+  objectUrl: string | null;
+  blob: Blob | null;
   contentType: string;
   size: number;
 }
@@ -44,6 +56,7 @@ interface WorkGalleryPanelProps {
 
 export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, category }) => {
   const { settings, refreshLogs, sendToReupload, showToast } = useAppStore();
+  const { showContextMenu } = useContextMenu();
 
   const caseNo = String(work.caseNo ?? '').trim();
   const opMonth = String(work.opMonth ?? '').trim();
@@ -55,8 +68,38 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
   const [listError, setListError] = useState<string | null>(null);
   const [previewItem, setPreviewItem] = useState<GalleryItemState | null>(null);
 
+  const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+
+  const revokeAllObjectUrls = useCallback(() => {
+    objectUrlsRef.current.forEach((u) => URL.revokeObjectURL(u));
+    objectUrlsRef.current.clear();
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqSeqRef.current += 1;
+      revokeAllObjectUrls();
+    };
+  }, [revokeAllObjectUrls]);
+
+  // 灯箱支持 Esc 关闭
+  useEffect(() => {
+    if (!previewItem) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewItem(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [previewItem]);
+
   const fetchSingleImage = useCallback(
-    async (item: GalleryItemState) => {
+    async (item: GalleryItemState, batchSeq?: number) => {
+      const expectedSeq = batchSeq ?? reqSeqRef.current;
+      if (!mountedRef.current || expectedSeq !== reqSeqRef.current) return;
       setItems((prev) =>
         prev.map((it) => (it.key === item.key ? { ...it, loading: true, error: null } : it))
       );
@@ -70,24 +113,32 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
           ext8: item.ext8,
           expectedKind: 'image',
         });
+        if (!mountedRef.current || expectedSeq !== reqSeqRef.current) return;
         const ct = res.contentType || 'image/jpeg';
-        const dataUrl = `data:${ct};base64,${res.bytesBase64}`;
+        const bytes = base64ToUint8Array(res.bytesBase64);
+        const blob = new Blob([bytes as BlobPart], { type: ct });
+        const objectUrl = URL.createObjectURL(blob);
+        objectUrlsRef.current.add(objectUrl);
         setItems((prev) =>
-          prev.map((it) =>
-            it.key === item.key
-              ? {
-                  ...it,
-                  loading: false,
-                  error: null,
-                  dataUrl,
-                  bytesBase64: res.bytesBase64,
-                  contentType: ct,
-                  size: res.size,
-                }
-              : it
-          )
+          prev.map((it) => {
+            if (it.key !== item.key) return it;
+            if (it.objectUrl && it.objectUrl !== objectUrl) {
+              URL.revokeObjectURL(it.objectUrl);
+              objectUrlsRef.current.delete(it.objectUrl);
+            }
+            return {
+              ...it,
+              loading: false,
+              error: null,
+              objectUrl,
+              blob,
+              contentType: ct,
+              size: res.size,
+            };
+          })
         );
       } catch (err) {
+        if (!mountedRef.current || expectedSeq !== reqSeqRef.current) return;
         setItems((prev) =>
           prev.map((it) =>
             it.key === item.key
@@ -106,12 +157,16 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
 
   const loadGallery = useCallback(async () => {
     if (!caseNo) return;
+    const seq = ++reqSeqRef.current;
+    revokeAllObjectUrls();
+    setPreviewItem(null);
     setLoadingList(true);
     setListError(null);
     setItems([]);
 
     try {
       const records = await queryWorkLinked(category, caseNo, opMonth || undefined);
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       void refreshLogs();
 
       const prepared: GalleryItemState[] = records.map((rec, idx) => {
@@ -157,39 +212,67 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
           ext8,
           loading: initErr === null,
           error: initErr,
-          dataUrl: null,
-          bytesBase64: null,
+          objectUrl: null,
+          blob: null,
           contentType: 'image/jpeg',
           size: 0,
         };
       });
 
       setItems(prepared);
-      // 并行拉取所有有效影像
-      await Promise.allSettled(
-        prepared.filter((it) => !it.error).map((it) => fetchSingleImage(it))
+      // 有界并发池拉取（最多 4 并发），防止多图工单瞬间打满连接与内存
+      const queue = prepared.filter((it) => !it.error);
+      let cursor = 0;
+      const workerCount = Math.min(GALLERY_CONCURRENCY, queue.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, async () => {
+          while (cursor < queue.length) {
+            if (!mountedRef.current || seq !== reqSeqRef.current) return;
+            const current = queue[cursor++];
+            if (current) {
+              await fetchSingleImage(current, seq);
+            }
+          }
+        })
       );
-      void refreshLogs();
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        void refreshLogs();
+      }
     } catch (err) {
+      if (!mountedRef.current || seq !== reqSeqRef.current) return;
       setListError(extractErrorMessage(err));
     } finally {
-      setLoadingList(false);
+      if (mountedRef.current && seq === reqSeqRef.current) {
+        setLoadingList(false);
+      }
     }
-  }, [caseNo, category, defaultExt8, fetchSingleImage, opMonth, refreshLogs, settings, work]);
+  }, [caseNo, category, defaultExt8, fetchSingleImage, opMonth, refreshLogs, revokeAllObjectUrls, settings, work]);
 
   useEffect(() => {
     void loadGallery();
   }, [loadGallery]);
 
   const handleDownloadImage = async (item: GalleryItemState) => {
-    if (!item.bytesBase64) return;
+    if (!item.blob) return;
     try {
-      const fileName = item.objectName || `${item.picSeq || caseNo}.jpg`;
-      const saved = await saveBytesWithDialog(fileName, item.bytesBase64, item.contentType);
+      const fileName = sanitizeFileName(
+        item.objectName || `${item.picSeq || caseNo}.jpg`,
+        'image.jpg',
+      );
+      const base64 = await blobToBase64(item.blob);
+      const saved = await saveBytesWithDialog(fileName, base64, item.contentType);
       if (saved) showToast(`已保存影像：${saved}`);
     } catch (err) {
       showToast(`保存图片失败：${extractErrorMessage(err)}`, true);
     }
+  };
+
+  const handleCopyImageBase64 = (item: GalleryItemState) => {
+    if (!item.blob) return;
+    void blobToBase64(item.blob)
+      .then((b64) => copyTextToClipboard(b64))
+      .then(() => showToast('已复制图片 Base64'))
+      .catch(() => showToast('复制图片 Base64 失败', true));
   };
 
   const handleSendToReupload = (item: GalleryItemState) => {
@@ -199,6 +282,82 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
       picSeq: item.picSeq || undefined,
       crmId: crmId || undefined,
     });
+  };
+
+  const copyText = (text: string, label: string) => {
+    if (!text) return;
+    void copyTextToClipboard(text)
+      .then(() => showToast(`已复制${label}`))
+      .catch(() => showToast(`复制${label}失败`, true));
+  };
+
+  const openGalleryContextMenu = (e: React.MouseEvent, item: GalleryItemState, inLightbox = false) => {
+    showContextMenu(e, [
+      { type: 'header', label: item.title },
+      !inLightbox
+        ? {
+            key: 'preview',
+            label: '放大灯箱预览',
+            icon: <Maximize2 size={13} />,
+            disabled: !item.objectUrl,
+            onClick: () => setPreviewItem(item),
+          }
+        : {
+            key: 'close-preview',
+            label: '关闭灯箱预览',
+            icon: <X size={13} />,
+            onClick: () => setPreviewItem(null),
+          },
+      {
+        key: 'download',
+        label: '下载原图到本地…',
+        icon: <Download size={13} />,
+        disabled: !item.blob,
+        onClick: () => void handleDownloadImage(item),
+      },
+      {
+        key: 'copy-b64',
+        label: '复制图片 Base64',
+        icon: <Copy size={13} />,
+        disabled: !item.blob,
+        onClick: () => handleCopyImageBase64(item),
+      },
+      { type: 'divider' },
+      item.picSeq
+        ? {
+            key: 'copy-seq',
+            label: `复制 picSeq (${item.picSeq})`,
+            icon: <Copy size={13} />,
+            onClick: () => copyText(item.picSeq, 'picSeq'),
+          }
+        : null,
+      item.bucketName && item.objectName
+        ? {
+            key: 'copy-obs',
+            label: '复制 OBS 路径 (桶/对象)',
+            icon: <Copy size={13} />,
+            onClick: () => copyText(`${item.bucketName}/${item.objectName}`, 'OBS 路径'),
+          }
+        : null,
+      { type: 'divider' },
+      {
+        key: 'reupload',
+        label: '携带参数用于业务补传',
+        icon: <CloudUpload size={13} />,
+        onClick: () => {
+          if (inLightbox) setPreviewItem(null);
+          handleSendToReupload(item);
+        },
+      },
+      !inLightbox
+        ? {
+            key: 'retry',
+            label: '重新从 OBS 加载此图',
+            icon: <RefreshCw size={13} />,
+            onClick: () => void fetchSingleImage(item),
+          }
+        : null,
+    ]);
   };
 
   return (
@@ -256,7 +415,11 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
       ) : (
         <div className="gallery-grid">
           {items.map((item) => (
-            <div key={item.key} className="gal-card">
+            <div
+              key={item.key}
+              className="gal-card"
+              onContextMenu={(e) => openGalleryContextMenu(e, item, false)}
+            >
               <div className="gal-stage">
                 {item.loading ? (
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, color: 'var(--muted)' }}>
@@ -295,10 +458,10 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
                       单图重试
                     </button>
                   </div>
-                ) : item.dataUrl ? (
+                ) : item.objectUrl ? (
                   <>
                     <img
-                      src={item.dataUrl}
+                      src={item.objectUrl}
                       alt={item.title}
                       onClick={() => setPreviewItem(item)}
                       style={{
@@ -349,7 +512,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
                     type="button"
                     className="btn btn-sm"
                     style={{ flex: 1 }}
-                    disabled={!item.bytesBase64}
+                    disabled={!item.blob}
                     onClick={() => void handleDownloadImage(item)}
                   >
                     <Download size={12} />
@@ -372,7 +535,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
       )}
 
       {/* 大图灯箱预览 */}
-      {previewItem && previewItem.dataUrl && (
+      {previewItem && previewItem.objectUrl && (
         <div
           className="modal-backdrop"
           onClick={(e) => {
@@ -424,8 +587,9 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
               }}
             >
               <img
-                src={previewItem.dataUrl}
+                src={previewItem.objectUrl}
                 alt={previewItem.title}
+                onContextMenu={(e) => openGalleryContextMenu(e, previewItem, true)}
                 style={{
                   maxWidth: '100%',
                   maxHeight: '68vh',

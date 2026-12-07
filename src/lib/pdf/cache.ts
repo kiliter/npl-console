@@ -30,31 +30,39 @@ const canvasRenderSeq = new WeakMap<HTMLCanvasElement, number>();
 const thumbnailCache = new Map<string, string>();
 const pendingThumbnailTasks = new Map<string, Promise<string>>();
 
+const PDFJS_CMAP_URL = '/pdfjs/cmaps/';
+const PDFJS_STANDARD_FONT_URL = '/pdfjs/standard_fonts/';
+
 export function computePdfBytesFingerprint(bytes: Uint8Array): string {
   const cached = pdfBytesFingerprintCache.get(bytes);
   if (cached) return cached;
 
   const len = bytes.length;
-  // 采样首/1/4/中/3/4/尾各 64 字节 + 长度做 FNV-1a 64-bit 近似双哈希，避免整包拷贝开销
-  const offsets = [
-    0,
-    Math.max(0, Math.floor(len * 0.25) - 32),
-    Math.max(0, Math.floor(len * 0.5) - 32),
-    Math.max(0, Math.floor(len * 0.75) - 32),
-    Math.max(0, len - 64),
-  ];
+  // 全量分块 32-bit FNV-1a + Murmur 混合双哈希（缓存于 WeakMap，2MB PDF 仅约 ~1ms，杜绝稀疏采样碰撞）
   let h1 = 0x811c9dc5 >>> 0;
-  let h2 = 0x01000193 >>> 0;
-  for (const start of offsets) {
-    const end = Math.min(len, start + 64);
-    for (let i = start; i < end; i++) {
-      const b = bytes[i];
-      h1 ^= b;
-      h1 = Math.imul(h1, 0x01000193) >>> 0;
-      h2 ^= (b + i) & 0xff;
-      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
-    }
+  let h2 = 0x9e3779b9 >>> 0;
+  const wordEnd = len - (len & 3);
+  for (let i = 0; i < wordEnd; i += 4) {
+    const word =
+      (bytes[i] | (bytes[i + 1] << 8) | (bytes[i + 2] << 16) | (bytes[i + 3] << 24)) >>> 0;
+    h1 ^= word;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (word + i) >>> 0;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    h2 = ((h2 << 13) | (h2 >>> 19)) >>> 0;
   }
+  for (let i = wordEnd; i < len; i++) {
+    const b = bytes[i];
+    h1 ^= b;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= (b + i) & 0xff;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  h1 ^= len >>> 0;
+  h1 = Math.imul(h1, 0x01000193) >>> 0;
+  h2 ^= len >>> 0;
+  h2 = Math.imul(h2, 0xc2b2ae35) >>> 0;
+
   const fp = `${len}:${h1.toString(16).padStart(8, '0')}:${h2.toString(16).padStart(8, '0')}`;
   pdfBytesFingerprintCache.set(bytes, fp);
   return fp;
@@ -88,7 +96,12 @@ function acquireCachedPdfEntry(bytes: Uint8Array): CachedPdfEntry {
     evicted: false,
   };
 
-  const loadingTask = pdfjsLib.getDocument({ data: bytes.slice() });
+  const loadingTask = pdfjsLib.getDocument({
+    data: bytes.slice(),
+    cMapUrl: PDFJS_CMAP_URL,
+    cMapPacked: true,
+    standardFontDataUrl: PDFJS_STANDARD_FONT_URL,
+  });
   entry.promise = loadingTask.promise
     .then((doc) => {
       entry.doc = doc;
@@ -122,10 +135,12 @@ function acquireCachedPdfEntry(bytes: Uint8Array): CachedPdfEntry {
 }
 
 /**
- * 获取缓存的 pdfjs-dist PDFDocumentProxy（LRU 缓存最近 4 份文档，避免多页滚动反复重新解析）。
+ * 获取缓存的 pdfjs-dist PDFDocumentProxy（LRU 缓存最近 4 份文档）。
+ * @deprecated 优先使用 `withCachedPdfDocument` 以维护 `activeUsers` 引用计数，避免并发淘汰期间被销毁。
  */
 export async function getCachedPdfDocument(bytes: Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
   const entry = acquireCachedPdfEntry(bytes);
+  entry.lastUsed = Date.now();
   return await entry.promise;
 }
 
@@ -150,17 +165,19 @@ export async function clearPdfDocumentCache(): Promise<void> {
 
 /**
  * 在缓存的 PDFDocumentProxy 上执行操作并维护引用计数，避免在途操作被过早销毁。
+ * 回调第二参数 `canCleanupPage()` 返回当前文档是否无其他并发占用者，用于安全调用 `page.cleanup()` 释放位图缓存。
  */
 export async function withCachedPdfDocument<T>(
   bytes: Uint8Array,
-  fn: (doc: pdfjsLib.PDFDocumentProxy) => Promise<T>,
+  fn: (doc: pdfjsLib.PDFDocumentProxy, canCleanupPage: () => boolean) => Promise<T>,
 ): Promise<T> {
   const entry = acquireCachedPdfEntry(bytes);
   entry.activeUsers += 1;
+  const canCleanupPage = () => entry.activeUsers <= 1;
   try {
     const doc = await entry.promise;
     entry.lastUsed = Date.now();
-    return await fn(doc);
+    return await fn(doc, canCleanupPage);
   } finally {
     entry.activeUsers = Math.max(0, entry.activeUsers - 1);
     tryDestroyEvictedEntry(entry);
@@ -186,17 +203,27 @@ export function cancelCanvasRenderTask(canvas: HTMLCanvasElement | null): void {
  * 加载 PDF 元信息（页数与各页尺寸/旋转角度）。
  */
 export async function loadPdfMeta(bytes: Uint8Array): Promise<PdfDocumentMeta> {
-  return await withCachedPdfDocument(bytes, async (doc) => {
+  return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const pages: PdfPageInfo[] = [];
     for (let i = 1; i <= doc.numPages; i++) {
       const page = await doc.getPage(i);
-      const vp = page.getViewport({ scale: 1 });
-      pages.push({
-        pageNumber: i,
-        width: vp.width,
-        height: vp.height,
-        rotation: page.rotate ?? 0,
-      });
+      try {
+        const vp = page.getViewport({ scale: 1 });
+        pages.push({
+          pageNumber: i,
+          width: vp.width,
+          height: vp.height,
+          rotation: page.rotate ?? 0,
+        });
+      } finally {
+        if (canCleanupPage()) {
+          try {
+            page.cleanup();
+          } catch {
+            // 忽略清理异常
+          }
+        }
+      }
     }
     return { pageCount: doc.numPages, pages };
   });
@@ -211,6 +238,7 @@ export async function renderPdfPageToCanvas(
   canvas: HTMLCanvasElement,
   scale = 1.35,
   extraRotation = 0,
+  preserveCanvasStyle = false,
 ): Promise<RenderResult> {
   const mySeq = (canvasRenderSeq.get(canvas) ?? 0) + 1;
   canvasRenderSeq.set(canvas, mySeq);
@@ -222,7 +250,7 @@ export async function renderPdfPageToCanvas(
       throw new Error('Render cancelled');
     }
 
-    const rotation = ((page.rotate ?? 0) + extraRotation + 360) % 360;
+    const rotation = ((((page.rotate ?? 0) + extraRotation) % 360) + 360) % 360;
     const baseVp = page.getViewport({ scale: 1, rotation });
     const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
     const renderVp = page.getViewport({
@@ -242,8 +270,10 @@ export async function renderPdfPageToCanvas(
 
     canvas.width = Math.max(1, Math.floor(renderVp.width));
     canvas.height = Math.max(1, Math.floor(renderVp.height));
-    canvas.style.width = `${Math.round(baseVp.width * scale)}px`;
-    canvas.style.height = `${Math.round(baseVp.height * scale)}px`;
+    if (!preserveCanvasStyle) {
+      canvas.style.width = `${Math.round(baseVp.width * scale)}px`;
+      canvas.style.height = `${Math.round(baseVp.height * scale)}px`;
+    }
 
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('无法获取 Canvas 2D 渲染上下文');
@@ -293,7 +323,7 @@ export async function renderPdfPageThumbnail(
   const pending = pendingThumbnailTasks.get(cacheKey);
   if (pending) return pending;
 
-  const task = withCachedPdfDocument(bytes, async (doc) => {
+  const task = withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const safePage = Math.max(1, Math.min(pageIndex + 1, doc.numPages));
     const page = await doc.getPage(safePage);
     const baseVp = page.getViewport({ scale: 1 });
@@ -332,6 +362,13 @@ export async function renderPdfPageThumbnail(
     } finally {
       canvas.width = 0;
       canvas.height = 0;
+      if (canCleanupPage()) {
+        try {
+          page.cleanup();
+        } catch {
+          // 忽略清理异常
+        }
+      }
     }
   }).finally(() => {
     pendingThumbnailTasks.delete(cacheKey);

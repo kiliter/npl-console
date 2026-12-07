@@ -13,13 +13,17 @@ import {
 import {
   ChevronDown,
   ChevronUp,
+  Code2,
   Copy,
+  Filter,
+  Link,
   RefreshCw,
   Terminal,
   Trash2,
 } from 'lucide-react';
 import { useInspectorStore, useToastActions } from '../../store/appStore';
-import { formatJsonHtml } from '../../lib/ipc';
+import { useContextMenu } from '../ContextMenu';
+import { copyTextToClipboard, formatJsonHtml, modShortcut } from '../../lib/ipc';
 import type { ApiLogEntry } from '../../types/ipc';
 
 function statusTagColor(status: number | null, state: string): string {
@@ -49,6 +53,7 @@ export const DockedInspector: React.FC = React.memo(() => {
     clearLogs,
   } = useInspectorStore();
   const { showToast } = useToastActions();
+  const { showContextMenu } = useContextMenu();
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [filter, setFilter] = useState('');
@@ -75,6 +80,22 @@ export const DockedInspector: React.FC = React.memo(() => {
 
   const latest = apiLogs[0];
 
+  const requestHtml = useMemo(
+    () =>
+      activeLog?.requestBody
+        ? formatJsonHtml(activeLog.requestBody)
+        : '<span style="color:var(--faint)">(空)</span>',
+    [activeLog?.requestBody],
+  );
+
+  const responseHtml = useMemo(
+    () =>
+      activeLog?.responseBody
+        ? formatJsonHtml(activeLog.responseBody)
+        : '<span style="color:var(--faint)">(空)</span>',
+    [activeLog?.responseBody],
+  );
+
   const handleRefresh = async (e: React.MouseEvent) => {
     e.stopPropagation();
     setRefreshing(true);
@@ -92,8 +113,7 @@ export const DockedInspector: React.FC = React.memo(() => {
   };
 
   const handleCopy = (text: string, label: string) => {
-    navigator.clipboard
-      ?.writeText(text)
+    void copyTextToClipboard(text)
       .then(() => showToast(`已复制${label}`))
       .catch(() => showToast('复制失败，请手动选中复制', true));
   };
@@ -109,6 +129,88 @@ export const DockedInspector: React.FC = React.memo(() => {
       '── 响应体 ──',
       log.responseBody || '(空)',
     ].join('\n');
+  };
+
+  const buildCurlCommand = (log: ApiLogEntry) => {
+    const safeMethod = (log.method || 'GET').replace(/[^A-Za-z]/g, '') || 'GET';
+    const parts = [`curl -X ${safeMethod} '${log.url.replace(/'/g, "'\\''")}'`];
+    if (log.contentType) {
+      parts.push(`  -H 'Content-Type: ${log.contentType.replace(/'/g, "'\\''")}'`);
+    }
+    if (log.requestBody) {
+      parts.push(`  --data-raw '${log.requestBody.replace(/'/g, "'\\''")}'`);
+    }
+    return parts.join(' \\\n');
+  };
+
+  const openLogRowMenu = (e: React.MouseEvent, record: ApiLogEntry) => {
+    setSelectedId(record.id);
+    showContextMenu(e, [
+      { type: 'header', label: `${record.label} · ${record.method} (${record.status ?? record.state})` },
+      {
+        key: 'copy-url',
+        label: '复制完整 URL',
+        icon: <Link size={13} />,
+        onClick: () => handleCopy(record.url, '完整 URL'),
+      },
+      {
+        key: 'copy-path',
+        label: '复制接口路径',
+        icon: <Copy size={13} />,
+        onClick: () => handleCopy(shortPath(record.url), '接口路径'),
+      },
+      { type: 'divider' },
+      {
+        key: 'copy-req',
+        label: '复制请求体',
+        icon: <Copy size={13} />,
+        disabled: !record.requestBody,
+        onClick: () => handleCopy(record.requestBody || '', '请求体'),
+      },
+      {
+        key: 'copy-res',
+        label: '复制响应体',
+        icon: <Copy size={13} />,
+        disabled: !record.responseBody,
+        onClick: () => handleCopy(record.responseBody || '', '响应体'),
+      },
+      {
+        key: 'copy-full',
+        label: '复制完整请求与响应日志',
+        icon: <Copy size={13} />,
+        onClick: () => handleCopy(buildFullCopyText(record), '完整日志'),
+      },
+      {
+        key: 'copy-curl',
+        label: '复制为 cURL 命令',
+        icon: <Code2 size={13} />,
+        onClick: () => handleCopy(buildCurlCommand(record), 'cURL 命令'),
+      },
+      { type: 'divider' },
+      {
+        key: 'filter-label',
+        label: `按接口「${record.label}」筛选`,
+        icon: <Filter size={13} />,
+        onClick: () => setFilter(record.label),
+      },
+      {
+        key: 'refresh',
+        label: '刷新接口日志',
+        icon: <RefreshCw size={13} />,
+        onClick: () => void refreshLogs(),
+      },
+      {
+        key: 'clear-all',
+        label: '清空全部接口日志',
+        icon: <Trash2 size={13} />,
+        danger: true,
+        disabled: apiLogs.length === 0,
+        onClick: () => {
+          void clearLogs();
+          setSelectedId(null);
+        },
+      },
+    ]);
   };
 
   const columns: TableColumnsType<ApiLogEntry> = useMemo(
@@ -177,7 +279,47 @@ export const DockedInspector: React.FC = React.memo(() => {
       className={`inspector ${inspectorOpen ? 'open' : ''}`}
       style={inspectorOpen ? { height: 320 } : undefined}
     >
-      <div className="insp-head" onClick={toggleInspector}>
+      <div
+        className="insp-head"
+        onClick={toggleInspector}
+        onContextMenu={(e) =>
+          showContextMenu(e, [
+            { type: 'header', label: `实时接口监视器 (${apiLogs.length} 条)` },
+            {
+              key: 'toggle',
+              label: inspectorOpen ? '收起监视器面板' : '展开监视器面板',
+              icon: inspectorOpen ? <ChevronDown size={13} /> : <ChevronUp size={13} />,
+              onClick: toggleInspector,
+            },
+            {
+              key: 'refresh',
+              label: '从 SQLite 刷新接口日志',
+              icon: <RefreshCw size={13} />,
+              onClick: () => void refreshLogs(),
+            },
+            latest
+              ? {
+                  key: 'copy-latest',
+                  label: '复制最近一条完整日志',
+                  icon: <Copy size={13} />,
+                  onClick: () => handleCopy(buildFullCopyText(latest), '最近一条日志'),
+                }
+              : null,
+            { type: 'divider' },
+            {
+              key: 'clear',
+              label: '清空全部接口日志',
+              icon: <Trash2 size={13} />,
+              danger: true,
+              disabled: apiLogs.length === 0,
+              onClick: () => {
+                void clearLogs();
+                setSelectedId(null);
+              },
+            },
+          ])
+        }
+      >
         <Space size={6} style={{ flexShrink: 0 }}>
           <Terminal size={14} style={{ color: 'var(--accent)' }} />
           <span style={{ fontWeight: 800, fontSize: 12, color: 'var(--ink)' }}>
@@ -243,7 +385,7 @@ export const DockedInspector: React.FC = React.memo(() => {
 
       {inspectorOpen && (
         <div className="insp-body">
-          <div className="insp-stream" style={{ width: 476 }}>
+          <div className="insp-stream" style={{ width: 'clamp(340px, 38%, 460px)' }}>
             <div
               style={{
                 padding: '6px 8px',
@@ -260,7 +402,7 @@ export const DockedInspector: React.FC = React.memo(() => {
               />
             </div>
 
-            <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', padding: '4px 6px' }}>
+            <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '4px 6px' }}>
               <Table<ApiLogEntry>
                 size="small"
                 rowKey="id"
@@ -272,7 +414,7 @@ export const DockedInspector: React.FC = React.memo(() => {
                   size: 'small',
                   showSizeChanger: false,
                 }}
-                scroll={{ y: 170 }}
+                scroll={{ y: 152 }}
                 locale={{
                   emptyText: (
                     <Empty
@@ -285,6 +427,7 @@ export const DockedInspector: React.FC = React.memo(() => {
                 }}
                 onRow={(record) => ({
                   onClick: () => setSelectedId(record.id),
+                  onContextMenu: (e) => openLogRowMenu(e, record),
                   style: {
                     cursor: 'pointer',
                     background:
@@ -373,7 +516,50 @@ export const DockedInspector: React.FC = React.memo(() => {
                   </Space>
                 </div>
 
-                <div className="insp-code">
+                <div
+                  className="insp-code"
+                  onContextMenu={(e) => {
+                    const sel = window.getSelection()?.toString().trim() ?? '';
+                    showContextMenu(e, [
+                      sel
+                        ? {
+                            key: 'copy-sel',
+                            label: '复制选中文本',
+                            icon: <Copy size={13} />,
+                            shortcut: modShortcut('C'),
+                            onClick: () => handleCopy(sel, '选中文本'),
+                          }
+                        : null,
+                      sel ? { type: 'divider' } : null,
+                      {
+                        key: 'copy-req',
+                        label: '复制请求体',
+                        icon: <Copy size={13} />,
+                        disabled: !activeLog.requestBody,
+                        onClick: () => handleCopy(activeLog.requestBody || '', '请求体'),
+                      },
+                      {
+                        key: 'copy-res',
+                        label: '复制响应体',
+                        icon: <Copy size={13} />,
+                        disabled: !activeLog.responseBody,
+                        onClick: () => handleCopy(activeLog.responseBody || '', '响应体'),
+                      },
+                      {
+                        key: 'copy-all',
+                        label: '复制完整日志',
+                        icon: <Copy size={13} />,
+                        onClick: () => handleCopy(buildFullCopyText(activeLog), '完整日志'),
+                      },
+                      {
+                        key: 'copy-curl',
+                        label: '复制为 cURL 命令',
+                        icon: <Code2 size={13} />,
+                        onClick: () => handleCopy(buildCurlCommand(activeLog), 'cURL 命令'),
+                      },
+                    ]);
+                  }}
+                >
                   <div
                     style={{
                       color: 'var(--muted)',
@@ -401,9 +587,7 @@ export const DockedInspector: React.FC = React.memo(() => {
                       wordBreak: 'break-all',
                     }}
                     dangerouslySetInnerHTML={{
-                      __html: activeLog.requestBody
-                        ? formatJsonHtml(activeLog.requestBody)
-                        : '<span style="color:var(--faint)">(空)</span>',
+                      __html: requestHtml,
                     }}
                   />
 
@@ -419,9 +603,7 @@ export const DockedInspector: React.FC = React.memo(() => {
                   <pre
                     style={{ margin: 0, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}
                     dangerouslySetInnerHTML={{
-                      __html: activeLog.responseBody
-                        ? formatJsonHtml(activeLog.responseBody)
-                        : '<span style="color:var(--faint)">(空)</span>',
+                      __html: responseHtml,
                     }}
                   />
                 </div>

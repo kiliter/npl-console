@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Card, Input, Modal, Space, Steps, Tag, Typography } from 'antd';
 import { CheckCircle2, Download, FileUp, ShieldAlert, Upload } from 'lucide-react';
 import type { EnvRiskLevel } from '../../store/appStore';
@@ -6,9 +6,11 @@ import {
   backupFileLocally,
   extractErrorMessage,
   formatByteSize,
+  isTauriRuntime,
   uint8ArrayToBase64,
   uploadObsFile,
 } from '../../lib/ipc';
+import { sanitizeFileName } from '../../lib/platform';
 
 interface PdfUploadRepairModalProps {
   open: boolean;
@@ -48,6 +50,17 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
     const [uploading, setUploading] = useState(false);
     const [confirmText, setConfirmText] = useState('');
     const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const wasOpenRef = useRef(false);
+
+    // 每次重新打开弹窗或切换单据时重置状态，防止旧确认口令与已选文件残留
+    useEffect(() => {
+      const opening = open && !wasOpenRef.current;
+      wasOpenRef.current = open;
+      if (!opening) return;
+      setRepairFile(null);
+      setBackupDonePath(null);
+      setConfirmText('');
+    }, [open, caseNo]);
 
     const handleSelectRepairPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
@@ -73,7 +86,9 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
       }
       setBackingUp(true);
       try {
-        const res = await backupFileLocally(objectName, pdfBase64, caseNo);
+        const safeObjectName = sanitizeFileName(objectName, 'original.pdf');
+        const safeSubDir = sanitizeFileName(caseNo, 'work');
+        const res = await backupFileLocally(safeObjectName, pdfBase64, safeSubDir);
         setBackupDonePath(res.path);
         showToast(`线上原件已本地备份：${res.path}`);
       } catch (err) {
@@ -95,11 +110,15 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
       setUploading(true);
       try {
         if (!backupDonePath && pdfBase64) {
+          const safeObjectName = sanitizeFileName(objectName, 'original.pdf');
+          const safeSubDir = sanitizeFileName(caseNo, 'work');
           try {
-            const bk = await backupFileLocally(objectName, pdfBase64, caseNo);
+            const bk = await backupFileLocally(safeObjectName, pdfBase64, safeSubDir);
             setBackupDonePath(bk.path);
-          } catch {
-            // 浏览器预览环境允许继续
+          } catch (backupErr) {
+            if (isTauriRuntime()) {
+              throw new Error(`线上原件本地备份失败，已阻断覆盖上传：${extractErrorMessage(backupErr)}`);
+            }
           }
         }
         const res = await uploadObsFile({

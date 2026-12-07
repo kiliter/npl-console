@@ -11,8 +11,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::client::{
-    default_downloads_dir, load_auth_context, record_post_log, sanitize_path_component,
-    truncate_log_bytes,
+    atomic_write_bytes, default_downloads_dir, format_display_path, load_auth_context_async,
+    record_post_log_async, sanitize_path_component, truncate_log_bytes,
 };
 use super::{BackupFileResponse, ENDPOINT_OBS_DOWNLOAD, ENDPOINT_OBS_UPLOAD};
 use crate::crypto::detect_file_type;
@@ -72,7 +72,7 @@ pub async fn download_obs_file(
         .filter(|s| !s.is_empty())
         .unwrap_or("binary");
 
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
     let url = format!(
         "{}{}",
         auth.base_url.trim_end_matches('/'),
@@ -107,10 +107,26 @@ pub async fn download_obs_file(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_string();
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取 OBS 文件响应失败：{e}"))?;
+            let bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    let err_msg = format!("读取 OBS 文件响应失败：{e}");
+                    record_post_log_async(
+                        db,
+                        &auth.env_name,
+                        url,
+                        "application/x-www-form-urlencoded;charset=UTF-8",
+                        form_body,
+                        Some(status),
+                        false,
+                        duration_ms,
+                        err_msg.clone(),
+                    )
+                    .await;
+                    return Err(err_msg);
+                }
+            };
             let duration_ms = started.elapsed().as_millis() as i64;
             let ok = (200..300).contains(&status);
             let log_response = if ok {
@@ -123,7 +139,7 @@ pub async fn download_obs_file(
             } else {
                 truncate_log_bytes(&bytes)
             };
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 url,
@@ -133,7 +149,8 @@ pub async fn download_obs_file(
                 ok,
                 duration_ms,
                 log_response,
-            );
+            )
+            .await;
             if !ok {
                 return Err(format!(
                     "HTTP {status}：{ENDPOINT_OBS_DOWNLOAD}，请查看接口记录"
@@ -142,10 +159,18 @@ pub async fn download_obs_file(
             if bytes.is_empty() {
                 return Err("OBS 返回空文件".to_string());
             }
-            let detected = detect_file_type(&bytes, expected_kind)?;
+            let expected_owned = expected_kind.to_string();
+            let (bytes_base64, size, detected) = tokio::task::spawn_blocking(move || {
+                let detected = detect_file_type(&bytes, &expected_owned)?;
+                let size = bytes.len();
+                let b64 = STANDARD.encode(&bytes);
+                Ok::<(String, usize, &'static str), String>((b64, size, detected))
+            })
+            .await
+            .map_err(|e| format!("编码 OBS 文件线程异常：{e}"))??;
             Ok(ObsDownloadResponse {
-                bytes_base64: STANDARD.encode(&bytes),
-                size: bytes.len(),
+                bytes_base64,
+                size,
                 detected_type: detected.to_string(),
                 content_type: resp_ct,
             })
@@ -153,7 +178,7 @@ pub async fn download_obs_file(
         Err(err) => {
             let duration_ms = started.elapsed().as_millis() as i64;
             let err_msg = format!("请求未完成：{err}");
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 url,
@@ -163,7 +188,8 @@ pub async fn download_obs_file(
                 false,
                 duration_ms,
                 err_msg.clone(),
-            );
+            )
+            .await;
             Err(err_msg)
         }
     }
@@ -193,13 +219,16 @@ pub async fn upload_obs_file(
     if bucket.is_empty() || object.is_empty() {
         return Err("OBS 桶与对象名不能为空".to_string());
     }
-    let bytes = decode_base64_payload(&req.bytes_base64)?;
+    let raw_b64 = req.bytes_base64.clone();
+    let bytes = tokio::task::spawn_blocking(move || decode_base64_payload(&raw_b64))
+        .await
+        .map_err(|e| format!("解码上传文件线程异常：{e}"))??;
     if bytes.is_empty() {
         return Err("所选文件为空，无法上传".to_string());
     }
     let byte_len = bytes.len();
 
-    let auth = load_auth_context(db)?;
+    let auth = load_auth_context_async(db).await?;
     let url = format!(
         "{}{}",
         auth.base_url.trim_end_matches('/'),
@@ -232,15 +261,31 @@ pub async fn upload_obs_file(
     match send_result {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            let raw_bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("读取上传响应失败：{e}"))?;
+            let raw_bytes = match resp.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    let err_msg = format!("读取上传响应失败：{e}");
+                    record_post_log_async(
+                        db,
+                        &auth.env_name,
+                        url,
+                        "multipart/form-data",
+                        log_request_body,
+                        Some(status),
+                        false,
+                        duration_ms,
+                        err_msg.clone(),
+                    )
+                    .await;
+                    return Err(err_msg);
+                }
+            };
             let duration_ms = started.elapsed().as_millis() as i64;
             let body = String::from_utf8_lossy(&raw_bytes).into_owned();
             let success = (200..300).contains(&status) && body.trim() == "true";
 
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 url,
@@ -250,7 +295,8 @@ pub async fn upload_obs_file(
                 success,
                 duration_ms,
                 truncate_log_bytes(&raw_bytes),
-            );
+            )
+            .await;
 
             Ok(ObsUploadResponse {
                 status,
@@ -262,7 +308,7 @@ pub async fn upload_obs_file(
         Err(err) => {
             let duration_ms = started.elapsed().as_millis() as i64;
             let err_msg = format!("请求未完成：{err}");
-            record_post_log(
+            record_post_log_async(
                 db,
                 &auth.env_name,
                 url,
@@ -272,13 +318,14 @@ pub async fn upload_obs_file(
                 false,
                 duration_ms,
                 err_msg.clone(),
-            );
+            )
+            .await;
             Err(err_msg)
         }
     }
 }
 
-/// 将 Base64 数据写入指定本地路径，返回绝对路径。
+/// 将 Base64 数据原子写入指定本地路径，返回规范化展示路径（剥离 Windows `\\?\` 前缀）。
 pub fn save_local_file(path: &str, bytes_base64: &str) -> Result<String, String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -286,17 +333,35 @@ pub fn save_local_file(path: &str, bytes_base64: &str) -> Result<String, String>
     }
     let bytes = decode_base64_payload(bytes_base64)?;
     let target = PathBuf::from(trimmed);
-    if let Some(parent) = target.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败：{e}"))?;
-        }
-    }
-    fs::write(&target, &bytes).map_err(|e| format!("写入本地文件失败：{e}"))?;
+    atomic_write_bytes(&target, &bytes)?;
     let abs = fs::canonicalize(&target).unwrap_or(target);
-    Ok(abs.to_string_lossy().into_owned())
+    Ok(format_display_path(&abs))
 }
 
-/// 将线上原件备份到系统 `下载/单据修复备份/[sub_dir]/` 目录，并返回路径、大小与 SHA-256。
+/// 生成同目录不冲突的备份文件路径，防止二次修复同一单据时覆盖销毁原始线上原件。
+fn resolve_non_conflicting_backup_path(dir: &Path, safe_name: &str) -> PathBuf {
+    let initial = dir.join(safe_name);
+    if !initial.exists() {
+        return initial;
+    }
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 => (&safe_name[..idx], &safe_name[idx..]),
+        _ => (safe_name, ""),
+    };
+    for seq in 1u64..=10_000 {
+        let candidate = dir.join(format!("{stem}_{seq}{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!(
+        "{stem}_{}{ext}",
+        chrono::Utc::now().timestamp_millis()
+    ))
+}
+
+/// 将线上原件原子备份到系统 `下载/单据修复备份/[sub_dir]/` 目录，并返回路径、大小与 SHA-256。
+/// 若同名原件备份已存在，自动追加递增序号，绝不覆盖原始备份。
 pub fn backup_file_locally_in(
     root_dir: &Path,
     file_name: &str,
@@ -321,8 +386,8 @@ pub fn backup_file_locally_in(
     }
     fs::create_dir_all(&dir).map_err(|e| format!("创建备份目录失败：{e}"))?;
 
-    let target = dir.join(safe_name);
-    fs::write(&target, &bytes).map_err(|e| format!("写入本地备份文件失败：{e}"))?;
+    let target = resolve_non_conflicting_backup_path(&dir, &safe_name);
+    atomic_write_bytes(&target, &bytes)?;
 
     let digest = Sha256::digest(&bytes);
     let mut sha256 = String::with_capacity(64);
@@ -332,7 +397,7 @@ pub fn backup_file_locally_in(
 
     let abs = fs::canonicalize(&target).unwrap_or(target);
     Ok(BackupFileResponse {
-        path: abs.to_string_lossy().into_owned(),
+        path: format_display_path(&abs),
         size: bytes.len(),
         sha256,
     })

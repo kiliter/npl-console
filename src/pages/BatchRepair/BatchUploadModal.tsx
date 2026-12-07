@@ -29,9 +29,11 @@ import {
   backupFileLocally,
   extractErrorMessage,
   formatByteSize,
+  isTauriRuntime,
   saveBatchRun,
   uploadObsFile,
 } from '../../lib/ipc';
+import { sanitizeFileName } from '../../lib/platform';
 import { bytesToBase64, computeSha256Hex } from '../../lib/pdfEngine';
 import type { EnvRiskLevel } from '../../store/appStore';
 import type { BatchOrderItem, UploadProgressItem } from './batchHelpers';
@@ -106,6 +108,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
     showToast,
   }) => {
     const [uploadStep, setUploadStep] = useState<1 | 2 | 3>(1);
+    const [sessionCandidates, setSessionCandidates] = useState<BatchOrderItem[]>([]);
     const [pickedUploadOrders, setPickedUploadOrders] = useState<string[]>([]);
     const [targetsChecked, setTargetsChecked] = useState(false);
     const [backupsChecked, setBackupsChecked] = useState(false);
@@ -116,20 +119,40 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
     const [uploadFinished, setUploadFinished] = useState(false);
     const [uploadErr, setUploadErr] = useState<string | null>(null);
     const stopUploadRef = useRef(false);
+    const wasOpenRef = useRef(false);
+    const mountedRef = useRef(true);
+    const uploadableOrdersRef = useRef(uploadableOrders);
+    uploadableOrdersRef.current = uploadableOrders;
+    const ordersRef = useRef(orders);
+    ordersRef.current = orders;
 
     useEffect(() => {
-      if (!open) return;
-      setPickedUploadOrders(uploadableOrders.map((o) => o.orderNo));
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        stopUploadRef.current = true;
+      };
+    }, []);
+
+    // 仅在弹窗由关闭变为打开的边沿初始化会话并锁定候选快照，防止中途单笔上传成功更新父级 uploadableOrders 时重置弹窗
+    useEffect(() => {
+      const opening = open && !wasOpenRef.current;
+      wasOpenRef.current = open;
+      if (!opening) return;
+      const snapshot = [...uploadableOrdersRef.current];
+      setSessionCandidates(snapshot);
+      setPickedUploadOrders(snapshot.map((o) => o.orderNo));
       setUploadStep(1);
       setTargetsChecked(false);
       setBackupsChecked(false);
+      setBackingUp(false);
       setUploadItems([]);
       setConfirmPhrase('');
       setUploading(false);
       setUploadFinished(false);
       setUploadErr(null);
       stopUploadRef.current = false;
-    }, [open, uploadableOrders]);
+    }, [open]);
 
     const uploadProgressStats = useMemo(() => {
       const total = uploadItems.length;
@@ -141,7 +164,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
 
     const handleProceedToBackup = async () => {
       const pickedSet = new Set(pickedUploadOrders);
-      const selectedList = uploadableOrders.filter((o) => pickedSet.has(o.orderNo));
+      const selectedList = sessionCandidates.filter((o) => pickedSet.has(o.orderNo));
       if (selectedList.length === 0) {
         setUploadErr('请至少勾选 1 笔待上传订单');
         return;
@@ -155,11 +178,19 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
         for (const o of selectedList) {
           const target = o.target!;
           const origBase64 = bytesToBase64(target.bytes);
-          const backupFileName = `${target.caseNo}_orig_${o.orderNo}.pdf`;
+          const backupFileName = sanitizeFileName(
+            `${target.caseNo}_orig_${o.orderNo}.pdf`,
+            `orig_${o.orderNo}.pdf`,
+          );
           let backupInfo: { path: string; size: number; sha256: string };
           try {
             backupInfo = await backupFileLocally(backupFileName, origBase64, subDir);
-          } catch {
+          } catch (backupErr) {
+            if (isTauriRuntime()) {
+              throw new Error(
+                `单据 ${target.caseNo} 原件本地备份失败，已阻断覆盖上传：${extractErrorMessage(backupErr)}`,
+              );
+            }
             const sha256 = await computeSha256Hex(target.bytes);
             backupInfo = { path: `下载/单据修复备份/${subDir}/${backupFileName}`, size: target.bytes.length, sha256 };
           }
@@ -177,13 +208,15 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
             message: '原件已备份，等待上传',
           });
         }
+        if (!mountedRef.current) return;
         setUploadItems(prepared);
         setUploadStep(2);
         showToast(`已完成 ${prepared.length} 份线上原件本地备份`);
       } catch (err) {
+        if (!mountedRef.current) return;
         setUploadErr(`自动备份原件失败：${extractErrorMessage(err)}`);
       } finally {
-        setBackingUp(false);
+        if (mountedRef.current) setBackingUp(false);
       }
     };
 
@@ -211,14 +244,16 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
           setUploadItems([...working]);
           continue;
         }
-        const orderObj = orders.find((o) => o.orderNo === item.orderNo);
+        const orderObj =
+          sessionCandidates.find((o) => o.orderNo === item.orderNo) ??
+          ordersRef.current.find((o) => o.orderNo === item.orderNo);
         if (!orderObj?.repairedBytes) {
           working[i] = { ...item, status: 'failed', message: '缺少修复件字节' };
-          setUploadItems([...working]);
+          if (mountedRef.current) setUploadItems([...working]);
           continue;
         }
         working[i] = { ...item, status: 'uploading', message: '正在上传至 OBS /test/look…' };
-        setUploadItems([...working]);
+        if (mountedRef.current) setUploadItems([...working]);
         try {
           const res = await uploadObsFile({
             bucketName: item.bucketName,
@@ -237,11 +272,12 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
         } catch (err) {
           working[i] = { ...item, status: 'failed', message: extractErrorMessage(err) };
         }
-        setUploadItems([...working]);
+        if (mountedRef.current) setUploadItems([...working]);
       }
 
       try {
-        const records: BatchRunItemRecord[] = orders.map((o) => {
+        const latestOrders = ordersRef.current;
+        const records: BatchRunItemRecord[] = latestOrders.map((o) => {
           const up = working.find((w) => w.orderNo === o.orderNo);
           return {
             orderNo: o.orderNo,
@@ -251,11 +287,14 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
             summary: up ? up.message : o.summary,
           };
         });
-        await saveBatchRun({ envName, totalOrders: orders.length, repairedCount: working.length, uploadedCount, items: records });
+        await saveBatchRun({ envName, totalOrders: latestOrders.length, repairedCount: working.length, uploadedCount, items: records });
         await onAfterUpload();
       } catch (err) {
-        setUploadErr(`上传已完成，但写入 SQLite 批次记录失败：${extractErrorMessage(err)}`);
+        if (mountedRef.current) {
+          setUploadErr(`上传已完成，但写入 SQLite 批次记录失败：${extractErrorMessage(err)}`);
+        }
       }
+      if (!mountedRef.current) return;
       setUploading(false);
       setUploadFinished(true);
       showToast(`批量上传结束：成功 ${uploadedCount} / ${working.length} 份`);
@@ -331,7 +370,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
                 rowKey="orderNo"
                 size="small"
                 columns={STEP1_COLUMNS}
-                dataSource={uploadableOrders}
+                dataSource={sessionCandidates}
                 pagination={false}
                 scroll={{ y: 250 }}
                 rowSelection={{ selectedRowKeys: pickedUploadOrders, onChange: (keys) => setPickedUploadOrders(keys.map(String)) }}
@@ -367,6 +406,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
                     </span>
                     <Input
                       className="mono"
+                      data-disable-paste="true"
                       style={{ maxWidth: 280 }}
                       value={confirmPhrase}
                       onChange={(e) => setConfirmPhrase(e.target.value)}

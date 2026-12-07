@@ -4,12 +4,19 @@ import {
   AlertCircle,
   CheckCircle2,
   CloudUpload,
+  Command,
+  Copy,
   FileText,
+  Globe,
+  PanelLeftClose,
+  PanelLeftOpen,
   PenTool,
+  RefreshCw,
   Search,
   Settings,
   Table2,
   Terminal,
+  Trash2,
   Zap,
 } from 'lucide-react';
 import {
@@ -18,10 +25,11 @@ import {
   useToastActions,
   useToastState,
 } from '../../store/appStore';
+import { useContextMenu } from '../ContextMenu';
 import { DockedInspector } from '../Inspector/DockedInspector';
 import { SettingsModal } from '../Modals/SettingsModal';
 import { CmdPaletteModal } from '../Modals/CmdPaletteModal';
-import { extractErrorMessage } from '../../lib/ipc';
+import { copyTextToClipboard, extractErrorMessage, modShortcut } from '../../lib/ipc';
 import type { NavId, ThemeId } from '../../types/ipc';
 import { AppTopbar } from './AppTopbar';
 
@@ -35,10 +43,41 @@ const NAV_META: Record<NavId, { title: string; subtitle: string }> = {
 };
 
 const InspectorRailButton: React.FC<{ railCollapsed: boolean }> = React.memo(({ railCollapsed }) => {
-  const { apiLogs, toggleInspector } = useInspectorStore();
+  const { apiLogs, inspectorOpen, toggleInspector, refreshLogs, clearLogs } = useInspectorStore();
+  const { showContextMenu } = useContextMenu();
   return (
     <Tooltip title={railCollapsed ? `接口监视器 (${apiLogs.length})` : ''} placement="right">
-      <button type="button" className="nav-btn" onClick={toggleInspector}>
+      <button
+        type="button"
+        className="nav-btn"
+        onClick={toggleInspector}
+        onContextMenu={(e) =>
+          showContextMenu(e, [
+            { type: 'header', label: `实时接口监视器 (${apiLogs.length})` },
+            {
+              key: 'toggle',
+              label: inspectorOpen ? '收起监视器面板' : '展开监视器面板',
+              icon: <Terminal size={13} />,
+              onClick: toggleInspector,
+            },
+            {
+              key: 'refresh',
+              label: '从 SQLite 刷新日志',
+              icon: <RefreshCw size={13} />,
+              onClick: () => void refreshLogs(),
+            },
+            { type: 'divider' },
+            {
+              key: 'clear',
+              label: '清空全部接口日志',
+              icon: <Trash2 size={13} />,
+              danger: true,
+              disabled: apiLogs.length === 0,
+              onClick: () => void clearLogs(),
+            },
+          ])
+        }
+      >
         <Terminal size={16} />
         <span className="nav-txt">接口监视器</span>
         <span className="nav-pill">{apiLogs.length}</span>
@@ -89,8 +128,20 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     openSettings,
     openCmdPalette,
     switchEnvironment,
+    reloadBootstrap,
     showToast,
   } = useAppStore();
+  const { showContextMenu } = useContextMenu();
+
+  const copyText = useCallback(
+    (text: string, label: string) => {
+      if (!text) return;
+      void copyTextToClipboard(text)
+        .then(() => showToast(`已复制${label}`))
+        .catch(() => showToast(`复制${label}失败`, true));
+    },
+    [showToast]
+  );
 
   const meta = NAV_META[nav];
 
@@ -112,7 +163,37 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
   const navBtn = (id: NavId, label: string, icon: React.ReactNode, pill?: React.ReactNode) => {
     const button = (
-      <button type="button" className={`nav-btn ${nav === id ? 'active' : ''}`} onClick={() => setNav(id)}>
+      <button
+        type="button"
+        className={`nav-btn ${nav === id ? 'active' : ''}`}
+        onClick={() => setNav(id)}
+        onContextMenu={(e) =>
+          showContextMenu(e, [
+            { type: 'header', label: NAV_META[id].title },
+            {
+              key: 'open-nav',
+              label: nav === id ? `当前位于「${label}」` : `切换到「${label}」`,
+              icon,
+              disabled: nav === id,
+              onClick: () => setNav(id),
+            },
+            { type: 'divider' },
+            {
+              key: 'toggle-rail',
+              label: railCollapsed ? '展开导航轨' : '折叠导航轨',
+              icon: railCollapsed ? <PanelLeftOpen size={13} /> : <PanelLeftClose size={13} />,
+              onClick: toggleRail,
+            },
+            {
+              key: 'cmd',
+              label: '打开命令面板',
+              icon: <Command size={13} />,
+              shortcut: modShortcut('K'),
+              onClick: openCmdPalette,
+            },
+          ])
+        }
+      >
         {icon}
         <span className="nav-txt">{label}</span>
         {pill}
@@ -143,8 +224,40 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
 
         <div className="app-frame">
           <aside className={`rail ${railCollapsed ? 'collapsed' : ''}`}>
-            <div className="rail-brand">
-              <img className="brand-logo" src="/app-icon.png" alt="NPL" />
+            <div
+              className="rail-brand"
+              onContextMenu={(e) =>
+                showContextMenu(e, [
+                  { type: 'header', label: `NPL Console · v${bootstrap.appVersion}` },
+                  {
+                    key: 'copy-ver',
+                    label: '复制应用版本号',
+                    icon: <Copy size={13} />,
+                    onClick: () => copyText(`v${bootstrap.appVersion}`, '版本号'),
+                  },
+                  {
+                    key: 'reload-app',
+                    label: '重载本地配置与历史',
+                    icon: <RefreshCw size={13} />,
+                    onClick: () => void reloadBootstrap(),
+                  },
+                  { type: 'divider' },
+                  {
+                    key: 'toggle-rail',
+                    label: railCollapsed ? '展开左侧导航轨' : '折叠左侧导航轨',
+                    icon: railCollapsed ? <PanelLeftOpen size={13} /> : <PanelLeftClose size={13} />,
+                    onClick: toggleRail,
+                  },
+                  {
+                    key: 'settings',
+                    label: '连接与密钥设置…',
+                    icon: <Settings size={13} />,
+                    onClick: openSettings,
+                  },
+                ])
+              }
+            >
+              <img className="brand-logo" src="/app-icon-64.png" alt="NPL" />
               <div className="brand-meta">
                 <div className="brand-name">无纸化维护中心</div>
                 <div
@@ -211,7 +324,43 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
             <div className="rail-foot">
               <InspectorRailButton railCollapsed={railCollapsed} />
               <Tooltip title={railCollapsed ? '连接与密钥设置' : ''} placement="right">
-                <button type="button" className="nav-btn" onClick={openSettings}>
+                <button
+                  type="button"
+                  className="nav-btn"
+                  onClick={openSettings}
+                  onContextMenu={(e) =>
+                    showContextMenu(e, [
+                      { type: 'header', label: `当前环境：${currentEnv.name}` },
+                      {
+                        key: 'open-settings',
+                        label: '打开连接与密钥设置',
+                        icon: <Settings size={13} />,
+                        onClick: openSettings,
+                      },
+                      currentEnv.baseUrl
+                        ? {
+                            key: 'copy-base',
+                            label: '复制当前服务基址 (baseUrl)',
+                            icon: <Copy size={13} />,
+                            onClick: () => copyText(currentEnv.baseUrl, '服务基址'),
+                          }
+                        : null,
+                      settings.environments.length > 0
+                        ? {
+                            key: 'env-sub',
+                            label: '快速切换后台环境',
+                            icon: <Globe size={13} />,
+                            children: settings.environments.map((env, idx) => ({
+                              key: `env-${idx}`,
+                              label: env.name,
+                              checked: idx === settings.active,
+                              onClick: () => handleSwitchEnv(idx),
+                            })),
+                          }
+                        : null,
+                    ])
+                  }
+                >
                   <Settings size={16} />
                   <span className="nav-txt">连接与密钥</span>
                 </button>

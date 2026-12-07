@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Form, Input, Modal, type FormInstance } from 'antd';
 import type { EnvironmentConfig } from '../../types/ipc';
 
@@ -6,24 +6,33 @@ interface SettingsEnvFormModalProps {
   open: boolean;
   isEdit: boolean;
   form: FormInstance<EnvironmentConfig>;
+  initialValues: EnvironmentConfig;
   onCancel: () => void;
   onConfirm: () => void;
 }
 
 export const SettingsEnvFormModal: React.FC<SettingsEnvFormModalProps> = React.memo(
-  ({ open, isEdit, form, onCancel, onConfirm }) => (
-    <Modal
-      open={open}
-      title={isEdit ? '编辑后台环境' : '新增后台环境'}
-      okText="确定"
-      cancelText="取消"
-      onCancel={onCancel}
-      onOk={onConfirm}
-      destroyOnHidden
-      width={520}
-      centered
-    >
-      <Form form={form} layout="vertical" style={{ marginTop: 12 }}>
+  ({ open, isEdit, form, initialValues, onCancel, onConfirm }) => {
+    useEffect(() => {
+      if (!open) return;
+      // 等 Modal 内部 Form 挂载后再重置校验错误并填充最新初始值
+      form.resetFields();
+      form.setFieldsValue(initialValues);
+    }, [open, initialValues, form]);
+
+    return (
+      <Modal
+        open={open}
+        title={isEdit ? '编辑后台环境' : '新增后台环境'}
+        okText="确定"
+        cancelText="取消"
+        onCancel={onCancel}
+        onOk={onConfirm}
+        destroyOnHidden
+        width={520}
+        centered
+      >
+        <Form form={form} layout="vertical" style={{ marginTop: 12 }}>
         <Form.Item
           name="name"
           label="环境名称"
@@ -56,9 +65,10 @@ export const SettingsEnvFormModal: React.FC<SettingsEnvFormModalProps> = React.m
         >
           <Input className="mono" placeholder="http://10.x.x.x/npl-web" />
         </Form.Item>
-      </Form>
-    </Modal>
-  )
+        </Form>
+      </Modal>
+    );
+  },
 );
 
 SettingsEnvFormModal.displayName = 'SettingsEnvFormModal';

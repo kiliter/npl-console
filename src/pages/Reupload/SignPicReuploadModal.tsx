@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Form, Modal, Space, Steps, Tag } from 'antd';
 import { ArrowLeft, ArrowRight, Code2, Copy, PenTool, Send } from 'lucide-react';
 import type { SignPicSaveResponse } from '../../types/ipc';
@@ -9,6 +9,7 @@ import {
   formatJsonHtml,
   saveSignPicture,
 } from '../../lib/ipc';
+import { copyTextToClipboard } from '../../lib/platform';
 import {
   bytesToBase64,
   bytesToDataUrl,
@@ -75,9 +76,23 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
   const [loadingImage, setLoadingImage] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [errorInfo, setErrorInfo] = useState<ErrorInfo | null>(null);
+  const sessionSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!open) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sessionSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      sessionSeqRef.current += 1;
+      return;
+    }
+    sessionSeqRef.current += 1;
     const initCrmId = initialValues?.crmId ?? '';
     const initRegion = initialValues?.region ?? '';
     const initPicSeq = initialValues?.picSeq ?? '';
@@ -147,8 +162,8 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
 
   const copyToClipboard = useCallback(
     (text: string, label: string) => {
-      void navigator.clipboard
-        .writeText(text)
+      if (!text) return;
+      void copyTextToClipboard(text)
         .then(() => showToast(`已复制${label}`))
         .catch(() => showToast(`复制${label}失败，请手动选取复制`, true));
     },
@@ -188,6 +203,7 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
       : `${trimmedSeq}.jpg`;
     const effectiveExt8 = ext8.trim() || '0';
 
+    const seq = ++sessionSeqRef.current;
     setLoadingImage(true);
     setErrorInfo(null);
     try {
@@ -197,6 +213,7 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
         ext8: effectiveExt8,
         expectedKind: 'image',
       });
+      if (!mountedRef.current || seq !== sessionSeqRef.current) return;
       const base64Str = resp.bytesBase64.trim();
       if (!base64Str) throw new Error('OBS 返回图片内容为空');
       const md5 = computeMd5Hex(base64Str);
@@ -212,13 +229,16 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
       showToast(`已从 OBS 加载图片（${formatByteSize(resp.size)}）并计算 picMD5`);
       void refreshLogs();
     } catch (err) {
+      if (!mountedRef.current || seq !== sessionSeqRef.current) return;
       setErrorInfo({
         summary: `从 OBS 加载图片失败（${bucketName} / ${objectName}）`,
         detail: extractErrorMessage(err),
       });
       void refreshLogs();
     } finally {
-      setLoadingImage(false);
+      if (mountedRef.current && seq === sessionSeqRef.current) {
+        setLoadingImage(false);
+      }
     }
   }, [bucketOverridden, busy, ext8, picSeq, refreshLogs, region, settings.bucket, showToast]);
 
@@ -226,12 +246,14 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
       e.target.value = '';
-      if (!file) return;
+      if (!file || busy) return;
 
+      const seq = ++sessionSeqRef.current;
       setLoadingImage(true);
       setErrorInfo(null);
       try {
         const buf = await file.arrayBuffer();
+        if (!mountedRef.current || seq !== sessionSeqRef.current) return;
         const bytes = new Uint8Array(buf);
         if (bytes.length === 0) throw new Error('所选图片文件为空');
         const mime = detectImageMime(bytes);
@@ -245,15 +267,18 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
         setImageSize(bytes.length);
         showToast(`已读取本地图片 ${file.name} 并计算 picMD5`);
       } catch (err) {
+        if (!mountedRef.current || seq !== sessionSeqRef.current) return;
         setErrorInfo({
           summary: '读取本地图片失败',
           detail: extractErrorMessage(err),
         });
       } finally {
-        setLoadingImage(false);
+        if (mountedRef.current && seq === sessionSeqRef.current) {
+          setLoadingImage(false);
+        }
       }
     },
-    [showToast]
+    [busy, showToast]
   );
 
   const handleClearImage = useCallback(() => {

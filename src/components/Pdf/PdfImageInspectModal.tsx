@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Modal, Segmented, Space, Spin, Tag, Tooltip, message } from 'antd';
-import { Download, Maximize2, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
-import { saveBytesWithDialog } from '../../lib/ipc';
+import { Alert, Button, Modal, Segmented, Space, Spin, Tag, Tooltip } from 'antd';
+import { Copy, Download, Maximize2, Palette, RotateCcw, ZoomIn, ZoomOut } from 'lucide-react';
+import { useToastActions } from '../../store/appStore';
+import { useContextMenu } from '../ContextMenu';
+import { copyTextToClipboard, sanitizeFileName, saveBytesWithDialog } from '../../lib/ipc';
 import {
   base64ToBytes,
   bytesToBase64,
@@ -99,6 +101,18 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
     const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+    const copiedTimerRef = useRef<number | null>(null);
+    const { showContextMenu } = useContextMenu();
+    const { showToast } = useToastActions();
+
+    useEffect(() => {
+      return () => {
+        if (copiedTimerRef.current !== null) {
+          window.clearTimeout(copiedTimerRef.current);
+          copiedTimerRef.current = null;
+        }
+      };
+    }, []);
 
     const resolved = useMemo(() => {
       if (!open) {
@@ -160,36 +174,50 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
       return () => viewportEl.removeEventListener('wheel', onWheel);
     }, [open, viewportEl]);
 
-    const handleCopy = useCallback((key: string, text: string, label: string) => {
-      if (!text) return;
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => {
-          setCopiedKey(key);
-          message.success(`已复制${label}`);
-          window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1600);
-        })
-        .catch(() => message.error(`复制${label}失败，请检查剪贴板权限`));
-    }, []);
+    const handleCopy = useCallback(
+      (key: string, text: string, label: string) => {
+        if (!text) return;
+        void copyTextToClipboard(text)
+          .then(() => {
+            setCopiedKey(key);
+            showToast(`已复制${label}`);
+            if (copiedTimerRef.current !== null) {
+              window.clearTimeout(copiedTimerRef.current);
+            }
+            copiedTimerRef.current = window.setTimeout(() => {
+              copiedTimerRef.current = null;
+              setCopiedKey((prev) => (prev === key ? null : prev));
+            }, 1600);
+          })
+          .catch(() => showToast(`复制${label}失败，请检查剪贴板权限`, true));
+      },
+      [showToast],
+    );
+
+    const fileExt = resolved.mime.includes('jpeg')
+      ? 'jpg'
+      : resolved.mime.includes('webp')
+        ? 'webp'
+        : 'png';
 
     const handleSavePng = useCallback(async () => {
       if (!resolved.base64) return;
       setSaving(true);
       try {
-        const ext = resolved.mime.includes('jpeg') ? 'jpg' : resolved.mime.includes('webp') ? 'webp' : 'png';
-        const safeTitle = (title || 'pdf-image').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 36);
+        const safeTitle = sanitizeFileName(title || 'pdf-image', 'pdf-image').slice(0, 36);
         const pagePart = typeof pageIndex === 'number' ? `_P${pageIndex + 1}` : '';
-        const name = downloadFileName || `${safeTitle}${pagePart}.${ext}`;
+        const rawName = downloadFileName || `${safeTitle}${pagePart}.${fileExt}`;
+        const name = sanitizeFileName(rawName, `pdf-image.${fileExt}`);
         const saved = await saveBytesWithDialog(name, resolved.base64, resolved.mime, [
-          { name: '图片文件', extensions: [ext] },
+          { name: '图片文件', extensions: [fileExt] },
         ]);
-        if (saved) message.success(`已保存图片：${name}`);
+        if (saved) showToast(`已保存图片：${name}`);
       } catch (err) {
-        message.error(`保存图片失败：${err instanceof Error ? err.message : String(err)}`);
+        showToast(`保存图片失败：${err instanceof Error ? err.message : String(err)}`, true);
       } finally {
         setSaving(false);
       }
-    }, [resolved.base64, resolved.mime, title, pageIndex, downloadFileName]);
+    }, [resolved.base64, resolved.mime, fileExt, title, pageIndex, downloadFileName, showToast]);
 
     const handlePointerDown = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
@@ -206,7 +234,16 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
       setPan({ x: d.origX + (e.clientX - d.startX), y: d.origY + (e.clientY - d.startY) });
     }, []);
 
-    const handlePointerUp = useCallback(() => { dragRef.current = null; }, []);
+    const handlePointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+      dragRef.current = null;
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // 忽略释放捕获异常
+        }
+      }
+    }, []);
 
     const previewBgStyle: React.CSSProperties =
       bgMode === 'checker' ? CHECKER_BG : { backgroundColor: bgMode === 'white' ? '#ffffff' : '#e2e8f0' };
@@ -284,7 +321,7 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
                   options={[{ label: '棋盘', value: 'checker' }, { label: '纯白', value: 'white' }, { label: '浅灰', value: 'gray' }]} />
                 <Button size="small" type="primary" icon={<Download size={13} />} loading={saving}
                   disabled={!resolved.base64} onClick={() => void handleSavePng()}>
-                  保存 PNG
+                  保存 {fileExt.toUpperCase()}
                 </Button>
               </Space>
             </div>
@@ -294,6 +331,108 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
+              onPointerCancel={handlePointerUp}
+              onContextMenu={(e) => {
+                if (!resolved.dataUrl) return;
+                showContextMenu(e, [
+                  { type: 'header', label: `${title} (${fitMode ? '适配' : `${zoom}%`})` },
+                  {
+                    key: 'zoom-in',
+                    label: '放大 (+25%)',
+                    icon: <ZoomIn size={13} />,
+                    disabled: zoom >= MAX_ZOOM,
+                    onClick: () => {
+                      setFitMode(false);
+                      setZoom((z) => clampZoom(z + 25));
+                    },
+                  },
+                  {
+                    key: 'zoom-out',
+                    label: '缩小 (-25%)',
+                    icon: <ZoomOut size={13} />,
+                    disabled: zoom <= MIN_ZOOM,
+                    onClick: () => {
+                      setFitMode(false);
+                      setZoom((z) => clampZoom(z - 25));
+                    },
+                  },
+                  {
+                    key: 'zoom-100',
+                    label: '原始尺寸 1:1 (100%)',
+                    onClick: () => {
+                      setFitMode(false);
+                      setZoom(100);
+                      setPan({ x: 0, y: 0 });
+                    },
+                  },
+                  {
+                    key: 'fit',
+                    label: '自适应窗口',
+                    icon: <Maximize2 size={13} />,
+                    onClick: () => {
+                      setFitMode(true);
+                      setZoom(100);
+                      setPan({ x: 0, y: 0 });
+                    },
+                  },
+                  {
+                    key: 'bg-sub',
+                    label: '切换预览底色',
+                    icon: <Palette size={13} />,
+                    children: [
+                      {
+                        key: 'bg-checker',
+                        label: '棋盘格（透明通道）',
+                        checked: bgMode === 'checker',
+                        onClick: () => setBgMode('checker'),
+                      },
+                      {
+                        key: 'bg-white',
+                        label: '纯白底色',
+                        checked: bgMode === 'white',
+                        onClick: () => setBgMode('white'),
+                      },
+                      {
+                        key: 'bg-gray',
+                        label: '浅灰底色',
+                        checked: bgMode === 'gray',
+                        onClick: () => setBgMode('gray'),
+                      },
+                    ],
+                  },
+                  { type: 'divider' },
+                  {
+                    key: 'copy-b64',
+                    label: '复制纯 Base64',
+                    icon: <Copy size={13} />,
+                    disabled: !resolved.base64,
+                    onClick: () => handleCopy('base64', resolved.base64, '纯 Base64'),
+                  },
+                  {
+                    key: 'copy-dataurl',
+                    label: '复制完整 Data URL',
+                    icon: <Copy size={13} />,
+                    disabled: !resolved.dataUrl,
+                    onClick: () => handleCopy('dataUrl', resolved.dataUrl, 'Data URL'),
+                  },
+                  resolved.md5
+                    ? {
+                        key: 'copy-md5',
+                        label: '复制 32 位 MD5',
+                        icon: <Copy size={13} />,
+                        onClick: () => handleCopy('md5', resolved.md5, 'MD5'),
+                      }
+                    : null,
+                  { type: 'divider' },
+                  {
+                    key: 'save-png',
+                    label: '保存图片到本地…',
+                    icon: <Download size={13} />,
+                    disabled: !resolved.base64 || saving,
+                    onClick: () => void handleSavePng(),
+                  },
+                ]);
+              }}
               onDoubleClick={() => {
                 const next = !fitMode;
                 setFitMode(next);

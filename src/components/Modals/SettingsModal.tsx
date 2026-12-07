@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Modal, Space, Tabs, Tag } from 'antd';
 import { Check, Database, KeyRound, Server, ShieldCheck } from 'lucide-react';
 import { useAppStore } from '../../store/appStore';
@@ -28,19 +28,27 @@ export const SettingsModal: React.FC = () => {
   const [draft, setDraft] = useState<ConnectionSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
 
+  // 仅在弹窗从关闭 -> 打开边沿初始化 draft，避免编辑期间切主题/刷新存储状态清空未保存草稿
   useEffect(() => {
-    if (settingsOpen) {
+    const justOpened = settingsOpen && !wasOpenRef.current;
+    wasOpenRef.current = settingsOpen;
+    if (justOpened) {
+      const current = settingsRef.current;
       setDraft({
-        ...settings,
-        environments: settings.environments.map((e) => ({ ...e })),
+        ...current,
+        environments: current.environments.map((e) => ({ ...e })),
       });
       setFormError(null);
     }
-  }, [settingsOpen, settings]);
+  }, [settingsOpen]);
 
   const handleSelectTheme = useCallback(
     (theme: ThemeId) => {
+      setDraft((prev) => ({ ...prev, theme }));
       void setTheme(theme);
     },
     [setTheme]
@@ -141,6 +149,7 @@ export const SettingsModal: React.FC = () => {
       ),
       children: (
         <SettingsKeyTab
+          modalOpen={settingsOpen}
           keyStatus={keyStatus}
           updateKeyStatus={updateKeyStatus}
           setFormError={setFormError}

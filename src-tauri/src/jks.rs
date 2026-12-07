@@ -3,6 +3,7 @@ use num_bigint_dig::BigUint;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::fmt;
+use zeroize::Zeroize;
 
 const JKS_MAGIC: u32 = 0xfeed_feed;
 const JKS_KEY_PROTECTOR_OID: [u8; 10] = [43, 6, 1, 4, 1, 42, 2, 17, 1, 1];
@@ -17,6 +18,15 @@ pub struct SigningKeyMaterial {
     pub d: String,
     pub p: String,
     pub q: String,
+}
+
+impl Drop for SigningKeyMaterial {
+    fn drop(&mut self) {
+        self.n.zeroize();
+        self.d.zeroize();
+        self.p.zeroize();
+        self.q.zeroize();
+    }
 }
 
 impl fmt::Debug for SigningKeyMaterial {
@@ -81,15 +91,13 @@ pub fn import_key_bytes(
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     let der_owned: Vec<u8>;
-    let der: &[u8] = if trimmed.starts_with("-----") {
-        if !trimmed.contains("-----BEGIN PRIVATE KEY-----") {
-            return Err("请选择 PKCS#8 PEM（BEGIN PRIVATE KEY）或 JKS 文件".to_string());
-        }
-        let stripped = strip_pem_armor(trimmed);
+    let der: &[u8] = if let Some(pem_body) = extract_pkcs8_pem_body(trimmed)? {
         der_owned = STANDARD
-            .decode(stripped.as_bytes())
+            .decode(pem_body.as_bytes())
             .map_err(|_| "私钥不是 PKCS#8 格式".to_string())?;
         &der_owned
+    } else if trimmed.contains("-----BEGIN ") {
+        return Err("请选择 PKCS#8 PEM（BEGIN PRIVATE KEY）或 JKS 文件".to_string());
     } else {
         bytes
     };
@@ -97,12 +105,30 @@ pub fn import_key_bytes(
     parse_pkcs8_rsa_key(der, "PKCS#8")
 }
 
-fn strip_pem_armor(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// 仅提取 `-----BEGIN PRIVATE KEY-----` 与 `-----END PRIVATE KEY-----` 之间的 Base64 正文，
+/// 兼容 `openssl pkcs12 -nodes` 前置 `Bag Attributes` 注释以及含证书链的多区块 PEM 文件。
+fn extract_pkcs8_pem_body(text: &str) -> Result<Option<String>, String> {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+
+    let mut in_block = false;
+    let mut found_end = false;
+    let mut out = String::new();
+
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("-----") && trimmed.ends_with("-----") {
+        if !in_block {
+            if trimmed == BEGIN {
+                in_block = true;
+            }
             continue;
+        }
+        if trimmed == END {
+            found_end = true;
+            break;
+        }
+        if trimmed.starts_with("-----") && trimmed.ends_with("-----") {
+            return Err("私钥不是 PKCS#8 格式".to_string());
         }
         for ch in trimmed.chars() {
             if !ch.is_whitespace() {
@@ -110,7 +136,14 @@ fn strip_pem_armor(text: &str) -> String {
             }
         }
     }
-    out
+
+    if !in_block {
+        return Ok(None);
+    }
+    if !found_end || out.is_empty() {
+        return Err("私钥不是 PKCS#8 格式".to_string());
+    }
+    Ok(Some(out))
 }
 
 fn password_utf16be(value: &str) -> Vec<u8> {
@@ -159,7 +192,7 @@ fn import_jks(
     let mut pass = password_utf16be(password);
     let expected = sha1_concat(&[&pass, b"Mighty Aphrodite", content]);
     let verified = constant_time_eq(&expected, stored_digest);
-    pass.fill(0);
+    pass.zeroize();
     if !verified {
         return Err("密钥库密码错误或 JKS 文件损坏".to_string());
     }
@@ -181,7 +214,11 @@ fn import_jks(
             1 => {
                 let enc_len = reader.number(4)? as usize;
                 let enc_bytes = reader.take(enc_len)?;
-                if let Some(existing) = keys.iter_mut().find(|(k, _)| k == &name) {
+                if let Some(existing) = keys
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&name) || k.to_lowercase() == name.to_lowercase())
+                {
+                    existing.0 = name;
                     existing.1 = enc_bytes;
                 } else {
                     keys.push((name, enc_bytes));
@@ -205,11 +242,26 @@ fn import_jks(
         return Err("JKS 尾部内容异常".to_string());
     }
 
-    let alias_lower = alias.to_lowercase();
-    let matched: Vec<&(String, &[u8])> = keys
-        .iter()
-        .filter(|(name, _)| alias.is_empty() || name.to_lowercase() == alias_lower)
-        .collect();
+    if keys.is_empty() {
+        return Err("JKS 文件中不包含私钥条目".to_string());
+    }
+
+    let alias_trimmed = alias.trim();
+    let alias_lower = alias_trimmed.to_lowercase();
+    let exact: Vec<&(String, &[u8])> = if alias_trimmed.is_empty() {
+        Vec::new()
+    } else {
+        keys.iter()
+            .filter(|(name, _)| name == alias_trimmed)
+            .collect()
+    };
+    let matched: Vec<&(String, &[u8])> = if exact.len() == 1 {
+        exact
+    } else {
+        keys.iter()
+            .filter(|(name, _)| alias_trimmed.is_empty() || name.to_lowercase() == alias_lower)
+            .collect()
+    };
 
     if matched.len() != 1 {
         let available: Vec<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
@@ -280,9 +332,9 @@ fn recover_key_protector(
         parse_pkcs8_rsa_key(&plain, alias)
     })();
 
-    pass.fill(0);
-    plain.fill(0);
-    digest.fill(0);
+    pass.zeroize();
+    plain.zeroize();
+    digest.zeroize();
     result
 }
 
@@ -430,5 +482,84 @@ mod tests {
         let mut broken = bytes.clone();
         broken[20] ^= 1;
         assert!(import_key_bytes(&broken, "fixture-password", "", "").is_err());
+
+        // 别名包含首尾空白时应自动 trim 匹配
+        let padded_alias = format!("  {}  ", material.alias);
+        let by_trimmed = import_key_bytes(&bytes, "fixture-password", "", &padded_alias)
+            .expect("trimmed alias should match");
+        assert_eq!(by_trimmed, material);
+    }
+
+    fn encode_der(tag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = payload.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.push(0x81);
+            out.push(len as u8);
+        } else {
+            out.push(0x82);
+            out.push((len >> 8) as u8);
+            out.push((len & 0xff) as u8);
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn encode_der_biguint(val: &BigUint) -> Vec<u8> {
+        let mut bytes = val.to_bytes_be();
+        if bytes.is_empty() || (bytes[0] & 0x80) != 0 {
+            bytes.insert(0, 0);
+        }
+        encode_der(2, &bytes)
+    }
+
+    #[test]
+    fn imports_pkcs8_pem_with_bag_attributes_and_cert_block_and_rejects_empty_jks() {
+        let bytes = std::fs::read(sample_jks_path()).expect("read sample.jks fixture");
+        let mat = import_key_bytes(&bytes, "fixture-password", "", "").unwrap();
+
+        let n = BigUint::parse_bytes(mat.n.as_bytes(), 10).unwrap();
+        let d = BigUint::parse_bytes(mat.d.as_bytes(), 10).unwrap();
+        let p = BigUint::parse_bytes(mat.p.as_bytes(), 10).unwrap();
+        let q = BigUint::parse_bytes(mat.q.as_bytes(), 10).unwrap();
+        let zero = BigUint::from(0u32);
+        let e = BigUint::from(65537u32);
+
+        let mut rsa_body = Vec::new();
+        for item in [&zero, &n, &e, &d, &p, &q, &zero, &zero, &zero] {
+            rsa_body.extend_from_slice(&encode_der_biguint(item));
+        }
+        let rsa_seq = encode_der(48, &rsa_body);
+
+        let mut pkcs8_body = Vec::new();
+        pkcs8_body.extend_from_slice(&encode_der_biguint(&zero));
+        pkcs8_body.extend_from_slice(&encode_der(48, &[]));
+        pkcs8_body.extend_from_slice(&encode_der(4, &rsa_seq));
+        let pkcs8_der = encode_der(48, &pkcs8_body);
+        let pkcs8_b64 = STANDARD.encode(&pkcs8_der);
+
+        // 构造含前置 Bag Attributes 注释与 CERTIFICATE 区块的多区块 PEM
+        let multi_pem = format!(
+            "Bag Attributes\n    friendlyName: test\n-----BEGIN CERTIFICATE-----\nQUJDREVGRw==\n-----END CERTIFICATE-----\nBag Attributes\n-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            pkcs8_b64
+        );
+        let imported = import_key_bytes(multi_pem.as_bytes(), "", "", "").expect("multi-block PEM");
+        assert_eq!(imported.n, mat.n);
+        assert_eq!(imported.d, mat.d);
+        assert_eq!(imported.p, mat.p);
+        assert_eq!(imported.q, mat.q);
+
+        // 构造 0 条目的空 JKS 信任库，验证明确报错而非空别名提示
+        let mut empty_jks = Vec::new();
+        empty_jks.extend_from_slice(&JKS_MAGIC.to_be_bytes());
+        empty_jks.extend_from_slice(&2u32.to_be_bytes());
+        empty_jks.extend_from_slice(&0u32.to_be_bytes());
+        let pass = password_utf16be("changeit");
+        let digest = sha1_concat(&[&pass, b"Mighty Aphrodite", &empty_jks]);
+        empty_jks.extend_from_slice(&digest);
+        let err = import_key_bytes(&empty_jks, "changeit", "", "").unwrap_err();
+        assert!(err.contains("不包含私钥条目"), "unexpected error: {err}");
     }
 }

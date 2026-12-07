@@ -3,12 +3,14 @@ import { Button, Card, Tag, Tooltip, Typography } from 'antd';
 import {
   ChevronLeft,
   ChevronRight,
+  Copy,
   CopyPlus,
   FileUp,
   Layers,
   RotateCw,
 } from 'lucide-react';
-import type { PdfAnalyzedPage, PdfDetectedImage, PlacedOverlay } from '../../lib/pdfEngine';
+import { useContextMenu } from '../../components/ContextMenu';
+import type { PdfAnalyzedPage, PdfDetectedImage } from '../../lib/pdfEngine';
 import {
   PdfThumbnailRail,
   computeFitWidthScale,
@@ -17,12 +19,13 @@ import {
 import { EditorTargetPageItem } from './EditorTargetPageItem';
 import type {
   EditorErasedRegion,
+  EditorOverlay,
   LoadedPdfDoc,
   SelectedTargetNativeImg,
   SharedMaterial,
 } from './types';
 
-const EMPTY_OVERLAYS: PlacedOverlay[] = [];
+const EMPTY_OVERLAYS: EditorOverlay[] = [];
 const EMPTY_ERASED: EditorErasedRegion[] = [];
 
 export interface EditorTargetPaneProps {
@@ -34,7 +37,7 @@ export interface EditorTargetPaneProps {
   zoomPercent: number;
   fitInnerWidth: number;
   isDirty: boolean;
-  displayedOverlays: PlacedOverlay[];
+  displayedOverlays: EditorOverlay[];
   erasedRegions: EditorErasedRegion[];
   assets: SharedMaterial[];
   selectedOverlayId: string | null;
@@ -53,19 +56,20 @@ export interface EditorTargetPaneProps {
   onSelectTargetNativeImg: (sel: SelectedTargetNativeImg | null) => void;
   onStartOverlayDrag: (
     e: React.PointerEvent,
-    overlay: PlacedOverlay,
+    overlay: EditorOverlay,
     mode: 'move' | 'resize',
   ) => void;
-  onInspectOverlay: (overlay: PlacedOverlay) => void;
+  onInspectOverlay: (overlay: EditorOverlay) => void;
   onFlipOverlayHorizontal: (overlayId: string) => void;
   onDuplicateOverlay: (overlayId: string) => void;
-  onToggleOverlayWhiteBg: (overlay: PlacedOverlay) => void;
+  onToggleOverlayWhiteBg: (overlay: EditorOverlay) => void;
   onDeleteOverlay: (overlayId: string) => void;
   onInspectTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
   onCopyTargetImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
   onExtractTargetImageToShared: (pageIndex: number, image: PdfDetectedImage) => void;
   onDeleteTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
   onRestoreErasedRegion: (regionId: string) => void;
+  onRestorePageErasedRegions: (pageIndex: number) => void;
   onCopyCaseNo: (caseNo: string) => void;
   onPageRendered: () => void;
   onWheelZoom: (deltaY: number) => void;
@@ -109,11 +113,13 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
     onExtractTargetImageToShared,
     onDeleteTargetImage,
     onRestoreErasedRegion,
+    onRestorePageErasedRegions,
     onCopyCaseNo,
     onPageRendered,
     onWheelZoom,
   }) => {
     const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const { showContextMenu } = useContextMenu();
 
     useEffect(() => {
       const el = newColBodyRef.current;
@@ -148,7 +154,7 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
 
     // 按页预分组叠加层与擦除区，防止 .filter() 生成新引用击穿 EditorTargetPageItem 的 React.memo
     const overlaysByPage = useMemo(() => {
-      const map = new Map<number, PlacedOverlay[]>();
+      const map = new Map<number, EditorOverlay[]>();
       for (const ov of displayedOverlays) {
         const list = map.get(ov.pageIndex);
         if (list) list.push(ov);
@@ -329,6 +335,35 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
             badgeColor="#059669"
             paddedPageIndices={newDoc.paddedPageIndices}
             onSelectPage={(pageIdx) => onSelectPage(pageIdx + 1)}
+            onPageContextMenu={(pageIdx, e) =>
+              showContextMenu(e, [
+                { type: 'header', label: `目标新单 · 第 ${pageIdx + 1} 页` },
+                {
+                  key: 'jump',
+                  label: `跳转到第 ${pageIdx + 1} 页`,
+                  onClick: () => onSelectPage(pageIdx + 1),
+                },
+                {
+                  key: 'rotate',
+                  label: '顺时针旋转此页 90°',
+                  icon: <RotateCw size={13} />,
+                  onClick: () => onRotatePage(pageIdx),
+                },
+                {
+                  key: 'dup',
+                  label: '复制此页',
+                  icon: <CopyPlus size={13} />,
+                  onClick: () => onDuplicatePage(pageIdx),
+                },
+                { type: 'divider' },
+                {
+                  key: 'copy-case',
+                  label: `复制新单据号 (${newDoc.caseNo})`,
+                  icon: <Copy size={13} />,
+                  onClick: () => onCopyCaseNo(newDoc.caseNo),
+                },
+              ])
+            }
             onScroll={(ratio) => onThumbScroll(ratio)}
           />
         )}
@@ -376,6 +411,7 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
                   onExtractTargetImageToShared={onExtractTargetImageToShared}
                   onDeleteTargetImage={onDeleteTargetImage}
                   onRestoreErasedRegion={onRestoreErasedRegion}
+                  onRestorePageErasedRegions={onRestorePageErasedRegions}
                   onPageRendered={onPageRendered}
                 />
               );

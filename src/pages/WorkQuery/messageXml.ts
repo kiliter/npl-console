@@ -33,33 +33,62 @@ function escapeXmlAttr(s: string): string {
   return escapeXmlText(s).replace(/"/g, '&quot;');
 }
 
+const MAX_XML_DEPTH = 128;
+
 export function serializeXmlElement(el: XmlElementData, pretty: boolean, depth = 0): string {
-  const indent = pretty ? '  '.repeat(depth) : '';
-  const attrs = el.attributes.map((a) => ` ${a.name}="${escapeXmlAttr(a.value)}"`).join('');
-  if (el.children.length === 0) {
-    return `${indent}<${el.tagName}${attrs}/>`;
-  }
-  const hasElementChild = el.children.some((c) => c.__xmlKind === 'element');
-  if (!hasElementChild) {
-    const inner = el.children
-      .map((c) => (c.__xmlKind === 'text' ? escapeXmlText(c.text) : ''))
-      .join('');
-    return `${indent}<${el.tagName}${attrs}>${inner}</${el.tagName}>`;
-  }
-  const innerLines = el.children
-    .map((c) => {
+  // 采用显式迭代栈 + 深度上限，避免超深 XML 报文导致调用栈溢出
+  type Frame =
+    | { kind: 'open'; el: XmlElementData; depth: number }
+    | { kind: 'close'; tagName: string; depth: number }
+    | { kind: 'text'; text: string; depth: number };
+
+  const out: string[] = [];
+  const stack: Frame[] = [{ kind: 'open', el, depth }];
+
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.kind === 'close') {
+      const indent = pretty ? '  '.repeat(frame.depth) : '';
+      out.push(`${indent}</${frame.tagName}>`);
+      continue;
+    }
+    if (frame.kind === 'text') {
+      const trimmed = frame.text.trim();
+      if (!trimmed) continue;
+      out.push(pretty ? `${'  '.repeat(frame.depth)}${escapeXmlText(trimmed)}` : escapeXmlText(frame.text));
+      continue;
+    }
+
+    const cur = frame.el;
+    const indent = pretty ? '  '.repeat(frame.depth) : '';
+    const attrs = cur.attributes.map((a) => ` ${a.name}="${escapeXmlAttr(a.value)}"`).join('');
+
+    if (cur.children.length === 0 || frame.depth >= MAX_XML_DEPTH) {
+      out.push(`${indent}<${cur.tagName}${attrs}/>`);
+      continue;
+    }
+    const hasElementChild = cur.children.some((c) => c.__xmlKind === 'element');
+    if (!hasElementChild) {
+      const inner = cur.children
+        .map((c) => (c.__xmlKind === 'text' ? escapeXmlText(c.text) : ''))
+        .join('');
+      out.push(`${indent}<${cur.tagName}${attrs}>${inner}</${cur.tagName}>`);
+      continue;
+    }
+
+    out.push(`${indent}<${cur.tagName}${attrs}>`);
+    stack.push({ kind: 'close', tagName: cur.tagName, depth: frame.depth });
+    for (let i = cur.children.length - 1; i >= 0; i -= 1) {
+      const c = cur.children[i];
       if (c.__xmlKind === 'element') {
-        return serializeXmlElement(c, pretty, depth + 1);
+        stack.push({ kind: 'open', el: c, depth: frame.depth + 1 });
+      } else {
+        stack.push({ kind: 'text', text: c.text, depth: frame.depth + 1 });
       }
-      const trimmed = c.text.trim();
-      if (!trimmed) return '';
-      return pretty ? `${'  '.repeat(depth + 1)}${escapeXmlText(trimmed)}` : escapeXmlText(c.text);
-    })
-    .filter(Boolean);
-  if (!pretty) {
-    return `<${el.tagName}${attrs}>${innerLines.join('')}</${el.tagName}>`;
+    }
   }
-  return `${indent}<${el.tagName}${attrs}>\n${innerLines.join('\n')}\n${indent}</${el.tagName}>`;
+
+  return pretty ? out.join('\n') : out.join('');
 }
 
 export function serializeXmlNode(node: XmlNodeData, pretty: boolean): string {
@@ -69,37 +98,58 @@ export function serializeXmlNode(node: XmlNodeData, pretty: boolean): string {
   return serializeXmlElement(node, pretty, 0);
 }
 
-function domElementToData(el: Element): XmlElementData {
-  const attributes = Array.from(el.attributes).map((a) => ({
-    name: a.name,
-    value: a.value,
-  }));
-  const children: XmlElementData['children'] = [];
-  for (const child of Array.from(el.childNodes)) {
-    if (child.nodeType === Node.ELEMENT_NODE) {
-      children.push(domElementToData(child as Element));
-    } else if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE) {
-      const text = child.nodeValue ?? '';
-      if (text.trim().length > 0) {
-        children.push({ __xmlKind: 'text', text });
-      }
-    }
-  }
-  const innerText = el.textContent ?? '';
-  let rawXml = '';
-  try {
-    rawXml = new XMLSerializer().serializeToString(el);
-  } catch {
-    rawXml = `<${el.tagName}/>`;
-  }
-  return {
+interface MutableXmlElementData {
+  readonly __xmlKind: 'element';
+  readonly tagName: string;
+  readonly attributes: Array<{ name: string; value: string }>;
+  readonly children: Array<XmlElementData | { readonly __xmlKind: 'text'; readonly text: string }>;
+  readonly innerText: string;
+  readonly rawXml: string;
+}
+
+function domElementToData(rootEl: Element): XmlElementData {
+  // 显式栈遍历 + 深度上限，且移除每个节点重复调用 XMLSerializer 的 O(N²) 死开销
+  const makeNode = (el: Element): MutableXmlElementData => ({
     __xmlKind: 'element',
     tagName: el.tagName,
-    attributes,
-    children,
-    innerText,
-    rawXml,
-  };
+    attributes: Array.from(el.attributes).map((a) => ({
+      name: a.name,
+      value: a.value,
+    })),
+    children: [],
+    innerText: el.textContent ?? '',
+    rawXml: '',
+  });
+
+  const rootData = makeNode(rootEl);
+  const stack: Array<{ el: Element; data: MutableXmlElementData; depth: number }> = [
+    { el: rootEl, data: rootData, depth: 0 },
+  ];
+
+  while (stack.length > 0) {
+    const { el, data, depth } = stack.pop()!;
+    if (depth >= MAX_XML_DEPTH) continue;
+    const childNodes = Array.from(el.childNodes);
+    const nextElements: Array<{ el: Element; data: MutableXmlElementData; depth: number }> = [];
+    for (const child of childNodes) {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const childEl = child as Element;
+        const childData = makeNode(childEl);
+        data.children.push(childData);
+        nextElements.push({ el: childEl, data: childData, depth: depth + 1 });
+      } else if (child.nodeType === Node.TEXT_NODE || child.nodeType === Node.CDATA_SECTION_NODE) {
+        const text = child.nodeValue ?? '';
+        if (text.trim().length > 0) {
+          data.children.push({ __xmlKind: 'text', text });
+        }
+      }
+    }
+    for (let i = nextElements.length - 1; i >= 0; i -= 1) {
+      stack.push(nextElements[i]);
+    }
+  }
+
+  return rootData;
 }
 
 export function parseXmlText(raw: string): XmlDocumentData {

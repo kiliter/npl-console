@@ -1,5 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Empty, Spin } from 'antd';
+import { Copy, Download, Eye, RefreshCw } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import { useAppStore } from '../../store/appStore';
 import {
   base64ToUtf8String,
@@ -13,6 +15,7 @@ import {
   saveBytesWithDialog,
   stringToBase64Utf8,
 } from '../../lib/ipc';
+import { copyTextToClipboard, modShortcut, sanitizeFileName } from '../../lib/platform';
 import type { JsonRecord } from '../../types/ipc';
 import {
   formatDocumentText,
@@ -25,6 +28,27 @@ import { MessageListSidebar, type MessageDescriptor } from './MessageListSidebar
 import { MessageTreeRow } from './MessageTreeRow';
 import { MessageToolbar, type FocusFrame, type MessageViewMode } from './MessageToolbar';
 
+const AUTO_COLLAPSE_THRESHOLD = 300;
+const MAX_TREE_DEPTH = 64;
+
+function exceedsNodeThreshold(root: MessageNode, limit: number): boolean {
+  let count = 0;
+  const stack: Array<{ node: MessageNode; depth: number }> = [{ node: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (depth >= MAX_TREE_DEPTH) continue;
+    const children = node.getChildren();
+    count += children.length;
+    if (count > limit) return true;
+    for (let i = children.length - 1; i >= 0; i -= 1) {
+      if (children[i].isBranch) {
+        stack.push({ node: children[i], depth: depth + 1 });
+      }
+    }
+  }
+  return false;
+}
+
 interface FlatTreeRow {
   node: MessageNode;
   depth: number;
@@ -34,6 +58,7 @@ interface FlatTreeRow {
 
 export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
   const { settings, refreshLogs, showToast } = useAppStore();
+  const { showContextMenu } = useContextMenu();
 
   const caseNo = String(work.caseNo ?? '').trim();
   const opMonth = String(work.opMonth ?? '').trim();
@@ -58,7 +83,38 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
 
   const [keySearch, setKeySearch] = useState('');
   const [valueSearch, setValueSearch] = useState('');
+  const [debouncedKeySearch, setDebouncedKeySearch] = useState('');
+  const [debouncedValueSearch, setDebouncedValueSearch] = useState('');
   const [onlyMatchedPaths, setOnlyMatchedPaths] = useState(true);
+
+  const contentMapRef = useRef<Record<string, string>>(contentMap);
+  contentMapRef.current = contentMap;
+  const listSeqRef = useRef(0);
+  const contentSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      listSeqRef.current += 1;
+      contentSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedKeySearch(keySearch);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [keySearch]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedValueSearch(valueSearch);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [valueSearch]);
 
   const items = useMemo<MessageDescriptor[]>(() => {
     const list: MessageDescriptor[] = [];
@@ -79,11 +135,15 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
 
   const loadBizList = useCallback(async () => {
     if (!caseNo) return;
+    const seq = ++listSeqRef.current;
+    contentSeqRef.current += 1;
     setLoadingList(true);
     setListError(null);
     setContentMap({});
+    contentMapRef.current = {};
     try {
       const rows = await queryWorkLinked('message', caseNo, opMonth || undefined);
+      if (!mountedRef.current || seq !== listSeqRef.current) return;
       void refreshLogs();
       setBizRecords(rows);
       if (rows.length > 0 && rows[0].cmdCode) {
@@ -94,11 +154,14 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
         setActiveId('full');
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== listSeqRef.current) return;
       setListError(extractErrorMessage(err));
       setBizRecords([]);
       setActiveId('full');
     } finally {
-      setLoadingList(false);
+      if (mountedRef.current && seq === listSeqRef.current) {
+        setLoadingList(false);
+      }
     }
   }, [caseNo, opMonth, refreshLogs]);
 
@@ -115,10 +178,13 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
 
   const loadMessageContent = useCallback(
     async (item: MessageDescriptor, force = false) => {
-      if (!force && contentMap[item.id] !== undefined) {
+      if (!force && contentMapRef.current[item.id] !== undefined) {
+        contentSeqRef.current += 1;
+        setLoadingId(null);
         setContentError(null);
         return;
       }
+      const seq = ++contentSeqRef.current;
       setLoadingId(item.id);
       setContentError(null);
       try {
@@ -135,15 +201,19 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
           });
           rawText = base64ToUtf8String(res.bytesBase64);
         }
+        if (!mountedRef.current) return;
         void refreshLogs();
         setContentMap((prev) => ({ ...prev, [item.id]: rawText }));
       } catch (err) {
+        if (!mountedRef.current || seq !== contentSeqRef.current) return;
         setContentError(extractErrorMessage(err));
       } finally {
-        setLoadingId(null);
+        if (mountedRef.current && seq === contentSeqRef.current) {
+          setLoadingId(null);
+        }
       }
     },
-    [caseNo, contentMap, ext8, refreshLogs, settings, work],
+    [caseNo, ext8, refreshLogs, settings, work],
   );
 
   useEffect(() => {
@@ -175,9 +245,19 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
   );
   const formattedText = useMemo(() => formatDocumentText(doc), [doc]);
   const searchResult = useMemo(
-    () => searchMessageTree(doc.root, keySearch, valueSearch),
-    [doc.root, keySearch, valueSearch],
+    () => searchMessageTree(doc.root, debouncedKeySearch, debouncedValueSearch),
+    [doc.root, debouncedKeySearch, debouncedValueSearch],
   );
+
+  // 超大结构化报文默认自动折叠首层以下分支，避免瞬间挂载数千个树节点卡顿主线程
+  useEffect(() => {
+    if (!doc.structured) return;
+    if (exceedsNodeThreshold(doc.root, AUTO_COLLAPSE_THRESHOLD)) {
+      setCollapseAll(true);
+      setCollapsedPaths(new Set());
+      setOpenedPaths(new Set());
+    }
+  }, [doc]);
 
   const handleFocusNode = useCallback((node: MessageNode) => {
     setFocusStack((prev) => [...prev, { name: node.name, path: node.path, value: node.focusValue }]);
@@ -231,20 +311,29 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     if (!doc.structured) return [];
     const rows: FlatTreeRow[] = [];
     const { hasQuery, matchedPaths, ancestorPaths } = searchResult;
-    const visit = (node: MessageNode, depth: number) => {
-      for (const child of node.getChildren()) {
-        const isMatched = hasQuery && matchedPaths.has(child.path);
-        const isAncestor = hasQuery && ancestorPaths.has(child.path);
-        if (hasQuery && onlyMatchedPaths && !isMatched && !isAncestor) continue;
-        const userExpanded = collapseAll
-          ? openedPaths.has(child.path)
-          : !collapsedPaths.has(child.path);
-        const expanded = hasQuery && isAncestor ? true : userExpanded;
-        rows.push({ node: child, depth, expanded, isMatched });
-        if (child.isBranch && expanded) visit(child, depth + 1);
+    // 改用显式迭代栈 + 深度上限，避免深层报文递归栈溢出
+    const stack: Array<{ node: MessageNode; depth: number }> = [];
+    const rootChildren = doc.root.getChildren();
+    for (let i = rootChildren.length - 1; i >= 0; i -= 1) {
+      stack.push({ node: rootChildren[i], depth: 0 });
+    }
+    while (stack.length > 0) {
+      const { node: child, depth } = stack.pop()!;
+      const isMatched = hasQuery && matchedPaths.has(child.path);
+      const isAncestor = hasQuery && ancestorPaths.has(child.path);
+      if (hasQuery && onlyMatchedPaths && !isMatched && !isAncestor) continue;
+      const userExpanded = collapseAll
+        ? openedPaths.has(child.path)
+        : !collapsedPaths.has(child.path);
+      const expanded = hasQuery && isAncestor ? true : userExpanded;
+      rows.push({ node: child, depth, expanded, isMatched });
+      if (child.isBranch && expanded && depth + 1 < MAX_TREE_DEPTH) {
+        const subChildren = child.getChildren();
+        for (let i = subChildren.length - 1; i >= 0; i -= 1) {
+          stack.push({ node: subChildren[i], depth: depth + 1 });
+        }
       }
-    };
-    visit(doc.root, 0);
+    }
     return rows;
   }, [doc, searchResult, onlyMatchedPaths, collapseAll, collapsedPaths, openedPaths]);
 
@@ -257,7 +346,7 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
   const textViewContent = useMemo(() => {
     const rawText = effectiveViewMode === 'formatted' ? formattedText : doc.source;
     if (!rawText) return { html: '', matchCount: 0 };
-    const q = valueSearch.trim();
+    const q = debouncedValueSearch.trim();
     if (q) {
       const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
       const matches = rawText.match(re);
@@ -267,13 +356,12 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
       return { html: formatJsonHtml(rawText), matchCount: 0 };
     }
     return { html: highlightTextHtml(rawText, ''), matchCount: 0 };
-  }, [effectiveViewMode, formattedText, doc.source, doc.format, valueSearch]);
+  }, [effectiveViewMode, formattedText, doc.source, doc.format, debouncedValueSearch]);
 
   const copyText = useCallback(
     (text: string, label: string) => {
       if (!text) return;
-      navigator.clipboard
-        ?.writeText(text)
+      void copyTextToClipboard(text)
         .then(() => showToast(`已复制${label}`))
         .catch(() => showToast('复制失败', true));
     },
@@ -291,8 +379,12 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     const out = effectiveViewMode === 'raw' ? doc.source : formattedText;
     if (!out || !activeItem) return;
     const suffix = focusStack.length > 1 ? `_${currentFrame.name}` : '';
-    void saveBytesWithDialog(
+    const safeName = sanitizeFileName(
       `${activeItem.fileName.replace(/\.[^.]+$/, '')}${suffix}.txt`,
+      'message.txt',
+    );
+    void saveBytesWithDialog(
+      safeName,
       stringToBase64Utf8(out),
       'text/plain;charset=utf-8',
     )
@@ -304,6 +396,34 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     if (activeItem) void loadMessageContent(activeItem, true);
   }, [activeItem, loadMessageContent]);
 
+  const handleReloadItem = useCallback(
+    (item: MessageDescriptor) => {
+      setActiveId(item.id);
+      void loadMessageContent(item, true);
+    },
+    [loadMessageContent],
+  );
+
+  const handleSaveItem = useCallback(
+    (item: MessageDescriptor) => {
+      const cached = contentMapRef.current[item.id];
+      if (!cached) {
+        setActiveId(item.id);
+        showToast('正在加载该报文，加载完成后即可保存');
+        return;
+      }
+      const safeName = sanitizeFileName(item.fileName, 'message.txt');
+      void saveBytesWithDialog(
+        safeName,
+        stringToBase64Utf8(cached),
+        'text/plain;charset=utf-8',
+      )
+        .then((saved) => { if (saved) showToast(`已保存报文：${saved}`); })
+        .catch((err) => showToast(`保存报文失败：${extractErrorMessage(err)}`, true));
+    },
+    [showToast],
+  );
+
   return (
     <div className="msg-split">
       <MessageListSidebar
@@ -313,6 +433,9 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
         listError={listError}
         onSelect={setActiveId}
         onRefresh={handleRefreshList}
+        onReloadItem={handleReloadItem}
+        onSaveItem={handleSaveItem}
+        onCopyText={copyText}
       />
 
       <div className="msg-viewer">
@@ -383,11 +506,13 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
                   expanded={expanded}
                   isMatched={isMatched}
                   hasQuery={searchResult.hasQuery}
-                  keySearch={keySearch}
-                  valueSearch={valueSearch}
+                  keySearch={debouncedKeySearch}
+                  valueSearch={debouncedValueSearch}
                   onToggleBranch={handleToggleBranch}
                   onCopy={copyText}
                   onFocus={handleFocusNode}
+                  onFilterByKey={setKeySearch}
+                  onFilterByValue={setValueSearch}
                 />
               ))
             )}
@@ -395,6 +520,67 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
         ) : (
           <pre
             className="msg-code"
+            onContextMenu={(e) => {
+              const sel = window.getSelection()?.toString().trim() ?? '';
+              showContextMenu(e, [
+                { type: 'header', label: `当前层：${currentFrame.name}` },
+                sel
+                  ? {
+                      key: 'copy-sel',
+                      label: '复制选中文本',
+                      icon: <Copy size={13} />,
+                      shortcut: modShortcut('C'),
+                      onClick: () => copyText(sel, '选中文本'),
+                    }
+                  : null,
+                {
+                  key: 'copy-cur',
+                  label: '复制当前层完整报文',
+                  icon: <Copy size={13} />,
+                  onClick: handleCopyCurrent,
+                },
+                {
+                  key: 'save-cur',
+                  label: '保存当前层报文到本地…',
+                  icon: <Download size={13} />,
+                  onClick: handleSaveCurrent,
+                },
+                { type: 'divider' },
+                {
+                  key: 'switch-view',
+                  label: '切换视图模式',
+                  icon: <Eye size={13} />,
+                  children: [
+                    {
+                      key: 'v-tree',
+                      label: '结构树视图',
+                      checked: effectiveViewMode === 'tree',
+                      disabled: !doc.structured,
+                      onClick: () => setViewMode('tree'),
+                    },
+                    {
+                      key: 'v-fmt',
+                      label: '格式化文本',
+                      checked: effectiveViewMode === 'formatted',
+                      onClick: () => setViewMode('formatted'),
+                    },
+                    {
+                      key: 'v-raw',
+                      label: '原始报文',
+                      checked: effectiveViewMode === 'raw',
+                      onClick: () => setViewMode('raw'),
+                    },
+                  ],
+                },
+                {
+                  key: 'reload',
+                  label: '重新从远端加载报文',
+                  icon: <RefreshCw size={13} />,
+                  disabled: !activeItem,
+                  onClick: handleReloadCurrent,
+                },
+              ]);
+            }}
             dangerouslySetInnerHTML={{ __html: textViewContent.html }}
           />
         )}

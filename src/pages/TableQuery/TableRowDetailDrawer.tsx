@@ -1,7 +1,10 @@
 import React, { useMemo } from 'react';
 import { Button, Drawer, Empty, Space, Tag } from 'antd';
 import { Code2, Copy } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
+import { useToastActions } from '../../store/appStore';
 import { formatJsonHtml } from '../../lib/ipc';
+import { copyTextToClipboard, modShortcut } from '../../lib/platform';
 import type { JsonRecord, TableKind } from '../../types/ipc';
 
 export interface TableSpec {
@@ -63,6 +66,8 @@ interface TableRowDetailDrawerProps {
 export const TableRowDetailDrawer: React.FC<TableRowDetailDrawerProps> = React.memo(
   ({ open, tableName, rowIndex, totalRows, row, onClose, onCopy }) => {
     const formattedHtml = useMemo(() => (row ? formatJsonHtml(row) : ''), [row]);
+    const { showContextMenu } = useContextMenu();
+    const { showToast } = useToastActions();
 
     return (
       <Drawer
@@ -94,6 +99,30 @@ export const TableRowDetailDrawer: React.FC<TableRowDetailDrawerProps> = React.m
           <pre
             className="v4-code"
             style={{ margin: 0, maxHeight: 'calc(100vh - 110px)' }}
+            onContextMenu={(e) => {
+              const sel = window.getSelection()?.toString().trim() ?? '';
+              showContextMenu(e, [
+                { type: 'header', label: `${tableName} · 第 ${rowIndex + 1} 行 JSON` },
+                sel
+                  ? {
+                      key: 'copy-sel',
+                      label: '复制选中文本',
+                      icon: <Copy size={13} />,
+                      shortcut: modShortcut('C'),
+                      onClick: () =>
+                        void copyTextToClipboard(sel)
+                          .then(() => showToast('已复制选中文本'))
+                          .catch(() => showToast('复制选中文本失败', true)),
+                    }
+                  : null,
+                {
+                  key: 'copy-all',
+                  label: '复制完整 JSON',
+                  icon: <Code2 size={13} />,
+                  onClick: onCopy,
+                },
+              ]);
+            }}
             dangerouslySetInnerHTML={{ __html: formattedHtml }}
           />
         ) : (

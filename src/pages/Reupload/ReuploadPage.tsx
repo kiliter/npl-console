@@ -15,15 +15,20 @@ import type { ColumnsType } from 'antd/es/table';
 import {
   CheckCircle2,
   CloudUpload,
+  Code2,
+  Copy,
   Eye,
   FileCode2,
   PenTool,
   RefreshCw,
   RotateCcw,
+  Search,
   XCircle,
 } from 'lucide-react';
+import { useContextMenu } from '../../components/ContextMenu';
 import type { ReuploadHistoryEntry } from '../../types/ipc';
 import { formatByteSize } from '../../lib/ipc';
+import { copyTextToClipboard } from '../../lib/platform';
 import { useAppStore } from '../../store/appStore';
 import {
   SignPicReuploadModal,
@@ -39,8 +44,10 @@ export const ReuploadPage: React.FC = () => {
     reuploadPreset,
     clearReuploadPreset,
     refreshReuploadHistory,
+    sendToWorkQuery,
     showToast,
   } = useAppStore();
+  const { showContextMenu } = useContextMenu();
 
   const [modalOpen, setModalOpen] = useState(false);
   const [modalInitial, setModalInitial] = useState<SignPicModalInitialValues | null>(null);
@@ -101,8 +108,8 @@ export const ReuploadPage: React.FC = () => {
 
   const copyText = useCallback(
     (text: string, label: string) => {
-      void navigator.clipboard
-        .writeText(text)
+      if (!text) return;
+      void copyTextToClipboard(text)
         .then(() => showToast(`已复制${label}`))
         .catch(() => showToast(`复制${label}失败`, true));
     },
@@ -366,7 +373,7 @@ export const ReuploadPage: React.FC = () => {
             dataSource={filteredHistory}
             scroll={{ x: 'max-content' }}
             pagination={{
-              pageSize: 15,
+              defaultPageSize: 15,
               showSizeChanger: true,
               pageSizeOptions: [15, 30, 50, 100],
               showTotal: (total) => `共 ${total} 条补传记录`,
@@ -385,6 +392,89 @@ export const ReuploadPage: React.FC = () => {
             }}
             onRow={(record) => ({
               onClick: () => setDrawerEntry(record),
+              onContextMenu: (e) => {
+                showContextMenu(e, [
+                  {
+                    type: 'header',
+                    label: `补传记录 #${record.id} · ${record.success ? '成功' : '失败'}`,
+                  },
+                  {
+                    key: 'view',
+                    label: '查看请求与响应详情',
+                    icon: <Eye size={13} />,
+                    onClick: () => setDrawerEntry(record),
+                  },
+                  {
+                    key: 'retry',
+                    label: '复用参数重新发起补传',
+                    icon: <RotateCcw size={13} />,
+                    onClick: () =>
+                      openNewSignModal({
+                        crmId: record.crmId,
+                        region: record.region,
+                        picSeq: record.picSeq,
+                        custType: record.custType || '3',
+                        signType: record.signType || '1',
+                      }),
+                  },
+                  { type: 'divider' },
+                  record.crmId
+                    ? {
+                        key: 'copy-crm',
+                        label: `复制 crmId (${record.crmId})`,
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(record.crmId, 'crmId'),
+                      }
+                    : null,
+                  record.picSeq
+                    ? {
+                        key: 'copy-seq',
+                        label: `复制 picSeq (${record.picSeq})`,
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(record.picSeq, 'picSeq'),
+                      }
+                    : null,
+                  record.picMD5
+                    ? {
+                        key: 'copy-md5',
+                        label: '复制 32 位 picMD5',
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(record.picMD5, 'picMD5'),
+                      }
+                    : null,
+                  record.requestUrl
+                    ? {
+                        key: 'copy-url',
+                        label: '复制请求 URL',
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(record.requestUrl, '请求 URL'),
+                      }
+                    : null,
+                  record.responseDetail || record.message
+                    ? {
+                        key: 'copy-res',
+                        label: '复制响应详情',
+                        icon: <Code2 size={13} />,
+                        onClick: () => copyText(record.responseDetail || record.message, '响应详情'),
+                      }
+                    : null,
+                  { type: 'divider' },
+                  record.crmId
+                    ? {
+                        key: 'go-work',
+                        label: '在「工单核查」按受理流水查询',
+                        icon: <Search size={13} />,
+                        onClick: () => sendToWorkQuery('sysAccept', record.crmId, true),
+                      }
+                    : null,
+                  {
+                    key: 'refresh',
+                    label: '刷新 SQLite 补传流水',
+                    icon: <RefreshCw size={13} />,
+                    onClick: () => void handleRefresh(),
+                  },
+                ]);
+              },
               style: { cursor: 'pointer' },
             })}
           />
