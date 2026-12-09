@@ -128,24 +128,17 @@ const KEEP_KEYS: &[&str] = &[
 /// 字体、字体文件、图片、表单 XObject、资源字典等内容完全相同即可安全合并。
 fn is_mergeable(value: &PdfValue) -> bool {
     match value {
-        PdfValue::Stream(stm) => {
-            if let Some(t) = stm.dict.get("Type").and_then(PdfValue::as_name) {
-                if KEEP_TYPES.contains(&t) {
-                    return false;
-                }
-            }
-            true
-        }
+        PdfValue::Stream(stm) => !stm
+            .dict
+            .get("Type")
+            .and_then(PdfValue::as_name)
+            .is_some_and(|t| KEEP_TYPES.contains(&t)),
         PdfValue::Dict(dict) => {
-            if let Some(t) = dict.get("Type").and_then(PdfValue::as_name) {
-                if KEEP_TYPES.contains(&t) {
-                    return false;
-                }
-            }
-            if dict.keys().any(|k| KEEP_KEYS.contains(&k.as_str())) {
-                return false;
-            }
-            true
+            !dict
+                .get("Type")
+                .and_then(PdfValue::as_name)
+                .is_some_and(|t| KEEP_TYPES.contains(&t))
+                && !dict.keys().any(|k| KEEP_KEYS.contains(&k.as_str()))
         }
         PdfValue::Array(_) => true,
         _ => false,

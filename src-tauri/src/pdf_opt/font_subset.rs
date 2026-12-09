@@ -47,12 +47,10 @@ fn put_u32(b: &mut [u8], o: usize, v: u32) {
 
 fn table_checksum(data: &[u8]) -> u32 {
     let mut sum = 0u32;
-    let mut chunks = data.chunks_exact(4);
-    for chunk in &mut chunks {
-        let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        sum = sum.wrapping_add(word);
+    let (chunks, rem) = data.as_chunks::<4>();
+    for chunk in chunks {
+        sum = sum.wrapping_add(u32::from_be_bytes(*chunk));
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut last = [0u8; 4];
         last[..rem.len()].copy_from_slice(rem);

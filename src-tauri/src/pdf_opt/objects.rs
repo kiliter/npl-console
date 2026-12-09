@@ -337,8 +337,8 @@ impl<'a> Lexer<'a> {
             digits.push(0);
         }
         let mut bytes = Vec::with_capacity(digits.len() / 2);
-        for chunk in digits.chunks_exact(2) {
-            bytes.push((chunk[0] << 4) | chunk[1]);
+        for &[hi, lo] in digits.as_chunks::<2>().0 {
+            bytes.push((hi << 4) | lo);
         }
         PdfValue::Str { bytes, hex: true }
     }
