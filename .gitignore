@@ -12,6 +12,7 @@ Thumbs.db
 *.log
 *.swp
 .idea/
+.openidea/
 *.iml
 .vscode/
 

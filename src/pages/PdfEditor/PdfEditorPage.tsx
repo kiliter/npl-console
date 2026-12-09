@@ -5,8 +5,9 @@ import {
   type PdfDetectedImage,
 } from '../../lib/pdfEngine';
 import {
+  computeFitPageScale,
   PdfImageInspectModal,
-  useContainerWidth,
+  useContainerSize,
   type PdfThumbnailRailHandle,
 } from '../../components/Pdf';
 import { copyTextToClipboard } from '../../lib/platform';
@@ -88,13 +89,46 @@ export const PdfEditorPage: React.FC = () => {
     showToast,
   });
 
-  // 自适应列宽：扣除左右 padding(28px) + 滚动条/边框余量(8px) = 36px，确保默认 100% 整页完整显示、0 截断
-  const oldInnerWidth = useContainerWidth(oldColBodyRef, 36, docs.oldDoc?.docToken);
-  const newInnerWidth = useContainerWidth(newColBodyRef, 36, docs.workingTargetToken);
-  const sharedFitWidth = useMemo(() => {
-    if (oldInnerWidth > 0 && newInnerWidth > 0) return Math.min(oldInnerWidth, newInnerWidth);
-    return oldInnerWidth || newInnerWidth;
-  }, [oldInnerWidth, newInnerWidth]);
+  // 双栏统一 Fit-Page 整页适配：扣除左右 padding/滚动条余量(36px)与每页标头+上下留白(76px)，确保默认 100% 完整展示整页
+  const oldSize = useContainerSize(oldColBodyRef, 36, 76, docs.oldDoc?.docToken);
+  const newSize = useContainerSize(newColBodyRef, 36, 76, docs.workingTargetToken);
+  const sharedInnerWidth =
+    oldSize.width > 0 && newSize.width > 0
+      ? Math.min(oldSize.width, newSize.width)
+      : oldSize.width || newSize.width;
+  const sharedInnerHeight =
+    oldSize.height > 0 && newSize.height > 0
+      ? Math.min(oldSize.height, newSize.height)
+      : oldSize.height || newSize.height;
+  const sharedPageSizePt = useMemo(() => {
+    let maxW = 0;
+    let maxH = 0;
+    const scan = (pages?: ReadonlyArray<{ widthPt: number; heightPt: number }>) => {
+      if (!pages) return;
+      for (const p of pages) {
+        if (p.widthPt > maxW) maxW = p.widthPt;
+        if (p.heightPt > maxH) maxH = p.heightPt;
+      }
+    };
+    scan(docs.oldDoc?.analyzedPages);
+    scan(docs.workingTargetPages);
+    return {
+      width: maxW > 0 ? maxW : 595,
+      height: maxH > 0 ? maxH : 842,
+    };
+  }, [docs.oldDoc?.analyzedPages, docs.workingTargetPages]);
+  const sharedFitScale = useMemo(
+    () =>
+      computeFitPageScale(
+        sharedInnerWidth,
+        sharedInnerHeight,
+        sharedPageSizePt.width,
+        sharedPageSizePt.height,
+        0.3,
+        1.6,
+      ),
+    [sharedInnerWidth, sharedInnerHeight, sharedPageSizePt.width, sharedPageSizePt.height],
+  );
 
   const exportUpload = useEditorExportUpload({
     newDoc: docs.newDoc,
@@ -250,7 +284,7 @@ export const PdfEditorPage: React.FC = () => {
   }, [
     dragAndKeys.displayedOverlays,
     zoomPercent,
-    sharedFitWidth,
+    sharedFitScale,
     docs.oldDoc,
     docs.workingTargetPages,
   ]);
@@ -301,7 +335,7 @@ export const PdfEditorPage: React.FC = () => {
           oldDoc={docs.oldDoc}
           oldPage={oldPage}
           zoomPercent={zoomPercent}
-          fitInnerWidth={sharedFitWidth}
+          sharedFitScale={sharedFitScale}
           manualCropMode={ops.manualCropMode}
           extracting={ops.extracting}
           assets={ops.assets}
@@ -354,7 +388,7 @@ export const PdfEditorPage: React.FC = () => {
           workingTargetToken={docs.workingTargetToken}
           newPage={newPage}
           zoomPercent={zoomPercent}
-          fitInnerWidth={sharedFitWidth}
+          sharedFitScale={sharedFitScale}
           isDirty={isDirty}
           displayedOverlays={dragAndKeys.displayedOverlays}
           erasedRegions={history.present.erasedRegions}
@@ -409,6 +443,10 @@ export const PdfEditorPage: React.FC = () => {
         uploadPhrase={exportUpload.uploadPhrase}
         uploadingObs={exportUpload.uploadingObs}
         uploadError={exportUpload.uploadError}
+        preparingUpload={exportUpload.preparingUpload}
+        optimizeInfo={exportUpload.optimizeInfo}
+        prepareError={exportUpload.prepareError}
+        onRetryPrepare={exportUpload.retryPrepareUpload}
         onChangeBucket={exportUpload.setUploadBucket}
         onChangeObject={exportUpload.setUploadObject}
         onChangeExt8={exportUpload.setUploadExt8}

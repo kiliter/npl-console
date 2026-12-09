@@ -27,6 +27,11 @@ const BatchRepairPage = lazy(() =>
 const ReuploadPage = lazy(() =>
   import('./pages/Reupload/ReuploadPage').then((m) => ({ default: m.ReuploadPage })),
 );
+const BatchCertPhotoPage = lazy(() =>
+  import('./pages/BatchCertPhoto/BatchCertPhotoPage').then((m) => ({
+    default: m.BatchCertPhotoPage,
+  })),
+);
 
 interface AppErrorBoundaryProps {
   scopeName: string;
@@ -123,6 +128,7 @@ const NAV_LABELS: Record<NavId, string> = {
   editor: '单据图片修复模块',
   batch: '批量修复工作台',
   reupload: '业务补传中心',
+  certBatch: '批量修复证件照工作台',
 };
 
 const WorkspaceRouter: React.FC = () => {
@@ -172,6 +178,7 @@ const WorkspaceRouter: React.FC = () => {
       {slot('editor', <PdfEditorPage />, true)}
       {slot('batch', <BatchRepairPage />, true)}
       {slot('reupload', <ReuploadPage />, true)}
+      {slot('certBatch', <BatchCertPhotoPage />, true)}
     </>
   );
 };

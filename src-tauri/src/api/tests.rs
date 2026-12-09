@@ -102,6 +102,20 @@ fn table_query_body_matches_dart_contracts() {
     assert_eq!(ep, ENDPOINT_WOPIC_QUERY);
     assert_eq!(body, json!({ "picSeq": "ACC100", "opMonth": "202609" }));
 
+    // 兼容工单原始无横杠 opMonth (YYYYMM) 直接按 picSeq 查询附加图片
+    let (ep_compact, body_compact) = build_table_query_endpoint_and_body(&TableQueryRequest {
+        table: "wopicinfo".to_string(),
+        case_no: None,
+        sys_accept: None,
+        pic_seq: Some("20261122001".to_string()),
+        op_month: Some("202611".to_string()),
+        inter_url: None,
+        ret_code: None,
+    })
+    .unwrap();
+    assert_eq!(ep_compact, ENDPOINT_WOPIC_QUERY);
+    assert_eq!(body_compact, json!({ "picSeq": "20261122001", "opMonth": "202611" }));
+
     assert!(build_table_query_endpoint_and_body(&TableQueryRequest {
         table: "interResult".to_string(),
         case_no: None,

@@ -231,11 +231,37 @@ impl Database {
                     summary TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS cert_batch_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    env_name TEXT NOT NULL,
+                    folder_path TEXT NOT NULL DEFAULT '',
+                    only_abnormal INTEGER NOT NULL DEFAULT 1,
+                    total_orders INTEGER NOT NULL,
+                    repaired_count INTEGER NOT NULL,
+                    uploaded_count INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cert_batch_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    run_id INTEGER NOT NULL REFERENCES cert_batch_runs(id) ON DELETE CASCADE,
+                    sort_order INTEGER NOT NULL,
+                    order_no TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    case_no TEXT NOT NULL DEFAULT '',
+                    pdf_object TEXT NOT NULL DEFAULT '',
+                    pic_seq TEXT NOT NULL DEFAULT '',
+                    pic_object TEXT NOT NULL DEFAULT '',
+                    audit_status TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_environments_sort ON environments(sort_order);
                 CREATE INDEX IF NOT EXISTS idx_query_history_created ON query_history(created_at DESC, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_query_history_lookup
                     ON query_history(field, value, start_month, end_month, range_mode);
                 CREATE INDEX IF NOT EXISTS idx_batch_items_run ON batch_items(run_id, sort_order);
+                CREATE INDEX IF NOT EXISTS idx_cert_batch_items_run ON cert_batch_items(run_id, sort_order);
                 DROP INDEX IF EXISTS idx_query_history_id;
                 DROP INDEX IF EXISTS idx_api_logs_id;
                 DROP INDEX IF EXISTS idx_reupload_history_id;

@@ -4,12 +4,10 @@ import {
   Button,
   Card,
   Checkbox,
-  Input,
   Modal,
   Progress,
   Space,
   Steps,
-  Table,
   Tag,
   Tooltip,
   Typography,
@@ -20,7 +18,6 @@ import {
   CheckCircle2,
   CloudUpload,
   Loader2,
-  ShieldAlert,
   Square,
   XCircle,
 } from 'lucide-react';
@@ -30,13 +27,18 @@ import {
   extractErrorMessage,
   formatByteSize,
   isTauriRuntime,
+  PDF_UPLOAD_FILE_LIMIT,
+  PDF_UPLOAD_LIMIT_BYTES,
   saveBatchRun,
   uploadObsFile,
 } from '../../lib/ipc';
 import { sanitizeFileName } from '../../lib/platform';
 import { bytesToBase64, computeSha256Hex } from '../../lib/pdfEngine';
 import type { EnvRiskLevel } from '../../store/appStore';
-import type { BatchOrderItem, UploadProgressItem } from './batchHelpers';
+import { AntiPastePhraseInput, ObsModalTitleBadge } from '../../components/Modals/ObsWriteGuard';
+import { PdfOptimizeBadges } from '../../components/Pdf';
+import { AppDataTable } from '../../components/Table/AppDataTable';
+import { getPrimaryHistoryCaseNo, type BatchOrderItem, type UploadProgressItem } from './batchHelpers';
 
 interface BatchUploadModalProps {
   open: boolean;
@@ -51,11 +53,24 @@ interface BatchUploadModalProps {
 }
 
 const STEP1_COLUMNS: ColumnsType<BatchOrderItem> = [
-  { title: '订单号', dataIndex: 'orderNo', key: 'orderNo', width: 165, render: (v: string) => <span className="mono" style={{ fontWeight: 700 }}>{v}</span> },
-  { title: 'bucketName', key: 'bucketName', width: 126, render: (_, r) => <Tag className="mono">{r.target?.bucketName}</Tag> },
+  { title: '订单号', dataIndex: 'orderNo', key: 'orderNo', width: 158, render: (v: string) => <span className="mono" style={{ fontWeight: 700 }}>{v}</span> },
+  { title: 'bucketName', key: 'bucketName', width: 112, render: (_, r) => <Tag className="mono">{r.target?.bucketName}</Tag> },
   { title: 'objectName', key: 'objectName', ellipsis: true, render: (_, r) => <span className="mono">{r.target?.objectName}</span> },
-  { title: 'ext8', key: 'ext8', width: 68, render: (_, r) => <span className="mono">{r.target?.ext8}</span> },
-  { title: '修复件大小', key: 'size', width: 96, align: 'right', render: (_, r) => <span className="mono">{formatByteSize(r.repairedBytes?.length ?? 0)}</span> },
+  { title: 'ext8', key: 'ext8', width: 58, render: (_, r) => <span className="mono">{r.target?.ext8}</span> },
+  {
+    title: '体积与压缩档位',
+    key: 'size',
+    width: 228,
+    render: (_, r) => (
+      <Space size={4} wrap>
+        <PdfOptimizeBadges
+          compactCell
+          optimizeInfo={r.optimizeInfo}
+          byteSize={r.repairedBytes?.length ?? r.optimizeInfo?.afterSize ?? 0}
+        />
+      </Space>
+    ),
+  },
 ];
 
 const STEP2_COLUMNS: ColumnsType<UploadProgressItem> = [
@@ -162,6 +177,15 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
       return { done, failed, percent: Math.round(((done + failed) / total) * 100) };
     }, [uploadItems]);
 
+    const oversizePickedCount = useMemo(() => {
+      const pickedSet = new Set(pickedUploadOrders);
+      return sessionCandidates.filter((o) => {
+        if (!pickedSet.has(o.orderNo)) return false;
+        if (o.optimizeInfo) return !o.optimizeInfo.fits;
+        return (o.repairedBytes?.length ?? 0) > PDF_UPLOAD_FILE_LIMIT;
+      }).length;
+    }, [pickedUploadOrders, sessionCandidates]);
+
     const handleProceedToBackup = async () => {
       const pickedSet = new Set(pickedUploadOrders);
       const selectedList = sessionCandidates.filter((o) => pickedSet.has(o.orderNo));
@@ -177,6 +201,9 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
       try {
         for (const o of selectedList) {
           const target = o.target!;
+          if (!target.bytes) {
+            throw new Error(`单据 ${target.caseNo} 缺少原件 PDF 字节，无法备份与上传`);
+          }
           const origBase64 = bytesToBase64(target.bytes);
           const backupFileName = sanitizeFileName(
             `${target.caseNo}_orig_${o.orderNo}.pdf`,
@@ -282,7 +309,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
           return {
             orderNo: o.orderNo,
             status: up ? up.status : o.status,
-            oldCaseNo: o.history[0]?.caseNo ?? '',
+            oldCaseNo: getPrimaryHistoryCaseNo(o),
             newCaseNo: o.target?.caseNo ?? '',
             summary: up ? up.message : o.summary,
           };
@@ -300,7 +327,6 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
       showToast(`批量上传结束：成功 ${uploadedCount} / ${working.length} 份`);
     };
 
-    const envTagColor = envLevel === 'prod' ? 'error' : envLevel === 'gray' ? 'warning' : 'success';
     const locked = backingUp || uploading;
 
     return (
@@ -314,13 +340,11 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
         keyboard={!locked}
         onCancel={() => !locked && onClose()}
         title={
-          <Space size={9}>
-            <div className="tc-ico" style={{ width: 28, height: 28, borderRadius: 7, background: 'var(--danger-solid)' }}>
-              <ShieldAlert size={14} />
-            </div>
-            <span style={{ fontWeight: 800, fontSize: 14.5 }}>批量修复件覆盖上传 · 3 阶段安全确认</span>
-            <Tag color={envTagColor}>{envName}</Tag>
-          </Space>
+          <ObsModalTitleBadge
+            title="批量修复件覆盖上传 · 3 阶段安全确认"
+            envName={envName}
+            envLevel={envLevel}
+          />
         }
         footer={
           uploadStep === 1 ? (
@@ -366,13 +390,21 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
           {uploadStep === 1 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <Alert type="info" showIcon title="阶段 1 / 3：选择待上传修复件并核对 OBS 目标位置（本步只读，不会写入）" />
-              <Table<BatchOrderItem>
+              {oversizePickedCount > 0 && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  title={`已勾选单据中有 ${oversizePickedCount} 笔压缩后仍超过 ${formatByteSize(PDF_UPLOAD_LIMIT_BYTES)}，上传时可能触发接口 413 限制`}
+                  description="可先取消勾选超限单据，或进入「单据修复」删减冗余高分辨率图片后重新生成。"
+                />
+              )}
+              <AppDataTable<BatchOrderItem>
                 rowKey="orderNo"
-                size="small"
                 columns={STEP1_COLUMNS}
                 dataSource={sessionCandidates}
                 pagination={false}
                 scroll={{ y: 250 }}
+                emptyText="暂无可上传订单"
                 rowSelection={{ selectedRowKeys: pickedUploadOrders, onChange: (keys) => setPickedUploadOrders(keys.map(String)) }}
               />
               <Alert
@@ -386,7 +418,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
           {uploadStep === 2 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <Alert type="success" showIcon title={`阶段 2 / 3：已完成 ${uploadItems.length} 份线上原件本地备份`} description="所有待覆盖单据的线上原始 PDF 均已备份到本机目录并校验 SHA-256。" />
-              <Table<UploadProgressItem> rowKey="orderNo" size="small" columns={STEP2_COLUMNS} dataSource={uploadItems} pagination={false} scroll={{ y: 230 }} />
+              <AppDataTable<UploadProgressItem> rowKey="orderNo" columns={STEP2_COLUMNS} dataSource={uploadItems} pagination={false} scroll={{ y: 230 }} />
               <Alert
                 type="info"
                 showIcon
@@ -400,20 +432,12 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
               <Alert type="error" showIcon title={`即将覆盖「${envName}」OBS 中的 ${uploadItems.length} 个对象，覆盖后不可撤销`} description="将按顺序逐个调用 POST /test/look 上传，完成后自动保存批次记录至本地 SQLite。" />
               {!uploading && !uploadFinished && (
                 <Card size="small" className="v4-card">
-                  <Space orientation="vertical" size={6} style={{ width: '100%' }}>
-                    <span style={{ fontWeight: 700, fontSize: 12.5 }}>
-                      请手动输入确认口令 <Tag color="error" className="mono" style={{ fontSize: 12.5 }}>上传生产</Tag>（禁止粘贴）
-                    </span>
-                    <Input
-                      className="mono"
-                      data-disable-paste="true"
-                      style={{ maxWidth: 280 }}
-                      value={confirmPhrase}
-                      onChange={(e) => setConfirmPhrase(e.target.value)}
-                      onPaste={(e) => { e.preventDefault(); showToast('安全策略禁止粘贴口令，请手动键入「上传生产」', true); }}
-                      placeholder="请手动键入：上传生产"
-                    />
-                  </Space>
+                  <AntiPastePhraseInput
+                    expectedPhrase="上传生产"
+                    value={confirmPhrase}
+                    onChange={setConfirmPhrase}
+                    onPasteBlocked={() => showToast('安全策略禁止粘贴口令，请手动键入「上传生产」', true)}
+                  />
                 </Card>
               )}
               {(uploading || uploadFinished) && (
@@ -429,7 +453,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
                   <Progress percent={uploadProgressStats.percent} status={uploading ? 'active' : uploadProgressStats.failed > 0 ? 'exception' : 'success'} />
                 </Card>
               )}
-              <Table<UploadProgressItem> rowKey="orderNo" size="small" columns={STEP3_COLUMNS} dataSource={uploadItems} pagination={false} scroll={{ y: 230 }} />
+              <AppDataTable<UploadProgressItem> rowKey="orderNo" columns={STEP3_COLUMNS} dataSource={uploadItems} pagination={false} scroll={{ y: 230 }} />
             </div>
           )}
 

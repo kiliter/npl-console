@@ -1,5 +1,5 @@
 import React, { useCallback } from 'react';
-import { Badge, Tag, Tooltip } from 'antd';
+import { Badge, Tooltip } from 'antd';
 import {
   AlertCircle,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   Copy,
   FileText,
   Globe,
+  IdCard,
   PanelLeftClose,
   PanelLeftOpen,
   PenTool,
@@ -40,6 +41,7 @@ const NAV_META: Record<NavId, { title: string; subtitle: string }> = {
   editor: { title: '单据图片修复', subtitle: '新老单据双栏比对 · 实时流光连线' },
   batch: { title: '批量修复工作台', subtitle: '订单号批量诊断 · 三级安全覆盖上传' },
   reupload: { title: '业务补传中心', subtitle: '两步 JSON 审验推送 · 实时响应审计' },
+  certBatch: { title: '批量修复证件照', subtitle: '目录 JPG 自动匹配 · 方框异常稽核与双目标安全覆盖' },
 };
 
 const InspectorRailButton: React.FC<{ railCollapsed: boolean }> = React.memo(({ railCollapsed }) => {
@@ -123,6 +125,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     envLevel,
     keyStatus,
     batchRuns,
+    certBatchRuns,
     reuploadHistory,
     repairDirty,
     openSettings,
@@ -307,15 +310,13 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                     <CloudUpload size={16} />,
                     reuploadHistory.length > 0 ? (
                       <span className="nav-pill">{reuploadHistory.length}</span>
-                    ) : (
-                      <Tag
-                        color="red"
-                        className="nav-pill"
-                        style={{ marginInlineEnd: 0, lineHeight: '16px', fontSize: 10, padding: '0 6px', borderRadius: 999 }}
-                      >
-                        NEW
-                      </Tag>
-                    )
+                    ) : null
+                  )}
+                  {navBtn(
+                    'certBatch',
+                    '批量修复证件照',
+                    <IdCard size={16} />,
+                    certBatchRuns.length > 0 ? <span className="nav-pill">{certBatchRuns.length}</span> : null
                   )}
                 </div>
               </div>

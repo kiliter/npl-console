@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from 'antd';
-import { CloudUpload, Code2, FileText, Image as ImageIcon, PenLine, Search, Upload } from 'lucide-react';
+import {
+  CloudUpload,
+  Code2,
+  FileText,
+  Image as ImageIcon,
+  ImagePlus,
+  PenLine,
+  Search,
+  Upload,
+} from 'lucide-react';
 import { useAppStore } from '../../store/appStore';
 import { deleteQueryHistory, extractErrorMessage, queryWorks } from '../../lib/ipc';
 import { copyTextToClipboard } from '../../lib/platform';
@@ -17,7 +26,7 @@ import {
 } from './WorkOrderSidebar';
 import { WorkOrderDetailTab } from './WorkOrderDetailTab';
 
-type WorkSubTab = 'details' | 'pdf' | 'message' | 'sign' | 'picture';
+type WorkSubTab = 'details' | 'pdf' | 'message' | 'sign' | 'picture' | 'extraPicture';
 
 const SUB_TABS: Array<{ id: WorkSubTab; label: string; icon: React.ReactNode }> = [
   { id: 'details', label: '单据信息', icon: <FileText size={14} /> },
@@ -25,6 +34,7 @@ const SUB_TABS: Array<{ id: WorkSubTab; label: string; icon: React.ReactNode }> 
   { id: 'message', label: '报文信息', icon: <Code2 size={14} /> },
   { id: 'sign', label: '签字信息', icon: <PenLine size={14} /> },
   { id: 'picture', label: '图片信息', icon: <ImageIcon size={14} /> },
+  { id: 'extraPicture', label: '附加图片信息', icon: <ImagePlus size={14} /> },
 ];
 
 export const WorkQueryPage: React.FC = () => {
@@ -59,6 +69,17 @@ export const WorkQueryPage: React.FC = () => {
 
   const querySeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const casePicturesCacheRef = useRef<Map<string, JsonRecord[]>>(new Map());
+
+  const getCachedCasePictures = useCallback(
+    (targetCaseNo: string) => casePicturesCacheRef.current.get(targetCaseNo),
+    []
+  );
+
+  const handleCacheCasePictures = useCallback((targetCaseNo: string, rows: JsonRecord[]) => {
+    if (!targetCaseNo) return;
+    casePicturesCacheRef.current.set(targetCaseNo, rows);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -111,6 +132,7 @@ export const WorkQueryPage: React.FC = () => {
         if (!mountedRef.current || seq !== querySeqRef.current) return;
         void refreshLogs();
         void refreshQueryHistory();
+        casePicturesCacheRef.current.clear();
         setWorks(res.works);
         setFailures(res.failures);
         setPickedCases([]);
@@ -401,12 +423,24 @@ export const WorkQueryPage: React.FC = () => {
           <div className="sec-fill">
             <WorkGalleryPanel key={`sign-${activeCaseNo}`} work={activeWork} category="sign" />
           </div>
-        ) : (
+        ) : subTab === 'picture' ? (
           <div className="sec-fill">
             <WorkGalleryPanel
               key={`picture-${activeCaseNo}`}
               work={activeWork}
               category="picture"
+              getCachedCasePictures={getCachedCasePictures}
+              onCacheCasePictures={handleCacheCasePictures}
+            />
+          </div>
+        ) : (
+          <div className="sec-fill">
+            <WorkGalleryPanel
+              key={`extra-picture-${activeCaseNo}`}
+              work={activeWork}
+              category="extraPicture"
+              getCachedCasePictures={getCachedCasePictures}
+              onCacheCasePictures={handleCacheCasePictures}
             />
           </div>
         )}

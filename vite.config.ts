@@ -9,13 +9,15 @@ const host = process.env.TAURI_DEV_HOST;
 const rootDir = fileURLToPath(new URL('.', import.meta.url));
 
 /**
- * 将 `node_modules/pdfjs-dist` 中的 CJK CMap 与标准字体映射至 `/pdfjs/cmaps/` 与
- * `/pdfjs/standard_fonts/`（dev 实时服务、build 自动拷贝到 `dist/pdfjs/`），
- * 既避免大体积静态字体入库 Git，又确保离线渲染中文 CID 字体单据不缺字。
+ * 将 `node_modules/pdfjs-dist` 中的 CJK CMap、标准字体、WASM 解码器与 ICC 色彩配置文件
+ * 映射至 `/pdfjs/{cmaps,standard_fonts,wasm,iccs}/`（dev 实时服务、build 自动拷贝到 `dist/pdfjs/`），
+ * 既避免大体积静态资产入库 Git，又确保离线渲染中文 CID 字体与 JPEG 2000（JPXDecode）/ JBIG2 图片不缺字、不白图。
  */
 function pdfjsStaticAssetsPlugin(): Plugin {
   const cmapsSrc = path.resolve(rootDir, 'node_modules/pdfjs-dist/cmaps');
   const fontsSrc = path.resolve(rootDir, 'node_modules/pdfjs-dist/standard_fonts');
+  const wasmSrc = path.resolve(rootDir, 'node_modules/pdfjs-dist/wasm');
+  const iccsSrc = path.resolve(rootDir, 'node_modules/pdfjs-dist/iccs');
   let resolvedOutDir = path.resolve(rootDir, 'dist');
 
   const serveFromDir = (baseDir: string, relPath: string) => {
@@ -47,6 +49,10 @@ function pdfjsStaticAssetsPlugin(): Plugin {
           filePath = serveFromDir(cmapsSrc, url.slice('/pdfjs/cmaps/'.length));
         } else if (url.startsWith('/pdfjs/standard_fonts/')) {
           filePath = serveFromDir(fontsSrc, url.slice('/pdfjs/standard_fonts/'.length));
+        } else if (url.startsWith('/pdfjs/wasm/')) {
+          filePath = serveFromDir(wasmSrc, url.slice('/pdfjs/wasm/'.length));
+        } else if (url.startsWith('/pdfjs/iccs/')) {
+          filePath = serveFromDir(iccsSrc, url.slice('/pdfjs/iccs/'.length));
         }
         if (!filePath) {
           next();
@@ -56,7 +62,15 @@ function pdfjsStaticAssetsPlugin(): Plugin {
           res.setHeader('Content-Type', 'font/ttf');
         } else if (filePath.endsWith('.otf')) {
           res.setHeader('Content-Type', 'font/otf');
-        } else if (filePath.endsWith('.pfb') || filePath.endsWith('.bcmap')) {
+        } else if (filePath.endsWith('.wasm')) {
+          res.setHeader('Content-Type', 'application/wasm');
+        } else if (filePath.endsWith('.js') || filePath.endsWith('.mjs')) {
+          res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        } else if (
+          filePath.endsWith('.pfb') ||
+          filePath.endsWith('.bcmap') ||
+          filePath.endsWith('.icc')
+        ) {
           res.setHeader('Content-Type', 'application/octet-stream');
         }
         res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -75,6 +89,14 @@ function pdfjsStaticAssetsPlugin(): Plugin {
           recursive: true,
           force: true,
         });
+      }
+      if (fs.existsSync(wasmSrc)) {
+        fs.mkdirSync(targetRoot, { recursive: true });
+        fs.cpSync(wasmSrc, path.join(targetRoot, 'wasm'), { recursive: true, force: true });
+      }
+      if (fs.existsSync(iccsSrc)) {
+        fs.mkdirSync(targetRoot, { recursive: true });
+        fs.cpSync(iccsSrc, path.join(targetRoot, 'iccs'), { recursive: true, force: true });
       }
     },
   };

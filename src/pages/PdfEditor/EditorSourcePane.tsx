@@ -12,7 +12,6 @@ import { useContextMenu } from '../../components/ContextMenu';
 import type { CropRectNormalized, PdfDetectedImage } from '../../lib/pdfEngine';
 import {
   PdfThumbnailRail,
-  computeFitWidthScale,
   type PdfThumbnailRailHandle,
 } from '../../components/Pdf';
 import { clamp } from './editorHelpers';
@@ -25,7 +24,7 @@ export interface EditorSourcePaneProps {
   oldDoc: LoadedPdfDoc | null;
   oldPage: number; // 1-based
   zoomPercent: number;
-  fitInnerWidth: number;
+  sharedFitScale: number;
   manualCropMode: boolean;
   extracting: boolean;
   assets: SharedMaterial[];
@@ -60,7 +59,7 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     oldDoc,
     oldPage,
     zoomPercent,
-    fitInnerWidth,
+    sharedFitScale,
     manualCropMode,
     extracting,
     assets,
@@ -231,6 +230,7 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     }, [cropDraft, handlePointerUp]);
 
     const scale = zoomPercent / 100;
+    const pageZoomScale = sharedFitScale * scale;
     const totalPages = oldDoc?.analyzedPages.length ?? 0;
 
     return (
@@ -402,43 +402,39 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
           style={{ gap: 14, padding: 14, paddingBottom: 32, alignItems: 'flex-start' }}
         >
           {oldDoc ? (
-            oldDoc.analyzedPages.map((page) => {
-              const pageZoomScale =
-                computeFitWidthScale(fitInnerWidth, page.widthPt, 0.35, 1.8) * scale;
-              return (
-                <EditorSourcePageItem
-                  key={`${oldDoc.docToken}-${page.pageIndex}`}
-                  pdfBytes={oldDoc.bytes}
-                  docToken={oldDoc.docToken}
-                  page={page}
-                  totalPages={totalPages}
-                  activePage={oldPage}
-                  zoomScale={pageZoomScale}
-                  isPadded={paddedSet.has(page.pageIndex)}
-                  manualCropMode={manualCropMode}
-                  extracting={extracting}
-                  pageAnchors={anchorsByPage.get(page.pageIndex) ?? EMPTY_ANCHORS}
-                  activeAssetId={activeAssetId}
-                  selectedIndexMap={selectedIndexMap}
-                  selectedCount={selectedSourceImgs.length}
-                  pageDraft={cropDraft && cropDraft.pageIndex === page.pageIndex ? cropDraft : null}
-                  scrollRootRef={oldColBodyRef}
-                  setWrapperRef={setWrapperRef}
-                  setPaperRef={setPaperRef}
-                  onPointerDown={handlePointerDown}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
-                  onClickSourceImage={onClickSourceImage}
-                  onClearSelection={onClearSelection}
-                  onExtractSingleImage={onExtractSingleImage}
-                  onInspectSourceImage={onInspectSourceImage}
-                  onCopySourceImageBase64={onCopySourceImageBase64}
-                  onSelectActiveAsset={onSelectActiveAsset}
-                  onToggleManualCrop={onToggleManualCrop}
-                  onPageRendered={onPageRendered}
-                />
-              );
-            })
+            oldDoc.analyzedPages.map((page) => (
+              <EditorSourcePageItem
+                key={`${oldDoc.docToken}-${page.pageIndex}`}
+                pdfBytes={oldDoc.bytes}
+                docToken={oldDoc.docToken}
+                page={page}
+                totalPages={totalPages}
+                activePage={oldPage}
+                zoomScale={pageZoomScale}
+                isPadded={paddedSet.has(page.pageIndex)}
+                manualCropMode={manualCropMode}
+                extracting={extracting}
+                pageAnchors={anchorsByPage.get(page.pageIndex) ?? EMPTY_ANCHORS}
+                activeAssetId={activeAssetId}
+                selectedIndexMap={selectedIndexMap}
+                selectedCount={selectedSourceImgs.length}
+                pageDraft={cropDraft && cropDraft.pageIndex === page.pageIndex ? cropDraft : null}
+                scrollRootRef={oldColBodyRef}
+                setWrapperRef={setWrapperRef}
+                setPaperRef={setPaperRef}
+                onPointerDown={handlePointerDown}
+                onPointerMove={handlePointerMove}
+                onPointerUp={handlePointerUp}
+                onClickSourceImage={onClickSourceImage}
+                onClearSelection={onClearSelection}
+                onExtractSingleImage={onExtractSingleImage}
+                onInspectSourceImage={onInspectSourceImage}
+                onCopySourceImageBase64={onCopySourceImageBase64}
+                onSelectActiveAsset={onSelectActiveAsset}
+                onToggleManualCrop={onToggleManualCrop}
+                onPageRendered={onPageRendered}
+              />
+            ))
           ) : (
           <Card
             className="v4-card"

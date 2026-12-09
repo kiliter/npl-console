@@ -55,7 +55,7 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
     registerItemEl,
   }) => {
     const itemRef = useRef<HTMLButtonElement | null>(null);
-    const [visible, setVisible] = useState<boolean>(page.pageIndex < 6);
+    const [visible, setVisible] = useState<boolean>(false);
     const [thumbUrl, setThumbUrl] = useState<string>('');
     const loadedKeyRef = useRef<string>('');
     const docIdRef = useRef<string>(`${bytesFp}|${docToken ?? ''}`);
@@ -66,7 +66,7 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
         docIdRef.current = nextDocId;
         loadedKeyRef.current = '';
         setThumbUrl('');
-        setVisible(page.pageIndex < 6);
+        setVisible(false);
       }
     }, [bytesFp, docToken, page.pageIndex]);
 
@@ -85,7 +85,7 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
         },
         {
           root: scrollRootRef.current,
-          rootMargin: isHorizontal ? '0px 200px' : '200px 0px',
+          rootMargin: isHorizontal ? '0px 80px' : '80px 0px',
           threshold: 0.01,
         },
       );
@@ -140,13 +140,6 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
       : isHighlighted
         ? '#f59e0b'
         : 'var(--line)';
-    const cardShadow = isActive
-      ? isHighlighted
-        ? '0 0 0 2px rgba(245, 158, 11, 0.35), 0 2px 8px rgba(37, 99, 235, 0.16)'
-        : '0 2px 8px rgba(37, 99, 235, 0.14)'
-      : isHighlighted
-        ? '0 1px 6px rgba(245, 158, 11, 0.2)'
-        : 'none';
 
     return (
       <button
@@ -168,8 +161,7 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
           textAlign: 'left',
           background: cardBg,
           border: `1.5px solid ${cardBorder}`,
-          boxShadow: cardShadow,
-          transition: 'border-color 0.12s ease, background-color 0.12s ease',
+          contain: 'layout style',
         }}
       >
         <div

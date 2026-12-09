@@ -1,6 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  clampBatchConcurrency,
+  loadSavedBatchConcurrency,
+  saveBatchConcurrency,
+} from '../../components/Batch/BatchConcurrencyControl';
 import type { BatchRunSummary } from '../../types/ipc';
-import { extractErrorMessage, saveBytesWithDialog } from '../../lib/ipc';
+import {
+  extractErrorMessage,
+  formatPdfOptimizeBrief,
+  saveBytesWithDialog,
+} from '../../lib/ipc';
 import { sanitizeFileName } from '../../lib/platform';
 import { bytesToBase64 } from '../../lib/pdfEngine';
 import { useAppStore } from '../../store/appStore';
@@ -8,6 +17,7 @@ import {
   analyzeSingleOrder,
   extractOrderNumbers,
   synthesizeOrderPdf,
+  yieldToMain,
   type BatchOrderItem,
   type OrderStatus,
 } from './batchHelpers';
@@ -30,6 +40,9 @@ export const BatchRepairPage: React.FC = () => {
   } = useAppStore();
 
   const [rawInput, setRawInput] = useState('');
+  const [concurrency, setConcurrency] = useState<number>(() =>
+    loadSavedBatchConcurrency('npl.batchRepair.concurrency', 2),
+  );
   const [sideTab, setSideTab] = useState<'queue' | 'history'>('queue');
   const [orders, setOrders] = useState<BatchOrderItem[]>([]);
   const [selectedOrderNo, setSelectedOrderNo] = useState<string | null>(null);
@@ -104,6 +117,10 @@ export const BatchRepairPage: React.FC = () => {
     [showToast],
   );
 
+  const handleConcurrencyChange = useCallback((next: number) => {
+    setConcurrency(saveBatchConcurrency(next, 'npl.batchRepair.concurrency'));
+  }, []);
+
   const handleNormalizeOrders = useCallback(() => {
     setRawInput(parsedNumbers.join('\n'));
     showToast(`已规范化提取 ${parsedNumbers.length} 个去重订单号`);
@@ -124,12 +141,18 @@ export const BatchRepairPage: React.FC = () => {
     stopAnalyzeRef.current = false;
     setRunning(true);
 
+    const safeConcurrency = clampBatchConcurrency(concurrency, 2);
+    const workerCount = Math.min(safeConcurrency, nums.length);
+
     setOrders(
-      nums.map((orderNo) => ({
+      nums.map((orderNo, idx) => ({
         orderNo,
-        status: 'pending',
-        stageText: '队列中',
-        summary: '等待只读查询近三月工单…',
+        status: idx < workerCount ? 'running' : 'pending',
+        stageText: idx < workerCount ? '查询中…' : '队列中',
+        summary:
+          idx < workerCount
+            ? '正在只读查询近六月工单与 OBS PDF…'
+            : '等待只读查询近六月工单…',
         history: [],
         items: [],
       })),
@@ -137,54 +160,76 @@ export const BatchRepairPage: React.FC = () => {
     setSelectedOrderNo(nums[0]);
 
     let repaired = 0;
-    for (const orderNo of nums) {
-      if (stopAnalyzeRef.current || !mountedRef.current || batchSeq !== analyzeSeqRef.current) break;
-      setOrders((prev) =>
-        prev.map((o) =>
-          o.orderNo === orderNo
-            ? {
-                ...o,
-                status: 'running',
-                stageText: '查询中…',
-                summary: '正在只读查询近三月工单与 OBS PDF…',
-              }
-            : o,
-        ),
-      );
+    let cursor = 0;
 
-      try {
-        const result = await analyzeSingleOrder(orderNo, settings);
-        if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
-        if (result.status === 'repaired') repaired += 1;
-        setOrders((prev) => prev.map((o) => (o.orderNo === orderNo ? result : o)));
-      } catch (err) {
-        if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
-        const msg = extractErrorMessage(err);
+    const runWorker = async () => {
+      while (cursor < nums.length) {
+        if (stopAnalyzeRef.current || !mountedRef.current || batchSeq !== analyzeSeqRef.current) {
+          return;
+        }
+        const idx = cursor++;
+        const orderNo = nums[idx];
+
         setOrders((prev) =>
           prev.map((o) =>
-            o.orderNo === orderNo
+            o.orderNo === orderNo && o.status !== 'running'
               ? {
                   ...o,
-                  status: 'failed',
-                  stageText: '异常',
-                  summary: `分析失败：${msg}`,
-                  error: msg,
+                  status: 'running',
+                  stageText: '查询中…',
+                  summary: '正在只读查询近六月工单与 OBS PDF…',
                 }
               : o,
           ),
         );
+
+        await yieldToMain();
+        if (stopAnalyzeRef.current || !mountedRef.current || batchSeq !== analyzeSeqRef.current) {
+          return;
+        }
+
+        let nextOrderState: BatchOrderItem | null = null;
+        let failedMsg: string | null = null;
+        try {
+          const result = await analyzeSingleOrder(orderNo, settings);
+          if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
+          if (result.status === 'repaired') repaired += 1;
+          nextOrderState = result;
+        } catch (err) {
+          if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
+          failedMsg = extractErrorMessage(err);
+        }
+
+        setOrders((prev) =>
+          prev.map((o) => {
+            if (o.orderNo !== orderNo) return o;
+            if (nextOrderState) return nextOrderState;
+            return {
+              ...o,
+              status: 'failed',
+              stageText: '异常',
+              summary: `分析失败：${failedMsg ?? '未知错误'}`,
+              error: failedMsg ?? '未知错误',
+            };
+          }),
+        );
+
+        await yieldToMain();
       }
-    }
+    };
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
 
     if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
     if (stopAnalyzeRef.current) {
       setOrders((prev) =>
         prev.map((o) =>
-          o.status === 'pending'
+          o.status === 'pending' || o.status === 'running'
             ? {
                 ...o,
+                status: 'pending',
                 stageText: '已停止',
-                summary: '批量诊断已手动停止，可重新点击「近三月只读分析」继续',
+                summary: '批量诊断已手动停止，可重新点击「近六月只读分析」继续',
               }
             : o,
         ),
@@ -197,7 +242,7 @@ export const BatchRepairPage: React.FC = () => {
         ? '已停止批量诊断队列'
         : `批量诊断完成：共 ${nums.length} 笔订单，可修补上传 ${repaired} 笔`,
     );
-  }, [running, rawInput, settings, refreshLogs, showToast]);
+  }, [running, rawInput, concurrency, settings, refreshLogs, showToast]);
 
   const handleStopAnalyze = useCallback(() => {
     stopAnalyzeRef.current = true;
@@ -205,7 +250,7 @@ export const BatchRepairPage: React.FC = () => {
 
   const handleToggleRepairItem = useCallback(
     async (order: BatchOrderItem, itemId: string) => {
-      if (rebuilding || order.status === 'uploaded' || !order.target || order.history.length === 0) return;
+      if (rebuilding || order.status === 'uploaded' || !order.target?.bytes) return;
       const nextItems = order.items.map((it) =>
         it.id === itemId ? { ...it, checked: !it.checked } : it,
       );
@@ -214,26 +259,42 @@ export const BatchRepairPage: React.FC = () => {
       setRebuilding(true);
       try {
         const checkedCount = nextItems.filter((it) => it.fixable && it.checked).length;
-        const synthesized = await synthesizeOrderPdf(order.target, order.history, nextItems);
+        const synthesized = await synthesizeOrderPdf(order.target, nextItems);
         if (!mountedRef.current || rebuildSeqMapRef.current.get(order.orderNo) !== nextSeq) return;
+        const expandedCount = synthesized.expandedPageIndices.length;
         setOrders((prev) =>
           prev.map((o) =>
             o.orderNo === order.orderNo && o.status !== 'uploaded'
               ? {
                   ...o,
-                  items: nextItems,
+                  items: synthesized.items,
                   repairedBytes: checkedCount > 0 ? synthesized.bytes : undefined,
                   repairedPages: checkedCount > 0 ? synthesized.pages : undefined,
+                  expandedPageIndices:
+                    checkedCount > 0 && expandedCount > 0
+                      ? synthesized.expandedPageIndices
+                      : undefined,
+                  optimizeInfo: checkedCount > 0 ? synthesized.optimizeInfo : undefined,
                   status: checkedCount > 0 ? 'repaired' : 'ok',
+                  stageText:
+                    checkedCount > 0
+                      ? expandedCount > 0
+                        ? `已合成(+${expandedCount}页)`
+                        : '已合成修复件'
+                      : '完整',
                   summary:
                     checkedCount > 0
-                      ? `已勾选 ${checkedCount} 项补齐，修复 PDF 已重新合成`
+                      ? `已勾选 ${checkedCount} 项补齐${expandedCount > 0 ? `（自动扩充 ${expandedCount} 页签字页）` : ''}，修复 PDF 已重新合成`
                       : '已取消全部补齐项，当前标记为无需上传',
                 }
               : o,
           ),
         );
-        showToast('已更新补齐勾选并实时重新合成修复 PDF');
+        showToast(
+          checkedCount > 0 && synthesized.optimizeInfo
+            ? `已重新合成修复 PDF（${formatPdfOptimizeBrief(synthesized.optimizeInfo)}）`
+            : '已更新补齐勾选并实时重新合成修复 PDF',
+        );
       } catch (err) {
         if (!mountedRef.current || rebuildSeqMapRef.current.get(order.orderNo) !== nextSeq) return;
         showToast(`重新合成失败：${extractErrorMessage(err)}`, true);
@@ -260,7 +321,13 @@ export const BatchRepairPage: React.FC = () => {
           'application/pdf',
           [{ name: 'PDF 文档', extensions: ['pdf'] }],
         );
-        if (saved) showToast(`已导出修复件：${saved}`);
+        if (saved) {
+          showToast(
+            order.optimizeInfo
+              ? `已导出修复件（${formatPdfOptimizeBrief(order.optimizeInfo)}）：${saved}`
+              : `已导出修复件：${saved}`,
+          );
+        }
       } catch (err) {
         showToast(`导出失败：${extractErrorMessage(err)}`, true);
       }
@@ -300,10 +367,10 @@ export const BatchRepairPage: React.FC = () => {
               status: 'uploaded',
               stageText: '已上传',
               uploadedAt,
-              // 已完成上传的订单释放修复件字节与多余历史单字节，降低长队列常驻内存占用
+              // 已完成上传的订单释放修复件字节与历史单字节（保留元数据），降低长队列常驻内存占用
               repairedBytes: undefined,
               repairedPages: undefined,
-              history: o.history.slice(0, 1),
+              history: o.history.map((h) => ({ ...h, bytes: undefined })),
             }
           : o,
       ),
@@ -315,11 +382,39 @@ export const BatchRepairPage: React.FC = () => {
     void refreshLogs();
   }, [refreshBatchRuns, refreshLogs]);
 
+  // 稳定回调引用，避免批量队列刷新时打破 BatchOrderList / BatchDetailPanel 的 React.memo
+  const handleStartAnalyzeClick = useCallback(() => {
+    void handleStartBatchAnalyze();
+  }, [handleStartBatchAnalyze]);
+
+  const handleToggleRepairItemClick = useCallback(
+    (order: BatchOrderItem, itemId: string) => {
+      void handleToggleRepairItem(order, itemId);
+    },
+    [handleToggleRepairItem],
+  );
+
+  const handleExportSingleRepairedClick = useCallback(
+    (order: BatchOrderItem) => {
+      void handleExportSingleRepaired(order);
+    },
+    [handleExportSingleRepaired],
+  );
+
+  const handleSwitchToHistory = useCallback(() => {
+    handleChangeSideTab('history');
+  }, [handleChangeSideTab]);
+
+  const handleCloseUploadModal = useCallback(() => {
+    setUploadOpen(false);
+  }, []);
+
   return (
     <div className="batch-split">
       <BatchOrderList
         rawInput={rawInput}
         parsedCount={parsedNumbers.length}
+        concurrency={concurrency}
         running={running}
         sideTab={sideTab}
         orders={orders}
@@ -333,14 +428,15 @@ export const BatchRepairPage: React.FC = () => {
         onChangeRawInput={setRawInput}
         onPasteOrders={handlePasteOrders}
         onNormalizeOrders={handleNormalizeOrders}
-        onStartAnalyze={() => void handleStartBatchAnalyze()}
+        onConcurrencyChange={handleConcurrencyChange}
+        onStartAnalyze={handleStartAnalyzeClick}
         onStopAnalyze={handleStopAnalyze}
         onOpenUploadModal={handleOpenUploadModal}
         onChangeSideTab={handleChangeSideTab}
         onChangeStatusFilter={setStatusFilter}
         onSelectOrder={handleSelectOrder}
         onSelectHistoryRun={setSelectedHistoryRun}
-        onExportSingleRepaired={(o) => void handleExportSingleRepaired(o)}
+        onExportSingleRepaired={handleExportSingleRepairedClick}
         onSendToEditor={sendToEditor}
         onSendToWorkQuery={sendToWorkQuery}
         onSendToTableQuery={sendToTableQuery}
@@ -353,10 +449,11 @@ export const BatchRepairPage: React.FC = () => {
         selectedOrder={selectedOrder}
         rebuilding={rebuilding}
         batchRunCount={batchRuns.length}
-        onToggleRepairItem={(o, id) => void handleToggleRepairItem(o, id)}
-        onExportSingleRepaired={(o) => void handleExportSingleRepaired(o)}
+        onToggleRepairItem={handleToggleRepairItemClick}
+        onExportSingleRepaired={handleExportSingleRepairedClick}
         onSendToEditor={sendToEditor}
-        onSwitchToHistory={() => handleChangeSideTab('history')}
+        onSendToWorkQuery={sendToWorkQuery}
+        onSwitchToHistory={handleSwitchToHistory}
         showToast={showToast}
       />
 
@@ -366,7 +463,7 @@ export const BatchRepairPage: React.FC = () => {
         envLevel={envLevel}
         orders={orders}
         uploadableOrders={uploadableOrders}
-        onClose={() => setUploadOpen(false)}
+        onClose={handleCloseUploadModal}
         onMarkOrderUploaded={handleMarkOrderUploaded}
         onAfterUpload={handleAfterUpload}
         showToast={showToast}

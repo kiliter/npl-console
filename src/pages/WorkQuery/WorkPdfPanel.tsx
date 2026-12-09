@@ -22,10 +22,10 @@ import {
   analyzePdfDocument, extractRegionAsPng, type CropRectNormalized, type PdfAnalyzedPage, type PdfDetectedImage,
 } from '../../lib/pdfEngine';
 import {
-  computeFitWidthScale,
+  computeFitPageScale,
   PdfImageInspectModal,
   PdfThumbnailRail,
-  useContainerWidth,
+  useContainerSize,
   type PdfThumbnailRailHandle,
 } from '../../components/Pdf';
 import type { JsonRecord } from '../../types/ipc';
@@ -113,14 +113,30 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
     };
   }, []);
 
-  const wellInnerWidth = useContainerWidth(wellRef, 52, `${docToken}-${thumbRailOpen}`);
-  const maxPageWidthPt = useMemo(
-    () => analyzedPages.reduce((m, p) => Math.max(m, p.widthPt || 595), 595),
+  // Fit-Page 整页适配：扣除左右余量 52px 以及单页标头(~36px)+上下 padding(~50px)=86px，默认 100% 完整展示整页
+  const wellSize = useContainerSize(wellRef, 52, 86, `${docToken}-${thumbRailOpen}`);
+  const maxPageSizePt = useMemo(
+    () =>
+      analyzedPages.reduce(
+        (acc, p) => ({
+          width: Math.max(acc.width, p.widthPt || 595),
+          height: Math.max(acc.height, p.heightPt || 842),
+        }),
+        { width: 595, height: 842 },
+      ),
     [analyzedPages],
   );
   const fitBaseScale = useMemo(
-    () => computeFitWidthScale(wellInnerWidth, maxPageWidthPt, 0.45, 1.35),
-    [wellInnerWidth, maxPageWidthPt],
+    () =>
+      computeFitPageScale(
+        wellSize.width,
+        wellSize.height,
+        maxPageSizePt.width,
+        maxPageSizePt.height,
+        0.3,
+        1.6,
+      ),
+    [wellSize.width, wellSize.height, maxPageSizePt.width, maxPageSizePt.height],
   );
   const scale = fitBaseScale * (zoom / 100);
 
@@ -408,7 +424,7 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
         },
         {
           key: 'zoom-reset',
-          label: `重置适应列宽 (当前 ${zoom}%)`,
+          label: `重置完整一页 (当前 ${zoom}%)`,
           disabled: zoom === 100,
           onClick: () => setZoom(100),
         },

@@ -32,7 +32,12 @@ export function useWorkPdfSyncScroll({
   const scrollRafRef = useRef<number | null>(null);
   const wellSupRef = useRef({ until: 0, top: 0, isSmooth: false });
   const thumbSupRef = useRef({ until: 0, ratio: 0 });
+  const lastActivePageRef = useRef<number>(1);
   const pageCount = analyzedPages.length;
+
+  useEffect(() => {
+    lastActivePageRef.current = 1;
+  }, [docToken]);
 
   useEffect(() => {
     const well = wellRef.current;
@@ -85,7 +90,11 @@ export function useWorkPdfSyncScroll({
           bestIdx = page.pageIndex;
         }
       }
-      onActivePageChange(bestIdx + 1);
+      const nextPage = bestIdx + 1;
+      if (nextPage !== lastActivePageRef.current) {
+        lastActivePageRef.current = nextPage;
+        onActivePageChange(nextPage);
+      }
     });
   }, [analyzedPages, onActivePageChange, pageWrapperRefs, wellRef]);
 
@@ -139,18 +148,34 @@ export function useWorkPdfSyncScroll({
 
   const scrollToPage = useCallback((targetPage: number) => {
     const clamped = clamp(targetPage, 1, Math.max(1, pageCount));
+    const pageDistance = Math.abs(clamped - lastActivePageRef.current);
+    lastActivePageRef.current = clamped;
     onActivePageChange(clamped);
+
     const well = wellRef.current;
     const el = pageWrapperRefs.current.get(clamped - 1);
+    let behavior: ScrollBehavior = pageDistance > 1 ? 'auto' : 'smooth';
+
     if (well && el) {
       const wellRect = well.getBoundingClientRect();
       const elRect = el.getBoundingClientRect();
       const top = Math.max(0, well.scrollTop + (elRect.top - wellRect.top) - 12);
-      wellSupRef.current = { until: Date.now() + 650, top, isSmooth: true };
-      well.scrollTo({ top, behavior: 'smooth' });
+      if (Math.abs(top - well.scrollTop) > well.clientHeight * 1.4) {
+        behavior = 'auto';
+      }
+      if (behavior === 'auto') {
+        wellSupRef.current = { until: Date.now() + 120, top, isSmooth: false };
+        well.scrollTop = top;
+      } else {
+        wellSupRef.current = { until: Date.now() + 520, top, isSmooth: true };
+        well.scrollTo({ top, behavior: 'smooth' });
+      }
     }
-    thumbSupRef.current = { until: Date.now() + 650, ratio: -1 };
-    thumbRailRef.current?.scrollToPage(clamped - 1, 'smooth');
+    thumbSupRef.current = {
+      until: Date.now() + (behavior === 'smooth' ? 520 : 120),
+      ratio: -1,
+    };
+    thumbRailRef.current?.scrollToPage(clamped - 1, behavior);
   }, [onActivePageChange, pageCount, pageWrapperRefs, thumbRailRef, wellRef]);
 
   return {

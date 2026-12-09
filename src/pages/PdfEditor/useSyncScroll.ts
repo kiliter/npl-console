@@ -336,45 +336,74 @@ export function useSyncScroll({
     ],
   );
 
-  // 5. 点击缩略图或翻页按钮跳转 → 双侧主画布容器局部平滑滚动 + 显式居中缩略图
+  // 5. 点击缩略图或翻页按钮跳转 → 跨页距离 > 1 瞬间直达（禁止 smooth 碾压中间页），相邻翻页平滑滚动
   const scrollToPage = useCallback(
     (side: 'old' | 'new', targetPage1Based: number, respectSync = true) => {
-      const jumpOne = (s: 'old' | 'new', pageNum: number) => {
+      const jumpOne = (s: 'old' | 'new', pageNum: number): boolean => {
         const maxP = s === 'old' ? Math.max(1, oldPageCount) : Math.max(1, newPageCount);
         const safeP = clamp(pageNum, 1, maxP);
+        const prevP = s === 'old' ? lastOldPageRef.current : lastNewPageRef.current;
         const map = s === 'old' ? oldPageWrapperRefs.current : newPageWrapperRefs.current;
         const container = s === 'old' ? oldColBodyRef.current : newColBodyRef.current;
         const el = map.get(safeP - 1);
-        if (s === 'old') {
-          lastOldPageRef.current = safeP;
-          setOldPage(safeP);
-          oldThumbRailRef.current?.scrollToPage(safeP - 1, 'smooth');
-        } else {
-          lastNewPageRef.current = safeP;
-          setNewPage(safeP);
-          newThumbRailRef.current?.scrollToPage(safeP - 1, 'smooth');
-        }
+
+        let targetTop: number | null = null;
         if (container && el) {
           const containerRect = container.getBoundingClientRect();
           const elRect = el.getBoundingClientRect();
-          const targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 12);
-          container.scrollTo({ top: targetTop, behavior: 'smooth' });
+          targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 12);
         }
+
+        const isLongJump =
+          Math.abs(safeP - prevP) > 1 ||
+          (container !== null &&
+            targetTop !== null &&
+            Math.abs(targetTop - container.scrollTop) > container.clientHeight * 1.4);
+        const behavior: ScrollBehavior = isLongJump ? 'auto' : 'smooth';
+
+        if (s === 'old') {
+          lastOldPageRef.current = safeP;
+          setOldPage(safeP);
+          oldThumbRailRef.current?.scrollToPage(safeP - 1, behavior);
+        } else {
+          lastNewPageRef.current = safeP;
+          setNewPage(safeP);
+          newThumbRailRef.current?.scrollToPage(safeP - 1, behavior);
+        }
+
+        if (container && targetTop !== null) {
+          if (behavior === 'auto') {
+            container.scrollTop = targetTop;
+          } else {
+            container.scrollTo({ top: targetTop, behavior: 'smooth' });
+          }
+        }
+
+        return behavior === 'smooth';
       };
 
       if (respectSync && syncScroll) {
-        canvasSuppressRef.current = { side: 'both', until: performance.now() + 650 };
-        thumbSuppressRef.current = { side: 'both', until: performance.now() + 650 };
-        jumpOne(side, targetPage1Based);
+        // 先预挂短抑制窗，实际有 smooth 再拉长到 520ms
+        canvasSuppressRef.current = { side: 'both', until: performance.now() + 120 };
+        thumbSuppressRef.current = { side: 'both', until: performance.now() + 120 };
+        let usedSmooth = jumpOne(side, targetPage1Based);
         const otherSide = side === 'old' ? 'new' : 'old';
         const otherCount = otherSide === 'old' ? oldPageCount : newPageCount;
         if (otherCount > 0) {
-          jumpOne(otherSide, targetPage1Based);
+          usedSmooth = jumpOne(otherSide, targetPage1Based) || usedSmooth;
+        }
+        if (usedSmooth) {
+          canvasSuppressRef.current = { side: 'both', until: performance.now() + 520 };
+          thumbSuppressRef.current = { side: 'both', until: performance.now() + 520 };
         }
       } else {
-        canvasSuppressRef.current = { side, until: performance.now() + 650 };
-        thumbSuppressRef.current = { side, until: performance.now() + 650 };
-        jumpOne(side, targetPage1Based);
+        canvasSuppressRef.current = { side, until: performance.now() + 120 };
+        thumbSuppressRef.current = { side, until: performance.now() + 120 };
+        const usedSmooth = jumpOne(side, targetPage1Based);
+        if (usedSmooth) {
+          canvasSuppressRef.current = { side, until: performance.now() + 520 };
+          thumbSuppressRef.current = { side, until: performance.now() + 520 };
+        }
       }
       onFlowUpdate();
     },

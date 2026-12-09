@@ -1,14 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Button, Card, Input, Modal, Space, Steps, Tag, Typography } from 'antd';
-import { CheckCircle2, Download, FileUp, ShieldAlert, Upload } from 'lucide-react';
+import { Alert, Button, Card, Modal, Space, Steps, Switch, Tag, Typography } from 'antd';
+import { CheckCircle2, Download, FileArchive, FileUp, Sparkles, Upload } from 'lucide-react';
 import type { EnvRiskLevel } from '../../store/appStore';
+import { AntiPastePhraseInput, ObsModalTitleBadge } from '../../components/Modals/ObsWriteGuard';
 import {
   backupFileLocally,
   extractErrorMessage,
   formatByteSize,
+  formatPdfOptimizeBrief,
   isTauriRuntime,
+  optimizePdfBytesSafely,
+  PDF_UPLOAD_FILE_LIMIT,
+  PDF_UPLOAD_LIMIT_BYTES,
   uint8ArrayToBase64,
   uploadObsFile,
+  type PdfOptimizeSummary,
 } from '../../lib/ipc';
 import { sanitizeFileName } from '../../lib/platform';
 
@@ -26,6 +32,19 @@ interface PdfUploadRepairModalProps {
   showToast: (msg: string, isError?: boolean) => void;
 }
 
+interface SelectedRepairPdf {
+  name: string;
+  size: number;
+  bytes: Uint8Array;
+  base64: string;
+}
+
+interface OptimizedRepairPdf {
+  base64: string;
+  size: number;
+  summary: PdfOptimizeSummary;
+}
+
 export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.memo(
   ({
     open,
@@ -40,24 +59,41 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
     onUploaded,
     showToast,
   }) => {
-    const [repairFile, setRepairFile] = useState<{
-      name: string;
-      size: number;
-      base64: string;
-    } | null>(null);
+    const [repairFile, setRepairFile] = useState<SelectedRepairPdf | null>(null);
+    const [autoOptimize, setAutoOptimize] = useState(true);
+    const [optimizing, setOptimizing] = useState(false);
+    const [optimizedResult, setOptimizedResult] = useState<OptimizedRepairPdf | null>(null);
     const [backupDonePath, setBackupDonePath] = useState<string | null>(null);
     const [backingUp, setBackingUp] = useState(false);
     const [uploading, setUploading] = useState(false);
     const [confirmText, setConfirmText] = useState('');
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const wasOpenRef = useRef(false);
+    const optimizeSeqRef = useRef(0);
+    const mountedRef = useRef(true);
+
+    useEffect(() => {
+      mountedRef.current = true;
+      return () => {
+        mountedRef.current = false;
+        optimizeSeqRef.current += 1;
+      };
+    }, []);
 
     // 每次重新打开弹窗或切换单据时重置状态，防止旧确认口令与已选文件残留
     useEffect(() => {
       const opening = open && !wasOpenRef.current;
       wasOpenRef.current = open;
+      if (!open) {
+        optimizeSeqRef.current += 1;
+        return;
+      }
       if (!opening) return;
+      optimizeSeqRef.current += 1;
       setRepairFile(null);
+      setAutoOptimize(true);
+      setOptimizing(false);
+      setOptimizedResult(null);
       setBackupDonePath(null);
       setConfirmText('');
     }, [open, caseNo]);
@@ -67,15 +103,45 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
       if (!file) return;
       try {
         const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        optimizeSeqRef.current += 1;
+        setOptimizing(false);
+        setOptimizedResult(null);
         setRepairFile({
           name: file.name,
-          size: file.size,
-          base64: uint8ArrayToBase64(new Uint8Array(buf)),
+          size: bytes.length,
+          bytes,
+          base64: uint8ArrayToBase64(bytes),
         });
       } catch (err) {
         showToast(`读取本地 PDF 失败：${extractErrorMessage(err)}`, true);
       } finally {
         e.target.value = '';
+      }
+    };
+
+    const handlePreOptimize = async () => {
+      if (!repairFile || optimizing || uploading) return;
+      const seq = ++optimizeSeqRef.current;
+      setOptimizing(true);
+      try {
+        const res = await optimizePdfBytesSafely(repairFile.bytes, {
+          rawBase64: repairFile.base64,
+        });
+        if (!mountedRef.current || seq !== optimizeSeqRef.current) return;
+        setOptimizedResult({
+          base64: res.bytesBase64,
+          size: res.bytes.length,
+          summary: res.summary,
+        });
+        showToast(`预压缩检查完成：${formatPdfOptimizeBrief(res.summary)}`);
+      } catch (err) {
+        if (!mountedRef.current || seq !== optimizeSeqRef.current) return;
+        showToast(`预压缩检查失败：${extractErrorMessage(err)}`, true);
+      } finally {
+        if (mountedRef.current && seq === optimizeSeqRef.current) {
+          setOptimizing(false);
+        }
       }
     };
 
@@ -121,18 +187,54 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
             }
           }
         }
+
+        let uploadBase64 = repairFile.base64;
+        let finalSummary: PdfOptimizeSummary | null = null;
+        if (autoOptimize) {
+          if (optimizedResult) {
+            uploadBase64 = optimizedResult.base64;
+            finalSummary = optimizedResult.summary;
+          } else {
+            const seq = ++optimizeSeqRef.current;
+            setOptimizing(true);
+            try {
+              const opt = await optimizePdfBytesSafely(repairFile.bytes, {
+                rawBase64: repairFile.base64,
+              });
+              if (mountedRef.current && seq === optimizeSeqRef.current) {
+                setOptimizedResult({
+                  base64: opt.bytesBase64,
+                  size: opt.bytes.length,
+                  summary: opt.summary,
+                });
+              }
+              uploadBase64 = opt.bytesBase64;
+              finalSummary = opt.summary;
+            } finally {
+              if (mountedRef.current) {
+                setOptimizing(false);
+              }
+            }
+          }
+        }
+
         const res = await uploadObsFile({
           bucketName: resolvedBucket,
           objectName,
           ext8,
           fileName: repairFile.name,
-          bytesBase64: repairFile.base64,
+          bytesBase64: uploadBase64,
         });
         if (!res.success) {
           throw new Error(`覆盖上传返回异常（HTTP ${res.status}）：${res.body}`);
         }
-        showToast(`修复件已覆盖上传至 OBS：${resolvedBucket} / ${objectName}`);
+        showToast(
+          finalSummary
+            ? `修复件已覆盖上传至 OBS：${resolvedBucket} / ${objectName}（${formatPdfOptimizeBrief(finalSummary)}）`
+            : `修复件已覆盖上传至 OBS：${resolvedBucket} / ${objectName}（${formatByteSize(repairFile.size)}）`,
+        );
         setRepairFile(null);
+        setOptimizedResult(null);
         setConfirmText('');
         onClose();
         onUploaded();
@@ -149,55 +251,47 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
       return 2;
     }, [backupDonePath, repairFile]);
 
-    const envTagColor = envLevel === 'prod' ? 'error' : envLevel === 'gray' ? 'warning' : 'success';
+    const rawExceedsLimit = Boolean(repairFile && repairFile.size > PDF_UPLOAD_FILE_LIMIT);
+    const locked = uploading || optimizing;
 
     return (
       <Modal
         open={open}
-        width={620}
+        width={640}
         centered
         destroyOnHidden
-        mask={{ closable: !uploading }}
-        closable={!uploading}
-        keyboard={!uploading}
+        mask={{ closable: !locked }}
+        closable={!locked}
+        keyboard={!locked}
         onCancel={() => {
-          if (!uploading) onClose();
+          if (!locked) onClose();
         }}
         title={
-          <Space size={9}>
-            <div
-              className="tc-ico"
-              style={{ width: 30, height: 30, borderRadius: 7, background: 'var(--danger-solid)' }}
-            >
-              <ShieldAlert size={15} />
-            </div>
-            <div>
-              <Space size={7} wrap>
-                <span style={{ fontWeight: 800, fontSize: 14.5 }}>
-                  上传单据修复件：覆盖 OBS 原件 PDF
-                </span>
-                <Tag color={envTagColor}>{envName}</Tag>
-              </Space>
-              <div className="mono" style={{ fontSize: 11, fontWeight: 500, color: 'var(--muted)' }}>
-                目标：{resolvedBucket} / {objectName} · ext8={ext8}
-              </div>
-            </div>
-          </Space>
+          <ObsModalTitleBadge
+            title="上传单据修复件：覆盖 OBS 原件 PDF"
+            envName={envName}
+            envLevel={envLevel}
+            subtitle={`目标：${resolvedBucket} / ${objectName} · ext8=${ext8}`}
+          />
         }
         footer={
           <Space>
-            <Button disabled={uploading} onClick={onClose}>
+            <Button disabled={locked} onClick={onClose}>
               取消
             </Button>
             <Button
               type="primary"
               danger
               loading={uploading}
-              disabled={!repairFile || confirmText.trim() !== '确认上传'}
+              disabled={!repairFile || optimizing || confirmText.trim() !== '确认上传'}
               icon={<Upload size={14} />}
               onClick={() => void handleConfirmUpload()}
             >
-              {uploading ? '正在覆盖上传…' : '确认覆盖上传 OBS'}
+              {uploading
+                ? optimizing
+                  ? '正在压缩并上传…'
+                  : '正在覆盖上传…'
+                : '确认覆盖上传 OBS'}
             </Button>
           </Space>
         }
@@ -216,7 +310,7 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
             current={stepCurrent}
             items={[
               { title: '备份原件', content: '留存回滚副本' },
-              { title: '选择修复件', content: '载入本地 PDF' },
+              { title: '选择修复件', content: '载入并检查体积' },
               { title: '口令确认', content: '键入「确认上传」' },
             ]}
           />
@@ -230,7 +324,7 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
                 size="small"
                 type="primary"
                 loading={backingUp}
-                disabled={!pdfBase64 || uploading}
+                disabled={!pdfBase64 || locked}
                 icon={<Download size={12} />}
                 onClick={() => void handleBackupOriginalPdf()}
               >
@@ -257,6 +351,7 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
             size="small"
             className="v4-card"
             title={<span style={{ fontWeight: 700, fontSize: 12.5 }}>② 选择本地修复 PDF 文件</span>}
+            styles={{ body: { display: 'flex', flexDirection: 'column', gap: 10 } }}
           >
             <input
               ref={fileInputRef}
@@ -277,40 +372,188 @@ export const PdfUploadRepairModal: React.FC<PdfUploadRepairModalProps> = React.m
                 border: '1px dashed var(--line-strong)',
               }}
             >
-              <span className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
-                {repairFile
-                  ? `${repairFile.name} (${formatByteSize(repairFile.size)})`
-                  : '尚未选择本地修复 PDF 文件'}
-              </span>
+              <Space size={6} wrap style={{ minWidth: 0 }}>
+                <span className="mono" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                  {repairFile
+                    ? `${repairFile.name} (${formatByteSize(repairFile.size)})`
+                    : '尚未选择本地修复 PDF 文件'}
+                </span>
+                {repairFile && (
+                  <Tag
+                    color={rawExceedsLimit ? 'warning' : 'success'}
+                    className="mono"
+                    style={{ margin: 0 }}
+                  >
+                    {rawExceedsLimit ? '原始超 2 MiB' : '原始 ≤ 2 MiB'}
+                  </Tag>
+                )}
+              </Space>
               <Button
                 size="small"
                 icon={<FileUp size={12} />}
-                disabled={uploading}
+                disabled={locked}
                 onClick={() => fileInputRef.current?.click()}
               >
                 选择 PDF
               </Button>
             </div>
+
+            {repairFile && (
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  padding: '8px 10px',
+                  borderRadius: 7,
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--line)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <Space size={7}>
+                    <FileArchive size={14} style={{ color: 'var(--accent)' }} />
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>
+                      上传前自动内置压缩（适配 2 MiB 限制）
+                    </span>
+                    <Switch
+                      size="small"
+                      checked={autoOptimize}
+                      disabled={locked}
+                      onChange={setAutoOptimize}
+                    />
+                  </Space>
+                  {autoOptimize && (
+                    <Button
+                      size="small"
+                      loading={optimizing}
+                      disabled={uploading}
+                      icon={<Sparkles size={12} />}
+                      onClick={() => void handlePreOptimize()}
+                    >
+                      {optimizedResult ? '重新预压缩检查' : '预压缩检查'}
+                    </Button>
+                  )}
+                </div>
+
+                {autoOptimize && optimizedResult && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                      paddingTop: 4,
+                      borderTop: '1px dashed var(--line)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                        fontSize: 12,
+                      }}
+                    >
+                      <span className="mono">
+                        压缩结果：
+                        <strong>{formatByteSize(optimizedResult.summary.beforeSize)}</strong>
+                        {' → '}
+                        <strong
+                          style={{
+                            color: optimizedResult.summary.fits
+                              ? 'var(--ok, #16a34a)'
+                              : 'var(--warn, #d97706)',
+                          }}
+                        >
+                          {formatByteSize(optimizedResult.summary.afterSize)}
+                        </strong>
+                        {optimizedResult.summary.beforeSize > 0 &&
+                        optimizedResult.summary.afterSize < optimizedResult.summary.beforeSize
+                          ? `（-${Math.round(((optimizedResult.summary.beforeSize - optimizedResult.summary.afterSize) / optimizedResult.summary.beforeSize) * 100)}%）`
+                          : ''}
+                      </span>
+                      <Space size={4}>
+                        <Tag
+                          color={
+                            optimizedResult.summary.optimized
+                              ? optimizedResult.summary.lossy
+                                ? 'orange'
+                                : 'blue'
+                              : 'default'
+                          }
+                          style={{ margin: 0 }}
+                        >
+                          {optimizedResult.summary.optimized
+                            ? optimizedResult.summary.lossy
+                              ? `L${optimizedResult.summary.level} 有损`
+                              : '无损压缩'
+                            : '保留原件'}
+                        </Tag>
+                        <Tag
+                          color={optimizedResult.summary.fits ? 'success' : 'warning'}
+                          className="mono"
+                          style={{ margin: 0 }}
+                        >
+                          {optimizedResult.summary.fits ? '≤ 2 MiB 达标' : '仍超 2 MiB'}
+                        </Tag>
+                      </Space>
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                      档位：{optimizedResult.summary.label} · 去重对象{' '}
+                      {optimizedResult.summary.objectsMerged} · 精简字体{' '}
+                      {optimizedResult.summary.fontsSubset}（上传时将直接复用此压缩成品）
+                    </div>
+                  </div>
+                )}
+
+                {autoOptimize && !optimizedResult && (
+                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    {rawExceedsLimit
+                      ? '当前文件超过 2 MiB，建议先点击「预压缩检查」确认达标，或在点击确认上传时自动内置压缩并做页数核验。'
+                      : '可点击「预压缩检查」预览压缩体积，或在确认上传时自动执行内置无损压缩与页数核验。'}
+                  </Typography.Text>
+                )}
+
+                {autoOptimize && optimizedResult && !optimizedResult.summary.fits && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    title={`压缩后体积仍超过 ${formatByteSize(PDF_UPLOAD_LIMIT_BYTES)}（当前 ${formatByteSize(optimizedResult.summary.afterSize)}），可能触发接口 413 限制`}
+                    description="请确认该 PDF 是否包含超大扫描图或多余页面；如接口返回 413，请在单据修复中精简后重试。"
+                  />
+                )}
+
+                {!autoOptimize && rawExceedsLimit && (
+                  <Alert
+                    type="warning"
+                    showIcon
+                    title={`已关闭自动压缩，当前原件 ${formatByteSize(repairFile.size)} 超过 ${formatByteSize(PDF_UPLOAD_LIMIT_BYTES)}，上传可能触发接口 413 限制`}
+                  />
+                )}
+              </div>
+            )}
           </Card>
 
-          <Card
-            size="small"
-            className="v4-card"
-            title={
-              <Space size={6}>
-                <span style={{ fontWeight: 700, fontSize: 12.5 }}>③ 请输入确认口令</span>
-                <Tag color="error" className="mono" style={{ margin: 0 }}>
-                  确认上传
-                </Tag>
-              </Space>
-            }
-          >
-            <Input
-              className="mono"
+          <Card size="small" className="v4-card">
+            <AntiPastePhraseInput
+              labelPrefix="③ 请手动输入确认口令"
+              expectedPhrase="确认上传"
               value={confirmText}
-              onChange={(e) => setConfirmText(e.target.value)}
-              placeholder="请输入：确认上传"
-              disabled={uploading}
+              disabled={locked}
+              onChange={setConfirmText}
+              onPasteBlocked={() =>
+                showToast('安全策略禁止粘贴口令，请手动键入「确认上传」', true)
+              }
             />
           </Card>
         </div>

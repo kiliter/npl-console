@@ -16,33 +16,11 @@ import {
   type PdfDetectedImage,
   type PdfPageKind,
 } from './types';
-import { bytesToDataUrl, dataUrlToBytes, detectImageMime } from './utils';
+import { applyWhiteBgRemoval, bytesToDataUrl, dataUrlToBytes, detectImageMime } from './utils';
 
 export { REPAIR_TEMPLATES, SIGN_SLOT_LABELS };
 
 /* ===================== 透明去白底与高清裁剪提取 ===================== */
-
-function applyWhiteBgRemoval(imageData: ImageData, threshold: number): void {
-  const data = imageData.data;
-  const softEdge = Math.max(0, threshold - 28);
-  for (let i = 0; i < data.length; i += 4) {
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    const a = data[i + 3];
-    if (a === 0) continue;
-    const minC = Math.min(r, g, b);
-    const maxC = Math.max(r, g, b);
-    const chroma = maxC - minC;
-    // 纯白或近白灰像素透明化，保留深色签字墨迹与红色印章
-    if (minC >= threshold && chroma <= 26) {
-      data[i + 3] = 0;
-    } else if (minC >= softEdge && chroma <= 22) {
-      const ratio = (threshold - minC) / Math.max(1, threshold - softEdge);
-      data[i + 3] = Math.round(a * Math.max(0, Math.min(1, ratio)));
-    }
-  }
-}
 
 async function canvasToPngResult(canvas: HTMLCanvasElement): Promise<ExtractedImageResult> {
   const dataUrl = canvas.toDataURL('image/png');

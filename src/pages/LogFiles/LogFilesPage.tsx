@@ -4,12 +4,10 @@ import {
   Breadcrumb,
   Button,
   Card,
-  Empty,
   Input,
   Segmented,
   Select,
   Space,
-  Table,
   Tag,
 } from 'antd';
 import {
@@ -23,6 +21,7 @@ import {
   Server,
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
+import { AppDataTable } from '../../components/Table/AppDataTable';
 import { useAppStore } from '../../store/appStore';
 import {
   downloadLogFile,
@@ -462,8 +461,7 @@ export const LogFilesPage: React.FC = () => {
               />
             )}
 
-            <Table<FlatLogRow>
-              size="small"
+            <AppDataTable<FlatLogRow>
               loading={loading}
               rowKey="rowKey"
               columns={columns}
@@ -476,78 +474,71 @@ export const LogFilesPage: React.FC = () => {
                 showTotal: (t) => `共 ${t} 条`,
               }}
               scroll={{ x: 'max-content', y: 'calc(100vh - 340px)' }}
-              locale={{
-                emptyText: (
-                  <Empty
-                    image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description={
-                      hasLoaded
-                        ? '当前目录暂无匹配的日志条目'
-                        : '点击「加载双中心日志」并发拉取 N / Y 双中心文件列表'
-                    }
-                  />
-                ),
-              }}
+              emptyText={
+                hasLoaded
+                  ? '当前目录暂无匹配的日志条目'
+                  : '点击「加载双中心日志」并发拉取 N / Y 双中心文件列表'
+              }
               onRow={(row) => ({
-                onClick: () => {
-                  if (row.entry.isDir) handleEnterDir(row.entry);
-                },
-                onContextMenu: (e) => {
-                  const fullPath = row.entry.path || (currentDir ? `${currentDir}/${row.entry.name}` : row.entry.name);
-                  const isFilteredToPod = selectedInstanceKey === row.instance.uniqueKey;
-                  showContextMenu(e, [
-                    { type: 'header', label: `${row.entry.name} · [${row.instance.centerFlag || 'N'}]` },
-                    row.entry.isDir
-                      ? {
-                          key: 'enter-dir',
-                          label: '进入目录',
-                          icon: <ChevronRight size={13} />,
-                          onClick: () => handleEnterDir(row.entry),
-                        }
-                      : {
-                          key: 'download',
-                          label: '1.5MB 分片流式下载…',
-                          icon: <Download size={13} />,
-                          disabled: downloadingKeys.has(row.rowKey),
-                          onClick: () => handleDownload(row),
-                        },
-                    { type: 'divider' },
-                    {
-                      key: 'copy-name',
-                      label: row.entry.isDir ? '复制目录名' : '复制文件名',
-                      icon: <Copy size={13} />,
-                      onClick: () => copyText(row.entry.name, row.entry.isDir ? '目录名' : '文件名'),
-                    },
-                    {
-                      key: 'copy-path',
-                      label: '复制完整路径',
-                      icon: <Copy size={13} />,
-                      onClick: () => copyText(fullPath, '完整路径'),
-                    },
-                    {
-                      key: 'copy-pod',
-                      label: `复制 Pod 实例 (${row.podLabel})`,
-                      icon: <Copy size={13} />,
-                      onClick: () => copyText(row.podLabel, 'Pod 实例名'),
-                    },
-                    { type: 'divider' },
-                    {
-                      key: 'filter-pod',
-                      label: isFilteredToPod ? '取消 Pod 实例筛选' : '仅筛选此 Pod 实例',
-                      icon: <Filter size={13} />,
-                      onClick: () =>
-                        setSelectedInstanceKey(isFilteredToPod ? undefined : row.instance.uniqueKey),
-                    },
-                    {
-                      key: 'refresh',
-                      label: '刷新当前目录',
-                      icon: <RefreshCw size={13} />,
-                      onClick: () => void loadDirectory(app, currentDir),
-                    },
-                  ]);
-                },
                 style: { cursor: row.entry.isDir ? 'pointer' : 'default' },
               })}
+              onRowClick={(row) => {
+                if (row.entry.isDir) handleEnterDir(row.entry);
+              }}
+              onRowContextMenu={(row, _idx, e) => {
+                const fullPath = row.entry.path || (currentDir ? `${currentDir}/${row.entry.name}` : row.entry.name);
+                const isFilteredToPod = selectedInstanceKey === row.instance.uniqueKey;
+                showContextMenu(e, [
+                  { type: 'header', label: `${row.entry.name} · [${row.instance.centerFlag || 'N'}]` },
+                  row.entry.isDir
+                    ? {
+                        key: 'enter-dir',
+                        label: '进入目录',
+                        icon: <ChevronRight size={13} />,
+                        onClick: () => handleEnterDir(row.entry),
+                      }
+                    : {
+                        key: 'download',
+                        label: '1.5MB 分片流式下载…',
+                        icon: <Download size={13} />,
+                        disabled: downloadingKeys.has(row.rowKey),
+                        onClick: () => handleDownload(row),
+                      },
+                  { type: 'divider' },
+                  {
+                    key: 'copy-name',
+                    label: row.entry.isDir ? '复制目录名' : '复制文件名',
+                    icon: <Copy size={13} />,
+                    onClick: () => copyText(row.entry.name, row.entry.isDir ? '目录名' : '文件名'),
+                  },
+                  {
+                    key: 'copy-path',
+                    label: '复制完整路径',
+                    icon: <Copy size={13} />,
+                    onClick: () => copyText(fullPath, '完整路径'),
+                  },
+                  {
+                    key: 'copy-pod',
+                    label: `复制 Pod 实例 (${row.podLabel})`,
+                    icon: <Copy size={13} />,
+                    onClick: () => copyText(row.podLabel, 'Pod 实例名'),
+                  },
+                  { type: 'divider' },
+                  {
+                    key: 'filter-pod',
+                    label: isFilteredToPod ? '取消 Pod 实例筛选' : '仅筛选此 Pod 实例',
+                    icon: <Filter size={13} />,
+                    onClick: () =>
+                      setSelectedInstanceKey(isFilteredToPod ? undefined : row.instance.uniqueKey),
+                  },
+                  {
+                    key: 'refresh',
+                    label: '刷新当前目录',
+                    icon: <RefreshCw size={13} />,
+                    onClick: () => void loadDirectory(app, currentDir),
+                  },
+                ]);
+              }}
             />
           </Space>
         </Card>

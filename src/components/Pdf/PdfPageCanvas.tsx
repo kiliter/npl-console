@@ -6,6 +6,7 @@ import {
   renderPdfPageToCanvas,
   type RenderResult,
 } from '../../lib/pdfEngine';
+import { isPerfLogEnabled, perfLog } from '../../lib/perfLogger';
 
 export interface PdfPageCanvasProps {
   /** PDF 原始字节 */
@@ -26,9 +27,9 @@ export interface PdfPageCanvasProps {
   scrollRootRef?: React.RefObject<HTMLElement | null>;
   /** 可选当前活跃页（0-based），用于辅助判断离开超过 evictDistance 页时立即释放 Canvas 内存 */
   activePageIndex?: number;
-  /** 离开视口/活跃页超过多少页时自动清空 Canvas 释放内存（默认 3） */
+  /** 离开视口/活跃页超过多少页时自动清空 Canvas 释放内存（默认 5） */
   evictDistance?: number;
-  /** 预渲染缓冲区像素（默认 420） */
+  /** 预渲染缓冲区像素（默认 260） */
   rootMarginPx?: number;
   /** 已有画布缩放重绘防抖时长（毫秒，默认 120；首次渲染或换页/换文档始终 0ms 立即渲染） */
   zoomDebounceMs?: number;
@@ -40,7 +41,17 @@ export interface PdfPageCanvasProps {
   style?: React.CSSProperties;
 }
 
+const DEFAULT_EVICT_DISTANCE = 5;
+const DEFAULT_ROOT_MARGIN_PX = 260;
 const DEFAULT_ZOOM_DEBOUNCE_MS = 120;
+const SKIM_RENDER_DEBOUNCE_MS = 90;
+const SPIN_SHOW_DELAY_MS = 180;
+const ZOOM_TOLERANCE_RATIO = 0.015;
+
+function isZoomWithinTolerance(a: number, b: number): boolean {
+  if (a <= 0 || b <= 0) return false;
+  return Math.abs(a - b) / Math.max(a, b) < ZOOM_TOLERANCE_RATIO;
+}
 
 function shallowEqualStyle(
   a?: React.CSSProperties,
@@ -78,8 +89,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   extraRotation = 0,
   scrollRootRef,
   activePageIndex,
-  evictDistance = 3,
-  rootMarginPx = 420,
+  evictDistance = DEFAULT_EVICT_DISTANCE,
+  rootMarginPx = DEFAULT_ROOT_MARGIN_PX,
   zoomDebounceMs = DEFAULT_ZOOM_DEBOUNCE_MS,
   onRendered,
   className,
@@ -89,6 +100,16 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const renderedKeyRef = useRef<string>('');
   const renderedBaseKeyRef = useRef<string>('');
+  const renderedZoomRef = useRef<number>(0);
+  const inFlightRenderKeyRef = useRef<string>('');
+  const inFlightBaseKeyRef = useRef<string>('');
+  const inFlightZoomRef = useRef<number>(0);
+  const pendingTimerRef = useRef<number>(0);
+  const pendingTimerKeyRef = useRef<string>('');
+  const pendingTimerBaseKeyRef = useRef<string>('');
+  const pendingTimerZoomRef = useRef<number>(0);
+  const spinTimerRef = useRef<number>(0);
+  const unmountedRef = useRef<boolean>(false);
   const onRenderedRef = useRef(onRendered);
   onRenderedRef.current = onRendered;
 
@@ -106,6 +127,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     Math.round((expectedHeight * Math.max(1, evictDistance)) / 250) * 250,
   );
 
+  const isActivePage =
+    activePageIndex !== undefined && activePageIndex === pageIndex;
   const isFarByActive =
     activePageIndex !== undefined &&
     Math.abs(pageIndex - activePageIndex) > evictDistance;
@@ -116,7 +139,39 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       : pageIndex < 2,
   );
   const [inKeepZone, setInKeepZone] = useState<boolean>(!isFarByActive);
-  const [rendering, setRendering] = useState<boolean>(false);
+  const [showSpin, setShowSpin] = useState<boolean>(false);
+
+  const clearPendingTimer = () => {
+    if (pendingTimerRef.current !== 0) {
+      window.clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = 0;
+    }
+    pendingTimerKeyRef.current = '';
+    pendingTimerBaseKeyRef.current = '';
+    pendingTimerZoomRef.current = 0;
+  };
+
+  const clearSpinTimer = () => {
+    if (spinTimerRef.current !== 0) {
+      window.clearTimeout(spinTimerRef.current);
+      spinTimerRef.current = 0;
+    }
+  };
+
+  const abortInFlight = (reason: string) => {
+    clearPendingTimer();
+    clearSpinTimer();
+    const canvas = canvasRef.current;
+    if (inFlightRenderKeyRef.current !== '') {
+      inFlightRenderKeyRef.current = '';
+      inFlightBaseKeyRef.current = '';
+      inFlightZoomRef.current = 0;
+      if (canvas) {
+        cancelCanvasRenderTask(canvas, reason);
+      }
+    }
+    setShowSpin(false);
+  };
 
   const bytesFp = computePdfBytesFingerprint(bytes);
 
@@ -179,78 +234,223 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     };
   }, [scrollRootRef, rootMarginPx, keepMarginPx, docToken, bytesFp]);
 
-  // 离开视口超过 evictDistance 页时主动清空 Canvas 释放显存
-  const shouldEvict = !inRenderZone && (!inKeepZone || isFarByActive);
+  // 离开视口超过 evictDistance 页时主动清空 Canvas 释放 GPU 纹理显存
+  // 当 activePageIndex 已传入时，只要 Math.abs(pageIndex - activePageIndex) <= evictDistance（!isFarByActive）绝不执行 evict，
+  // 彻底避免 Keep-Alive Tab 切换时 keepObserver 误报把当前活跃页相邻页清空。
+  const shouldEvict =
+    !inRenderZone &&
+    !isActivePage &&
+    (activePageIndex !== undefined ? isFarByActive : !inKeepZone);
+  const shouldRender = (inRenderZone || isActivePage) && !shouldEvict;
 
   useEffect(() => {
     if (!shouldEvict) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    if (renderedKeyRef.current !== '' || canvas.width > 0 || canvas.height > 0) {
-      cancelCanvasRenderTask(canvas);
-      canvas.width = 0;
-      canvas.height = 0;
-      renderedKeyRef.current = '';
-      renderedBaseKeyRef.current = '';
-      setRendering(false);
+    const hasActiveOrPixels =
+      renderedKeyRef.current !== '' ||
+      inFlightRenderKeyRef.current !== '' ||
+      canvas.width > 0 ||
+      canvas.height > 0;
+    if (!hasActiveOrPixels) {
+      if (pendingTimerRef.current !== 0) {
+        clearPendingTimer();
+      }
+      return;
     }
-  }, [shouldEvict]);
+    abortInFlight('evict');
+    if (isPerfLogEnabled()) {
+      perfLog('pdf', 'evict', {
+        pageIndex,
+        activePageIndex: activePageIndex ?? -1,
+        evictDistance,
+      });
+    }
+    canvas.width = 0;
+    canvas.height = 0;
+    renderedKeyRef.current = '';
+    renderedBaseKeyRef.current = '';
+    renderedZoomRef.current = 0;
+  }, [shouldEvict, pageIndex, activePageIndex, evictDistance]);
 
-  // 进入视口缓冲区时按需高清渲染：首次/换页立即渲染；仅 zoom 变化时走 120ms 防抖（CSS 尺寸已 60fps 跟随）
+  // 进入渲染区时按需高清渲染（彻底避免 isActivePage 翻转导致在途渲染被取消震荡）：
+  // - 同一 renderKey 或缩放差 <1.5% 的已有位图 / 在途渲染直接复用，绝不取消重绘；
+  // - 当前目标页（isActivePage）：0ms 优先插队立即渲染；若原本在 90ms 延迟 timer 等待中，立即取消 timer 并启动渲染；
+  // - 非当前页（快速滚过的掠过页）：延迟 90ms 再渲染，离开渲染区立即取消 timer 与在途任务；
+  // - 仅 zoom 变化 >=1.5% 时走 120ms 防抖（CSS 尺寸已 60fps 跟随）；
+  // - 仅在 shouldRender=false、renderKey 真实变更或组件卸载时才真正调用 cancelCanvasRenderTask。
   useEffect(() => {
-    if (!inRenderZone || shouldEvict) return;
     const canvas = canvasRef.current;
+    if (!shouldRender) {
+      if (pendingTimerRef.current !== 0 || inFlightRenderKeyRef.current !== '') {
+        abortInFlight(shouldEvict ? 'evict' : 'out_of_render_zone');
+      }
+      return;
+    }
     if (!canvas) return;
 
     const baseKey = `${bytesFp}|${docToken ?? ''}|${pageIndex}|${normRotation}`;
     const renderKey = `${baseKey}|${safeZoom.toFixed(4)}`;
-    if (renderedKeyRef.current === renderKey) return;
+
+    const isRenderedSatisfied =
+      renderedKeyRef.current === renderKey ||
+      (renderedBaseKeyRef.current === baseKey &&
+        renderedKeyRef.current !== '' &&
+        canvas.width > 0 &&
+        canvas.height > 0 &&
+        isZoomWithinTolerance(renderedZoomRef.current, safeZoom));
+
+    if (isRenderedSatisfied) {
+      if (pendingTimerRef.current !== 0) {
+        clearPendingTimer();
+      }
+      if (
+        inFlightRenderKeyRef.current !== '' &&
+        !(
+          inFlightBaseKeyRef.current === baseKey &&
+          isZoomWithinTolerance(inFlightZoomRef.current, safeZoom)
+        )
+      ) {
+        abortInFlight('render_key_changed');
+      }
+      return;
+    }
+
+    // 核心：同一 renderKey 或缩放差 <1.5% 已在途渲染，绝不取消重绘
+    const isInFlightSatisfied =
+      inFlightRenderKeyRef.current === renderKey ||
+      (inFlightRenderKeyRef.current !== '' &&
+        inFlightBaseKeyRef.current === baseKey &&
+        isZoomWithinTolerance(inFlightZoomRef.current, safeZoom));
+    if (isInFlightSatisfied) {
+      if (pendingTimerRef.current !== 0) {
+        clearPendingTimer();
+      }
+      return;
+    }
+
+    // renderKey 发生真实变化（换页/换文档/缩放 >=1.5%/旋转），先取消旧在途渲染
+    if (inFlightRenderKeyRef.current !== '') {
+      abortInFlight('render_key_changed');
+    }
 
     const isZoomOnlyUpdate =
       renderedBaseKeyRef.current === baseKey &&
       renderedKeyRef.current !== '' &&
       canvas.width > 0 &&
       canvas.height > 0;
-    const delayMs = isZoomOnlyUpdate ? Math.max(0, zoomDebounceMs) : 0;
+    const isPriorityTarget =
+      isActivePage || (activePageIndex === undefined && pageIndex === 0);
+    const delayMs = isZoomOnlyUpdate
+      ? Math.max(0, zoomDebounceMs)
+      : isPriorityTarget
+        ? 0
+        : SKIM_RENDER_DEBOUNCE_MS;
 
-    let cancelled = false;
-    let timerId = 0;
+    // 若已在等待同一 renderKey（或缩放差 <1.5%）的定时器：
+    // - 仍需等待（delayMs > 0）则保留原 timer，避免无谓推迟；
+    // - 变为当前页（delayMs === 0）则取消 timer 立即 0ms 优先启动。
+    if (pendingTimerRef.current !== 0) {
+      const pendingMatches =
+        pendingTimerKeyRef.current === renderKey ||
+        (pendingTimerBaseKeyRef.current === baseKey &&
+          isZoomWithinTolerance(pendingTimerZoomRef.current, safeZoom));
+      if (pendingMatches && delayMs > 0) {
+        return;
+      }
+      clearPendingTimer();
+    }
 
-    const runRender = () => {
-      if (cancelled) return;
-      if (!isZoomOnlyUpdate) setRendering(true);
+    const startRender = () => {
+      clearPendingTimer();
+      const targetCanvas = canvasRef.current;
+      if (unmountedRef.current || !targetCanvas) return;
+      if (
+        renderedKeyRef.current === renderKey ||
+        inFlightRenderKeyRef.current === renderKey ||
+        (renderedBaseKeyRef.current === baseKey &&
+          renderedKeyRef.current !== '' &&
+          targetCanvas.width > 0 &&
+          targetCanvas.height > 0 &&
+          isZoomWithinTolerance(renderedZoomRef.current, safeZoom)) ||
+        (inFlightRenderKeyRef.current !== '' &&
+          inFlightBaseKeyRef.current === baseKey &&
+          isZoomWithinTolerance(inFlightZoomRef.current, safeZoom))
+      ) {
+        return;
+      }
 
-      void renderPdfPageToCanvas(bytes, pageIndex + 1, canvas, safeZoom, normRotation, true)
+      inFlightRenderKeyRef.current = renderKey;
+      inFlightBaseKeyRef.current = baseKey;
+      inFlightZoomRef.current = safeZoom;
+      clearSpinTimer();
+      if (!isZoomOnlyUpdate) {
+        // 渲染超过 180ms 才显示 <Spin> 遮罩，快速完成时零 DOM 挂载抖动
+        spinTimerRef.current = window.setTimeout(() => {
+          spinTimerRef.current = 0;
+          if (!unmountedRef.current && inFlightRenderKeyRef.current === renderKey) {
+            setShowSpin(true);
+          }
+        }, SPIN_SHOW_DELAY_MS);
+      }
+
+      void renderPdfPageToCanvas(
+        bytes,
+        pageIndex + 1,
+        targetCanvas,
+        safeZoom,
+        normRotation,
+        true,
+        isPriorityTarget,
+      )
         .then((res) => {
-          if (cancelled) return;
+          if (unmountedRef.current || inFlightRenderKeyRef.current !== renderKey) return;
+          inFlightRenderKeyRef.current = '';
+          inFlightBaseKeyRef.current = '';
+          inFlightZoomRef.current = 0;
+          clearSpinTimer();
+          setShowSpin(false);
           renderedBaseKeyRef.current = baseKey;
           renderedKeyRef.current = renderKey;
+          renderedZoomRef.current = safeZoom;
           onRenderedRef.current?.({ ...res, pageIndex });
         })
         .catch((err) => {
-          if (!cancelled && !isCancelError(err)) {
-            renderedKeyRef.current = '';
+          if (unmountedRef.current) return;
+          if (inFlightRenderKeyRef.current === renderKey) {
+            inFlightRenderKeyRef.current = '';
+            inFlightBaseKeyRef.current = '';
+            inFlightZoomRef.current = 0;
+            clearSpinTimer();
+            setShowSpin(false);
           }
-        })
-        .finally(() => {
-          if (!cancelled) setRendering(false);
+          if (!isCancelError(err) && renderedKeyRef.current === renderKey) {
+            renderedKeyRef.current = '';
+            renderedBaseKeyRef.current = '';
+            renderedZoomRef.current = 0;
+          }
         });
     };
 
     if (delayMs > 0) {
-      timerId = window.setTimeout(runRender, delayMs);
+      pendingTimerKeyRef.current = renderKey;
+      pendingTimerBaseKeyRef.current = baseKey;
+      pendingTimerZoomRef.current = safeZoom;
+      pendingTimerRef.current = window.setTimeout(() => {
+        pendingTimerRef.current = 0;
+        pendingTimerKeyRef.current = '';
+        pendingTimerBaseKeyRef.current = '';
+        pendingTimerZoomRef.current = 0;
+        startRender();
+      }, delayMs);
     } else {
-      runRender();
+      startRender();
     }
-
-    return () => {
-      cancelled = true;
-      if (timerId) window.clearTimeout(timerId);
-      cancelCanvasRenderTask(canvas);
-    };
   }, [
-    inRenderZone,
+    shouldRender,
     shouldEvict,
+    isActivePage,
+    activePageIndex === undefined,
     bytes,
     bytesFp,
     docToken,
@@ -262,15 +462,23 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
 
   // 组件销毁时取消在途渲染并释放 Canvas 显存
   useEffect(() => {
+    unmountedRef.current = false;
     const canvas = canvasRef.current;
     return () => {
+      unmountedRef.current = true;
+      clearPendingTimer();
+      clearSpinTimer();
+      inFlightRenderKeyRef.current = '';
+      inFlightBaseKeyRef.current = '';
+      inFlightZoomRef.current = 0;
       if (canvas) {
-        cancelCanvasRenderTask(canvas);
+        cancelCanvasRenderTask(canvas, 'unmount');
         canvas.width = 0;
         canvas.height = 0;
       }
       renderedKeyRef.current = '';
       renderedBaseKeyRef.current = '';
+      renderedZoomRef.current = 0;
     };
   }, []);
 
@@ -291,13 +499,15 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     >
       <canvas
         ref={canvasRef}
+        width={0}
+        height={0}
         style={{
           display: 'block',
           width: `${expectedWidth}px`,
           height: `${expectedHeight}px`,
         }}
       />
-      {rendering && (
+      {showSpin && (
         <div
           style={{
             position: 'absolute',
@@ -335,9 +545,20 @@ export const PdfPageCanvas = React.memo(PdfPageCanvasInner, (prev, next) => {
     return false;
   }
 
-  // 仅当是否超出释放距离的布尔结果变化时才响应 activePageIndex 变动，杜绝无关页重渲染
-  const prevDist = prev.evictDistance ?? 3;
-  const nextDist = next.evictDistance ?? 3;
+  // 仅当是否当前活跃页或是否超出释放距离的布尔结果变化时才响应 activePageIndex 变动，杜绝无关页重渲染
+  if ((prev.activePageIndex === undefined) !== (next.activePageIndex === undefined)) {
+    return false;
+  }
+  const prevActive =
+    prev.activePageIndex !== undefined && prev.pageIndex === prev.activePageIndex;
+  const nextActive =
+    next.activePageIndex !== undefined && next.pageIndex === next.activePageIndex;
+  if (prevActive !== nextActive) {
+    return false;
+  }
+
+  const prevDist = prev.evictDistance ?? DEFAULT_EVICT_DISTANCE;
+  const nextDist = next.evictDistance ?? DEFAULT_EVICT_DISTANCE;
   const prevFar =
     prev.activePageIndex !== undefined &&
     Math.abs(prev.pageIndex - prev.activePageIndex) > prevDist;

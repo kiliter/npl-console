@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Button, Modal, Space, Tabs, Tag } from 'antd';
-import { Check, Database, KeyRound, Server, ShieldCheck } from 'lucide-react';
+import { Activity, Check, Database, KeyRound, Server, ShieldCheck } from 'lucide-react';
 import { useAppStore } from '../../store/appStore';
 import { extractErrorMessage } from '../../lib/ipc';
+import { isPerfLogEnabled, subscribePerfLogEnabled } from '../../lib/perfLogger';
 import type { ConnectionSettings, ThemeId } from '../../types/ipc';
+import { SettingsDebugTab } from './SettingsDebugTab';
 import { SettingsEnvTab } from './SettingsEnvTab';
 import { SettingsKeyTab } from './SettingsKeyTab';
 import { SettingsStorageTab } from './SettingsStorageTab';
 
-type SettingsTab = 'env' | 'key' | 'storage';
+type SettingsTab = 'env' | 'key' | 'storage' | 'debug';
 
 export const SettingsModal: React.FC = () => {
   const {
@@ -28,9 +30,16 @@ export const SettingsModal: React.FC = () => {
   const [draft, setDraft] = useState<ConnectionSettings>(settings);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [perfLogEnabled, setPerfLogEnabledState] = useState<boolean>(() => isPerfLogEnabled());
   const wasOpenRef = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+
+  useEffect(() => {
+    return subscribePerfLogEnabled((next) => {
+      setPerfLogEnabledState(next);
+    });
+  }, []);
 
   // 仅在弹窗从关闭 -> 打开边沿初始化 draft，避免编辑期间切主题/刷新存储状态清空未保存草稿
   useEffect(() => {
@@ -169,6 +178,26 @@ export const SettingsModal: React.FC = () => {
         <SettingsStorageTab
           migration={migration}
           onReloadBootstrap={handleReloadBootstrap}
+          showToast={showToast}
+        />
+      ),
+    },
+    {
+      key: 'debug',
+      label: (
+        <Space size={6}>
+          <Activity size={14} />
+          <span>调试与性能日志</span>
+          {perfLogEnabled && (
+            <Tag color="success" style={{ marginInlineEnd: 0, fontSize: 11 }}>
+              录制中
+            </Tag>
+          )}
+        </Space>
+      ),
+      children: (
+        <SettingsDebugTab
+          active={settingsOpen && tab === 'debug'}
           showToast={showToast}
         />
       ),

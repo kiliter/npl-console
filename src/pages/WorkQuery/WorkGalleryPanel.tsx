@@ -16,6 +16,7 @@ import {
   downloadObsFile,
   extractErrorMessage,
   formatByteSize,
+  queryWorkExtraPictures,
   queryWorkLinked,
   resolvePicObsTarget,
   resolveWorkObsBucket,
@@ -51,10 +52,17 @@ interface GalleryItemState {
 
 interface WorkGalleryPanelProps {
   work: JsonRecord;
-  category: 'sign' | 'picture';
+  category: 'sign' | 'picture' | 'extraPicture';
+  getCachedCasePictures?: (caseNo: string) => JsonRecord[] | undefined;
+  onCacheCasePictures?: (caseNo: string, rows: JsonRecord[]) => void;
 }
 
-export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, category }) => {
+export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({
+  work,
+  category,
+  getCachedCasePictures,
+  onCacheCasePictures,
+}) => {
   const { settings, refreshLogs, sendToReupload, showToast } = useAppStore();
   const { showContextMenu } = useContextMenu();
 
@@ -66,6 +74,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
   const [items, setItems] = useState<GalleryItemState[]>([]);
   const [loadingList, setLoadingList] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
+  const [resolvedPicSeqs, setResolvedPicSeqs] = useState<string[]>([]);
   const [previewItem, setPreviewItem] = useState<GalleryItemState | null>(null);
 
   const reqSeqRef = useRef(0);
@@ -155,20 +164,37 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
     []
   );
 
-  const loadGallery = useCallback(async () => {
-    if (!caseNo) return;
+  const loadGallery = useCallback(async (forceRefresh = false) => {
+    if (!caseNo && category !== 'extraPicture') return;
     const seq = ++reqSeqRef.current;
     revokeAllObjectUrls();
     setPreviewItem(null);
     setLoadingList(true);
     setListError(null);
+    setResolvedPicSeqs([]);
     setItems([]);
 
     try {
-      const records = await queryWorkLinked(category, caseNo, opMonth || undefined);
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
+      let records: JsonRecord[];
+      if (category === 'extraPicture') {
+        const cachedCasePics = !forceRefresh && caseNo ? getCachedCasePictures?.(caseNo) : undefined;
+        const extraRes = await queryWorkExtraPictures(work, cachedCasePics);
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
+        records = extraRes.records;
+        setResolvedPicSeqs(extraRes.picSeqs);
+        if (caseNo && !cachedCasePics && extraRes.casePictures.length > 0) {
+          onCacheCasePictures?.(caseNo, extraRes.casePictures);
+        }
+      } else {
+        records = await queryWorkLinked(category, caseNo, opMonth || undefined);
+        if (!mountedRef.current || seq !== reqSeqRef.current) return;
+        if (category === 'picture' && caseNo) {
+          onCacheCasePictures?.(caseNo, records);
+        }
+      }
       void refreshLogs();
 
+      const isPicKind = category === 'picture' || category === 'extraPicture';
       const prepared: GalleryItemState[] = records.map((rec, idx) => {
         const rawPath = String(
           category === 'sign' ? rec.signPath ?? '' : rec.picPath ?? ''
@@ -176,7 +202,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
         const title = String(
           category === 'sign'
             ? rec.signTypeName ?? rec.signType ?? `签字 #${idx + 1}`
-            : rec.picTypeName ?? rec.picType ?? `图片 #${idx + 1}`
+            : rec.picTypeName ?? rec.picType ?? `${category === 'extraPicture' ? '附加图片' : '图片'} #${idx + 1}`
         );
         const picSeq = String(rec.picSeq ?? '').trim();
 
@@ -186,7 +212,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
         let initErr: string | null = null;
 
         try {
-          if (category === 'picture') {
+          if (isPicKind) {
             const target = resolvePicObsTarget(rec, work, settings);
             bucketName = target.bucketName;
             objectName = target.objectName;
@@ -202,7 +228,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
         }
 
         return {
-          key: `${category}-${idx}-${rawPath || picSeq}`,
+          key: `${category}-${idx}-${String(rec.id ?? '')}-${rawPath || picSeq}`,
           record: rec,
           title,
           picSeq: picSeq || objectName.replace(/\.[^.]+$/, ''),
@@ -246,7 +272,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
         setLoadingList(false);
       }
     }
-  }, [caseNo, category, defaultExt8, fetchSingleImage, opMonth, refreshLogs, revokeAllObjectUrls, settings, work]);
+  }, [caseNo, category, defaultExt8, fetchSingleImage, getCachedCasePictures, onCacheCasePictures, opMonth, refreshLogs, revokeAllObjectUrls, settings, work]);
 
   useEffect(() => {
     void loadGallery();
@@ -372,10 +398,17 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
           flexWrap: 'wrap',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <span style={{ fontWeight: 800, fontSize: 13.5, color: 'var(--ink)' }}>
-            {category === 'sign' ? '签字影像画廊（WO_SIGN_INFO）' : '工单图片画廊（WO_PIC_INFO）'}
+            {category === 'sign'
+              ? '签字影像画廊（WO_SIGN_INFO）'
+              : category === 'extraPicture'
+                ? '附加图片画廊（WO_PIC_INFO · 按 picSeq 排除本单图片）'
+                : '工单图片画廊（WO_PIC_INFO）'}
           </span>
+          {category === 'extraPicture' && resolvedPicSeqs.length > 0 && (
+            <span className="badge mono">picSeq: {resolvedPicSeqs.join(', ')}</span>
+          )}
           <span className="badge mono">共 {items.length} 份</span>
         </div>
 
@@ -383,7 +416,7 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
           type="button"
           className="btn btn-sm"
           disabled={loadingList}
-          onClick={() => void loadGallery()}
+          onClick={() => void loadGallery(true)}
         >
           <RefreshCw size={13} className={loadingList ? 'animate-spin' : ''} />
           全部刷新
@@ -410,7 +443,11 @@ export const WorkGalleryPanel: React.FC<WorkGalleryPanelProps> = ({ work, catego
           className="glass-card"
           style={{ textAlign: 'center', color: 'var(--muted)', padding: 36 }}
         >
-          当前工单暂无{category === 'sign' ? '签字' : '图片'}关联记录
+          {category === 'extraPicture'
+            ? resolvedPicSeqs.length === 0
+              ? '当前工单缺少受理流水（sysAccept），暂无附加图片记录'
+              : `按 picSeq (${resolvedPicSeqs.join(', ')}) 未查到「图片信息」之外的附加图片记录`
+            : `当前工单暂无${category === 'sign' ? '签字' : '图片'}关联记录`}
         </div>
       ) : (
         <div className="gallery-grid">

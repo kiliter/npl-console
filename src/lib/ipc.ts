@@ -1,33 +1,46 @@
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
-import type {
-  ApiLogEntry,
-  BatchRunItemRecord,
-  BatchRunSummary,
-  BootstrapPayload,
-  ConnectionSettings,
-  DecryptInterResultResponse,
-  JsonRecord,
-  KeyStatus,
-  LogAppKind,
-  LogDownloadRequest,
-  LogDownloadResponse,
-  LogInstanceEntry,
-  ObsDownloadRequest,
-  ObsDownloadResponse,
-  ObsUploadRequest,
-  ObsUploadResponse,
-  QueryHistoryEntry,
-  ReuploadHistoryEntry,
-  SignPicSaveRequest,
-  SignPicSaveResponse,
-  TableQueryRequest,
-  WorkQueryRequest,
-  WorkQueryResponse,
+import {
+  PDF_UPLOAD_FILE_LIMIT,
+  PDF_UPLOAD_LIMIT_BYTES,
+  type ApiLogEntry,
+  type BatchRunItemRecord,
+  type BatchRunSummary,
+  type BootstrapPayload,
+  type CertBatchRunItemRecord,
+  type CertBatchRunSummary,
+  type CertPhotoFolderScanResponse,
+  type CertPhotoReadResponse,
+  type ConnectionSettings,
+  type DebugLogStatus,
+  type DecryptInterResultResponse,
+  type JsonRecord,
+  type KeyStatus,
+  type LogAppKind,
+  type LogDownloadRequest,
+  type LogDownloadResponse,
+  type LogInstanceEntry,
+  type ObsDownloadRequest,
+  type ObsDownloadResponse,
+  type ObsUploadRequest,
+  type ObsUploadResponse,
+  type OptimizePdfRequest,
+  type OptimizePdfResponse,
+  type PdfOptimizeSummary,
+  type QueryHistoryEntry,
+  type ReuploadHistoryEntry,
+  type SignPicSaveRequest,
+  type SignPicSaveResponse,
+  type TableQueryRequest,
+  type WorkQueryRequest,
+  type WorkQueryResponse,
 } from '../types/ipc';
-import { base64ToUint8Array } from './formatters';
+import { base64ToUint8Array, formatByteSize, uint8ArrayToBase64 } from './formatters';
+import { loadPdfMeta } from './pdf/cache';
 import { sanitizeFileName } from './platform';
 
+export { PDF_UPLOAD_FILE_LIMIT, PDF_UPLOAD_LIMIT_BYTES };
+export type { OptimizePdfRequest, OptimizePdfResponse, PdfOptimizeSummary };
 export * from './formatters';
 export * from './platform';
 
@@ -43,6 +56,16 @@ export interface SaveBatchRunInput {
   repairedCount: number;
   uploadedCount: number;
   items: BatchRunItemRecord[];
+}
+
+export interface SaveCertBatchRunInput {
+  envName?: string;
+  folderPath: string;
+  onlyAbnormal: boolean;
+  totalOrders: number;
+  repairedCount: number;
+  uploadedCount: number;
+  items: CertBatchRunItemRecord[];
 }
 
 export interface ImportSigningKeyInput {
@@ -89,7 +112,7 @@ async function callIpc<T>(cmd: string, args?: Record<string, unknown>): Promise<
 
 export function createBrowserFallbackBootstrap(): BootstrapPayload {
   return {
-    appVersion: '2.1.0-preview',
+    appVersion: '2.2.0-preview',
     settings: {
       environments: [
         {
@@ -133,6 +156,7 @@ export function createBrowserFallbackBootstrap(): BootstrapPayload {
     apiLogs: [],
     reuploadHistory: [],
     batchRuns: [],
+    certBatchRuns: [],
   };
 }
 
@@ -193,6 +217,133 @@ export async function queryTable(request: TableQueryRequest): Promise<JsonRecord
   return callIpc<JsonRecord[]>('query_table', { request });
 }
 
+function normalizeValidPicSeqs(raw: unknown): string[] {
+  const text = String(raw ?? '').trim();
+  if (!text) return [];
+  const out: string[] = [];
+  for (const part of text.split(/[,;\s]+/)) {
+    const clean = part.trim();
+    if (!clean || clean === '0' || /^0+$/.test(clean)) continue;
+    if (!out.includes(clean)) out.push(clean);
+  }
+  return out;
+}
+
+function inferOpMonthFromTime(raw: unknown): string {
+  const text = String(raw ?? '').trim();
+  const m = text.match(/^(\d{4})[-/]?(0[1-9]|1[0-2])/);
+  return m ? `${m[1]}${m[2]}` : '';
+}
+
+export interface ExtraPicturesQueryResult {
+  records: JsonRecord[];
+  picSeqs: string[];
+  casePictures: JsonRecord[];
+}
+
+/**
+ * 查询工单「附加图片信息」：
+ * 取 WO_INFO 的受理流水 sysAccept（兼容 work.picSeq）作为 WO_PIC_INFO 的 picSeq 查询，
+ * 并排除 id 已在按 caseNo 查询的「图片信息」结果中的记录。
+ */
+export async function queryWorkExtraPictures(
+  work: JsonRecord,
+  preloadedCasePictures?: JsonRecord[]
+): Promise<ExtraPicturesQueryResult> {
+  const caseNo = String(work.caseNo ?? '').trim();
+  const rawMonth =
+    String(work.opMonth ?? '').trim() ||
+    inferOpMonthFromTime(work.opTime) ||
+    inferOpMonthFromTime(work.createTime);
+
+  const picSeqSet = new Set<string>([
+    ...normalizeValidPicSeqs(work.sysAccept),
+    ...normalizeValidPicSeqs(work.picSeq),
+  ]);
+
+  let casePictures: JsonRecord[] | undefined = preloadedCasePictures;
+
+  // 仅当工单自身未带 sysAccept / picSeq 时，才回退从按 caseNo 查询的图片记录里提取 picSeq
+  if (picSeqSet.size === 0 && caseNo) {
+    if (!casePictures) {
+      casePictures = await queryWorkLinked('picture', caseNo, rawMonth || undefined);
+    }
+    for (const row of casePictures) {
+      for (const seq of normalizeValidPicSeqs(row.picSeq)) {
+        picSeqSet.add(seq);
+      }
+    }
+  }
+
+  const picSeqs = Array.from(picSeqSet);
+  const effectiveMonth =
+    rawMonth ||
+    String(casePictures?.find((r) => String(r.opMonth ?? '').trim())?.opMonth ?? '').trim();
+
+  if (picSeqs.length === 0 || !effectiveMonth) {
+    return { records: [], picSeqs, casePictures: casePictures ?? [] };
+  }
+
+  // 1. 先按 { picSeq, opMonth } 查询 WO_PIC_INFO
+  const seqRowLists = await Promise.all(
+    picSeqs.map((seq) =>
+      queryTable({
+        table: 'wopicinfo',
+        picSeq: seq,
+        opMonth: effectiveMonth,
+      })
+    )
+  );
+  const allSeqRows = seqRowLists.flat();
+  if (allSeqRows.length === 0) {
+    return { records: [], picSeqs, casePictures: casePictures ?? [] };
+  }
+
+  // 2. 按 picSeq 查到记录后，复用或拉取按 caseNo 查询的「图片信息」并按 id 排除
+  if (!casePictures) {
+    casePictures = caseNo
+      ? await queryWorkLinked('picture', caseNo, effectiveMonth)
+      : [];
+  }
+
+  const caseIdSet = new Set<string>();
+  const caseFallbackPathSet = new Set<string>();
+  for (const rec of casePictures) {
+    const idStr = rec.id !== undefined && rec.id !== null ? String(rec.id).trim() : '';
+    if (idStr) {
+      caseIdSet.add(idStr);
+    }
+    const pathStr = String(rec.picPath ?? '').trim();
+    if (pathStr) {
+      caseFallbackPathSet.add(pathStr);
+    }
+  }
+
+  const seenOutKeys = new Set<string>();
+  const records: JsonRecord[] = [];
+  for (const row of allSeqRows) {
+    const idStr = row.id !== undefined && row.id !== null ? String(row.id).trim() : '';
+    const pathStr = String(row.picPath ?? '').trim();
+    if (idStr) {
+      if (caseIdSet.has(idStr) || seenOutKeys.has(`id:${idStr}`)) continue;
+      seenOutKeys.add(`id:${idStr}`);
+      records.push(row);
+    } else {
+      const fallbackKey = pathStr || JSON.stringify(row);
+      if (
+        (pathStr && caseFallbackPathSet.has(pathStr)) ||
+        seenOutKeys.has(`path:${fallbackKey}`)
+      ) {
+        continue;
+      }
+      seenOutKeys.add(`path:${fallbackKey}`);
+      records.push(row);
+    }
+  }
+
+  return { records, picSeqs, casePictures };
+}
+
 export async function decryptInterResult(
   rows: JsonRecord[],
   key: string
@@ -241,6 +392,161 @@ export async function backupFileLocally(
     bytesBase64,
     subDir,
   });
+}
+
+export async function optimizePdf(
+  request: OptimizePdfRequest
+): Promise<OptimizePdfResponse> {
+  if (!isTauriRuntime()) {
+    const rawBytes = base64ToUint8Array(request.bytesBase64);
+    const size = rawBytes.length;
+    const limit = request.limitBytes ?? PDF_UPLOAD_FILE_LIMIT;
+    return {
+      bytesBase64: request.bytesBase64,
+      level: 0,
+      label: '浏览器预览模式未压缩',
+      beforeSize: size,
+      afterSize: size,
+      fontsSubset: 0,
+      objectsMerged: 0,
+      lossy: false,
+      fits: size <= limit,
+      optimized: false,
+    };
+  }
+  return callIpc<OptimizePdfResponse>('optimize_pdf', { request });
+}
+
+export interface OptimizePdfSafelyOptions {
+  /** 已知的压缩前页数；传入可避免重复解析原件页数 */
+  expectedPageCount?: number;
+  /** 已知的原件 Base64；传入可避免重复编码 */
+  rawBase64?: string;
+  limitBytes?: number;
+  startLevel?: number;
+}
+
+export interface OptimizePdfSafelyResult {
+  bytes: Uint8Array;
+  bytesBase64: string;
+  summary: PdfOptimizeSummary;
+}
+
+/**
+ * 调用 Rust 内置 PDF 压缩引擎，并在前端使用 pdf.js（loadPdfMeta）核验页数与结构完整性。
+ * 若压缩后无法正常解析或页数与原件不一致，自动回退未压缩原件，绝不损坏单据。
+ */
+export async function optimizePdfBytesSafely(
+  rawBytes: Uint8Array,
+  options?: OptimizePdfSafelyOptions
+): Promise<OptimizePdfSafelyResult> {
+  const limitBytes = options?.limitBytes ?? PDF_UPLOAD_FILE_LIMIT;
+  const rawBase64 = options?.rawBase64 ?? uint8ArrayToBase64(rawBytes);
+
+  const buildFallback = (
+    label: string,
+    verifiedFallback = false
+  ): OptimizePdfSafelyResult => ({
+    bytes: rawBytes,
+    bytesBase64: rawBase64,
+    summary: {
+      level: 0,
+      label,
+      beforeSize: rawBytes.length,
+      afterSize: rawBytes.length,
+      fontsSubset: 0,
+      objectsMerged: 0,
+      lossy: false,
+      fits: rawBytes.length <= limitBytes,
+      optimized: false,
+      verifiedFallback,
+    },
+  });
+
+  if (!isTauriRuntime()) {
+    return buildFallback('浏览器预览模式未压缩');
+  }
+
+  let beforePageCount: number | null =
+    options?.expectedPageCount && options.expectedPageCount > 0
+      ? options.expectedPageCount
+      : null;
+
+  if (beforePageCount === null) {
+    try {
+      const meta = await loadPdfMeta(rawBytes);
+      beforePageCount = meta.pageCount;
+    } catch {
+      beforePageCount = null;
+    }
+  }
+
+  let res: OptimizePdfResponse;
+  try {
+    res = await optimizePdf({
+      bytesBase64: rawBase64,
+      limitBytes,
+      startLevel: options?.startLevel,
+    });
+  } catch {
+    return buildFallback('内置压缩调用异常，已保留原件', true);
+  }
+
+  if (!res.optimized) {
+    return {
+      bytes: rawBytes,
+      bytesBase64: rawBase64,
+      summary: {
+        level: res.level,
+        label: res.label || '无需压缩，已保留原件',
+        beforeSize: res.beforeSize || rawBytes.length,
+        afterSize: rawBytes.length,
+        fontsSubset: res.fontsSubset,
+        objectsMerged: res.objectsMerged,
+        lossy: res.lossy,
+        fits: rawBytes.length <= limitBytes,
+        optimized: false,
+      },
+    };
+  }
+
+  try {
+    const optimizedBytes = base64ToUint8Array(res.bytesBase64);
+    const afterMeta = await loadPdfMeta(optimizedBytes);
+    const pageCountValid =
+      afterMeta.pageCount > 0 &&
+      (beforePageCount === null || afterMeta.pageCount === beforePageCount);
+    if (!pageCountValid) {
+      return buildFallback('压缩校验未通过，已保留原件', true);
+    }
+    return {
+      bytes: optimizedBytes,
+      bytesBase64: res.bytesBase64,
+      summary: {
+        level: res.level,
+        label: res.label,
+        beforeSize: res.beforeSize || rawBytes.length,
+        afterSize: optimizedBytes.length,
+        fontsSubset: res.fontsSubset,
+        objectsMerged: res.objectsMerged,
+        lossy: res.lossy,
+        fits: optimizedBytes.length <= limitBytes,
+        optimized: true,
+      },
+    };
+  } catch {
+    return buildFallback('压缩校验未通过，已保留原件', true);
+  }
+}
+
+/**
+ * 格式化 PDF 压缩结果简述，供 Toast 与紧凑标签复用。
+ */
+export function formatPdfOptimizeBrief(summary: PdfOptimizeSummary): string {
+  if (summary.optimized && summary.afterSize < summary.beforeSize) {
+    return `${formatByteSize(summary.beforeSize)} → ${formatByteSize(summary.afterSize)} · ${summary.label}`;
+  }
+  return `${formatByteSize(summary.afterSize)} · ${summary.label}`;
 }
 
 // ==================== 4. 补传、日志、监视器、批量修复 IPC ====================
@@ -293,6 +599,77 @@ export async function listBatchRuns(limit?: number): Promise<BatchRunSummary[]> 
   return callIpc<BatchRunSummary[]>('list_batch_runs', { limit });
 }
 
+export async function scanCertPhotoFolder(
+  dirPath: string
+): Promise<CertPhotoFolderScanResponse> {
+  return callIpc<CertPhotoFolderScanResponse>('scan_cert_photo_folder', { dirPath });
+}
+
+export async function readCertPhotoFile(
+  dirPath: string,
+  fileName: string
+): Promise<CertPhotoReadResponse> {
+  return callIpc<CertPhotoReadResponse>('read_cert_photo_file', { dirPath, fileName });
+}
+
+export async function saveCertBatchRun(
+  input: SaveCertBatchRunInput
+): Promise<CertBatchRunSummary> {
+  return callIpc<CertBatchRunSummary>('save_cert_batch_run', {
+    envName: input.envName,
+    folderPath: input.folderPath,
+    onlyAbnormal: input.onlyAbnormal,
+    totalOrders: input.totalOrders,
+    repairedCount: input.repairedCount,
+    uploadedCount: input.uploadedCount,
+    items: input.items,
+  });
+}
+
+export async function listCertBatchRuns(limit?: number): Promise<CertBatchRunSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return callIpc<CertBatchRunSummary[]>('list_cert_batch_runs', { limit });
+}
+
+// ==================== 4.5 调试与性能日志 IPC ====================
+
+const BROWSER_FALLBACK_DEBUG_LOG_STATUS: DebugLogStatus = {
+  logPath: '~/.config/npl-maintenance/debug-logs/perf-debug.jsonl (浏览器预览模式)',
+  logDir: '~/.config/npl-maintenance/debug-logs',
+  exists: false,
+  sizeBytes: 0,
+  lineCount: 0,
+  updatedAt: null,
+};
+
+export async function appendDebugLogs(entries: string[]): Promise<DebugLogStatus> {
+  if (!isTauriRuntime()) {
+    return BROWSER_FALLBACK_DEBUG_LOG_STATUS;
+  }
+  return callIpc<DebugLogStatus>('append_debug_logs', { entries });
+}
+
+export async function getDebugLogStatus(): Promise<DebugLogStatus> {
+  if (!isTauriRuntime()) {
+    return BROWSER_FALLBACK_DEBUG_LOG_STATUS;
+  }
+  return callIpc<DebugLogStatus>('get_debug_log_status');
+}
+
+export async function clearDebugLogs(): Promise<DebugLogStatus> {
+  if (!isTauriRuntime()) {
+    return BROWSER_FALLBACK_DEBUG_LOG_STATUS;
+  }
+  return callIpc<DebugLogStatus>('clear_debug_logs');
+}
+
+export async function readDebugLogs(tailLines?: number): Promise<string> {
+  if (!isTauriRuntime()) {
+    return '';
+  }
+  return callIpc<string>('read_debug_logs', { tailLines });
+}
+
 // ==================== 5. 对话框与本地文件保存助手 ====================
 
 export interface FileFilter {
@@ -322,6 +699,16 @@ export async function pickOpenFilePath(
     multiple: false,
     title,
     filters,
+  });
+  return typeof selected === 'string' && selected.length > 0 ? selected : null;
+}
+
+export async function pickDirectoryPath(title?: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: true,
+    multiple: false,
+    title,
   });
   return typeof selected === 'string' && selected.length > 0 ? selected : null;
 }

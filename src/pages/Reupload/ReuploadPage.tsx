@@ -2,11 +2,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Button,
   Card,
-  Empty,
   Input,
   Segmented,
   Space,
-  Table,
   Tag,
   Tooltip,
   Typography,
@@ -26,6 +24,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
+import { AppDataTable } from '../../components/Table/AppDataTable';
 import type { ReuploadHistoryEntry } from '../../types/ipc';
 import { formatByteSize } from '../../lib/ipc';
 import { copyTextToClipboard } from '../../lib/platform';
@@ -366,9 +365,9 @@ export const ReuploadPage: React.FC = () => {
             </Space>
           }
         >
-          <Table<ReuploadHistoryEntry>
+          <AppDataTable<ReuploadHistoryEntry>
             rowKey="id"
-            size="small"
+            selectedRowKey={drawerEntry?.id ?? null}
             columns={columns}
             dataSource={filteredHistory}
             scroll={{ x: 'max-content' }}
@@ -378,105 +377,96 @@ export const ReuploadPage: React.FC = () => {
               pageSizeOptions: [15, 30, 50, 100],
               showTotal: (total) => `共 ${total} 条补传记录`,
             }}
-            locale={{
-              emptyText: (
-                <Empty
-                  image={Empty.PRESENTED_IMAGE_SIMPLE}
-                  description={
-                    reuploadHistory.length === 0
-                      ? '暂无补传记录，点击上方「甩单签字图片补传」发起首次推送'
-                      : '当前筛选条件下没有匹配的补传记录'
-                  }
-                />
-              ),
+            emptyText={
+              reuploadHistory.length === 0
+                ? '暂无补传记录，点击上方「甩单签字图片补传」发起首次推送'
+                : '当前筛选条件下没有匹配的补传记录'
+            }
+            onRowClick={(record) => setDrawerEntry(record)}
+            onRowContextMenu={(record, _idx, e) => {
+              showContextMenu(e, [
+                {
+                  type: 'header',
+                  label: `补传记录 #${record.id} · ${record.success ? '成功' : '失败'}`,
+                },
+                {
+                  key: 'view',
+                  label: '查看请求与响应详情',
+                  icon: <Eye size={13} />,
+                  onClick: () => setDrawerEntry(record),
+                },
+                {
+                  key: 'retry',
+                  label: '复用参数重新发起补传',
+                  icon: <RotateCcw size={13} />,
+                  onClick: () =>
+                    openNewSignModal({
+                      crmId: record.crmId,
+                      region: record.region,
+                      picSeq: record.picSeq,
+                      custType: record.custType || '3',
+                      signType: record.signType || '1',
+                    }),
+                },
+                { type: 'divider' },
+                record.crmId
+                  ? {
+                      key: 'copy-crm',
+                      label: `复制 crmId (${record.crmId})`,
+                      icon: <Copy size={13} />,
+                      onClick: () => copyText(record.crmId, 'crmId'),
+                    }
+                  : null,
+                record.picSeq
+                  ? {
+                      key: 'copy-seq',
+                      label: `复制 picSeq (${record.picSeq})`,
+                      icon: <Copy size={13} />,
+                      onClick: () => copyText(record.picSeq, 'picSeq'),
+                    }
+                  : null,
+                record.picMD5
+                  ? {
+                      key: 'copy-md5',
+                      label: '复制 32 位 picMD5',
+                      icon: <Copy size={13} />,
+                      onClick: () => copyText(record.picMD5, 'picMD5'),
+                    }
+                  : null,
+                record.requestUrl
+                  ? {
+                      key: 'copy-url',
+                      label: '复制请求 URL',
+                      icon: <Copy size={13} />,
+                      onClick: () => copyText(record.requestUrl, '请求 URL'),
+                    }
+                  : null,
+                record.responseDetail || record.message
+                  ? {
+                      key: 'copy-res',
+                      label: '复制响应详情',
+                      icon: <Code2 size={13} />,
+                      onClick: () =>
+                        copyText(record.responseDetail || record.message, '响应详情'),
+                    }
+                  : null,
+                { type: 'divider' },
+                record.crmId
+                  ? {
+                      key: 'go-work',
+                      label: '在「工单核查」按受理流水查询',
+                      icon: <Search size={13} />,
+                      onClick: () => sendToWorkQuery('sysAccept', record.crmId, true),
+                    }
+                  : null,
+                {
+                  key: 'refresh',
+                  label: '刷新 SQLite 补传流水',
+                  icon: <RefreshCw size={13} />,
+                  onClick: () => void handleRefresh(),
+                },
+              ]);
             }}
-            onRow={(record) => ({
-              onClick: () => setDrawerEntry(record),
-              onContextMenu: (e) => {
-                showContextMenu(e, [
-                  {
-                    type: 'header',
-                    label: `补传记录 #${record.id} · ${record.success ? '成功' : '失败'}`,
-                  },
-                  {
-                    key: 'view',
-                    label: '查看请求与响应详情',
-                    icon: <Eye size={13} />,
-                    onClick: () => setDrawerEntry(record),
-                  },
-                  {
-                    key: 'retry',
-                    label: '复用参数重新发起补传',
-                    icon: <RotateCcw size={13} />,
-                    onClick: () =>
-                      openNewSignModal({
-                        crmId: record.crmId,
-                        region: record.region,
-                        picSeq: record.picSeq,
-                        custType: record.custType || '3',
-                        signType: record.signType || '1',
-                      }),
-                  },
-                  { type: 'divider' },
-                  record.crmId
-                    ? {
-                        key: 'copy-crm',
-                        label: `复制 crmId (${record.crmId})`,
-                        icon: <Copy size={13} />,
-                        onClick: () => copyText(record.crmId, 'crmId'),
-                      }
-                    : null,
-                  record.picSeq
-                    ? {
-                        key: 'copy-seq',
-                        label: `复制 picSeq (${record.picSeq})`,
-                        icon: <Copy size={13} />,
-                        onClick: () => copyText(record.picSeq, 'picSeq'),
-                      }
-                    : null,
-                  record.picMD5
-                    ? {
-                        key: 'copy-md5',
-                        label: '复制 32 位 picMD5',
-                        icon: <Copy size={13} />,
-                        onClick: () => copyText(record.picMD5, 'picMD5'),
-                      }
-                    : null,
-                  record.requestUrl
-                    ? {
-                        key: 'copy-url',
-                        label: '复制请求 URL',
-                        icon: <Copy size={13} />,
-                        onClick: () => copyText(record.requestUrl, '请求 URL'),
-                      }
-                    : null,
-                  record.responseDetail || record.message
-                    ? {
-                        key: 'copy-res',
-                        label: '复制响应详情',
-                        icon: <Code2 size={13} />,
-                        onClick: () => copyText(record.responseDetail || record.message, '响应详情'),
-                      }
-                    : null,
-                  { type: 'divider' },
-                  record.crmId
-                    ? {
-                        key: 'go-work',
-                        label: '在「工单核查」按受理流水查询',
-                        icon: <Search size={13} />,
-                        onClick: () => sendToWorkQuery('sysAccept', record.crmId, true),
-                      }
-                    : null,
-                  {
-                    key: 'refresh',
-                    label: '刷新 SQLite 补传流水',
-                    icon: <RefreshCw size={13} />,
-                    onClick: () => void handleRefresh(),
-                  },
-                ]);
-              },
-              style: { cursor: 'pointer' },
-            })}
           />
         </Card>
       </div>

@@ -1,11 +1,14 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   backupFileLocally,
   extractErrorMessage,
   formatByteSize,
+  formatPdfOptimizeBrief,
   isTauriRuntime,
+  optimizePdfBytesSafely,
   saveBytesWithDialog,
   uploadObsFile,
+  type PdfOptimizeSummary,
 } from '../../lib/ipc';
 import { sanitizeFileName } from '../../lib/platform';
 import {
@@ -27,6 +30,12 @@ export interface UseEditorExportUploadOptions {
   setRepairDirty: (dirty: boolean) => void;
   refreshLogs: () => Promise<void>;
   showToast: (text: string, isError?: boolean) => void;
+}
+
+interface PreparedUploadArtifact {
+  bytesBase64: string;
+  size: number;
+  summary: PdfOptimizeSummary;
 }
 
 /**
@@ -54,6 +63,68 @@ export function useEditorExportUpload({
   const [uploadPhrase, setUploadPhrase] = useState('');
   const [uploadingObs, setUploadingObs] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [preparingUpload, setPreparingUpload] = useState(false);
+  const [preparedUpload, setPreparedUpload] = useState<PreparedUploadArtifact | null>(null);
+  const [prepareError, setPrepareError] = useState<string | null>(null);
+
+  const prepareSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      prepareSeqRef.current += 1;
+    };
+  }, []);
+
+  const runPrepareUpload = useCallback(async () => {
+    if (!newDoc) {
+      setPreparedUpload(null);
+      setPrepareError(null);
+      setPreparingUpload(false);
+      return;
+    }
+    const seq = ++prepareSeqRef.current;
+    setPreparingUpload(true);
+    setPreparedUpload(null);
+    setPrepareError(null);
+    try {
+      const { base64, bytes } = await composeEditedPdfBase64(
+        newDoc.bytes,
+        overlays,
+        pageOps,
+        erasedRegions,
+      );
+      if (!mountedRef.current || seq !== prepareSeqRef.current) return;
+      const optimized = await optimizePdfBytesSafely(bytes, { rawBase64: base64 });
+      if (!mountedRef.current || seq !== prepareSeqRef.current) return;
+      setPreparedUpload({
+        bytesBase64: optimized.bytesBase64,
+        size: optimized.bytes.length,
+        summary: optimized.summary,
+      });
+    } catch (err) {
+      if (!mountedRef.current || seq !== prepareSeqRef.current) return;
+      setPrepareError(`合成与内置压缩失败：${extractErrorMessage(err)}`);
+    } finally {
+      if (mountedRef.current && seq === prepareSeqRef.current) {
+        setPreparingUpload(false);
+      }
+    }
+  }, [newDoc, overlays, pageOps, erasedRegions]);
+
+  // 弹窗打开或编辑态变化时自动预合成与内置压缩；弹窗关闭时清理缓存释放大字节
+  useEffect(() => {
+    if (!uploadModalOpen || !newDoc) {
+      prepareSeqRef.current += 1;
+      setPreparingUpload(false);
+      setPreparedUpload(null);
+      setPrepareError(null);
+      return;
+    }
+    void runPrepareUpload();
+  }, [uploadModalOpen, newDoc, runPrepareUpload]);
 
   const handleExportLocalPdf = useCallback(async () => {
     if (!newDoc) {
@@ -68,16 +139,19 @@ export function useEditorExportUpload({
         pageOps,
         erasedRegions,
       );
+      const optimized = await optimizePdfBytesSafely(bytes, { rawBase64: base64 });
       const safeName = sanitizeFileName(`${newDoc.caseNo}_repaired.pdf`, 'repaired.pdf');
       const savedPath = await saveBytesWithDialog(
         safeName,
-        base64,
+        optimized.bytesBase64,
         'application/pdf',
         [{ name: 'PDF 文档', extensions: ['pdf'] }],
       );
       if (savedPath) {
         setRepairDirty(false);
-        showToast(`已导出修复 PDF 副本（${formatByteSize(bytes.length)}）：${savedPath}`);
+        showToast(
+          `已导出修复件（${formatPdfOptimizeBrief(optimized.summary)}）：${savedPath}`,
+        );
       }
     } catch (err) {
       showToast(`导出本地 PDF 失败：${extractErrorMessage(err)}`, true);
@@ -139,7 +213,7 @@ export function useEditorExportUpload({
   }, [newDoc, backingUp, showToast]);
 
   const handleConfirmUploadObs = useCallback(async () => {
-    if (!newDoc || uploadingObs) return;
+    if (!newDoc || uploadingObs || preparingUpload) return;
     if (!uploadBucket.trim() || !uploadObject.trim()) {
       setUploadError('目标 OBS 桶名与对象名不能为空');
       return;
@@ -155,18 +229,30 @@ export function useEditorExportUpload({
     setUploadingObs(true);
     setUploadError(null);
     try {
-      const { base64 } = await composeEditedPdfBase64(
-        newDoc.bytes,
-        overlays,
-        pageOps,
-        erasedRegions,
-      );
+      let bytesBase64: string;
+      let finalSize: number;
+      if (preparedUpload) {
+        bytesBase64 = preparedUpload.bytesBase64;
+        finalSize = preparedUpload.size;
+      } else {
+        const composed = await composeEditedPdfBase64(
+          newDoc.bytes,
+          overlays,
+          pageOps,
+          erasedRegions,
+        );
+        const optimized = await optimizePdfBytesSafely(composed.bytes, {
+          rawBase64: composed.base64,
+        });
+        bytesBase64 = optimized.bytesBase64;
+        finalSize = optimized.bytes.length;
+      }
       const res = await uploadObsFile({
         bucketName: uploadBucket.trim(),
         objectName: uploadObject.trim(),
         ext8: uploadExt8.trim() || '0',
         fileName: uploadObject.trim(),
-        bytesBase64: base64,
+        bytesBase64,
       });
       void refreshLogs();
       if (!res.success) {
@@ -176,7 +262,7 @@ export function useEditorExportUpload({
       setRepairDirty(false);
       setUploadModalOpen(false);
       showToast(
-        `覆盖上传 OBS 成功（${uploadBucket.trim()} / ${uploadObject.trim()} · ${res.durationMs}ms）`,
+        `覆盖上传 OBS 成功（${uploadBucket.trim()} / ${uploadObject.trim()} · ${formatByteSize(finalSize)} · ${res.durationMs}ms）`,
       );
     } catch (err) {
       setUploadError(`覆盖上传 OBS 异常：${extractErrorMessage(err)}`);
@@ -187,6 +273,8 @@ export function useEditorExportUpload({
   }, [
     newDoc,
     uploadingObs,
+    preparingUpload,
+    preparedUpload,
     uploadBucket,
     uploadObject,
     uploadExt8,
@@ -222,6 +310,10 @@ export function useEditorExportUpload({
     setUploadPhrase,
     uploadingObs,
     uploadError,
+    preparingUpload,
+    optimizeInfo: preparedUpload?.summary ?? null,
+    prepareError,
+    retryPrepareUpload: runPrepareUpload,
     openUploadModal,
     handleBackupOriginal,
     handleConfirmUploadObs,

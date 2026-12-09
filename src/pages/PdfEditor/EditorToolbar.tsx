@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Badge, Button, Input, Slider, Space, Switch, Tag, Tooltip } from 'antd';
+import { Badge, Button, Input, Space, Switch, Tag, Tooltip } from 'antd';
 import {
   CheckCircle2,
   CloudDownload,
@@ -9,11 +9,10 @@ import {
   Redo2,
   Undo2,
   Wand2,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
+import { PdfZoomControl } from '../../components/Pdf';
 import type { AutoFillSuggestion } from '../../lib/pdfEngine';
-import { clamp, formatSignatureAlignTagText } from './editorHelpers';
+import { formatSignatureAlignTagText } from './editorHelpers';
 import type { SignatureAlignInfo } from './types';
 
 export interface EditorToolbarProps {
@@ -188,46 +187,20 @@ export const EditorToolbar: React.FC<EditorToolbarProps> = React.memo(
             </Space>
           </Tooltip>
 
-          {/* 紧凑缩放控件（100% = 自适应列宽完整显示） */}
-          <Space size={2} align="center">
-            <Tooltip title="双栏同步缩小 (Ctrl/⌘ + 滚轮)">
-              <Button
-                size="small"
-                disabled={zoomPercent <= 60}
-                icon={<ZoomOut size={12} />}
-                onClick={() => onChangeZoom(clamp(zoomPercent - 15, 60, 200))}
-              />
-            </Tooltip>
-            <div style={{ width: 58, display: 'flex', alignItems: 'center' }}>
-              <Slider
-                min={60}
-                max={200}
-                step={5}
-                value={zoomPercent}
-                onChange={onChangeZoom}
-                tooltip={{ formatter: (v) => (v === 100 ? '100%（适应列宽）' : `${v}%`) }}
-                style={{ width: '100%', margin: '0 3px' }}
-              />
-            </div>
-            <Tooltip title="一键适应列宽 (100%)">
-              <Button
-                size="small"
-                className="mono"
-                style={{ minWidth: 42, paddingInline: 4, fontSize: 11 }}
-                onClick={() => onChangeZoom(100)}
-              >
-                {zoomPercent}%
-              </Button>
-            </Tooltip>
-            <Tooltip title="双栏同步放大 (Ctrl/⌘ + 滚轮)">
-              <Button
-                size="small"
-                disabled={zoomPercent >= 200}
-                icon={<ZoomIn size={12} />}
-                onClick={() => onChangeZoom(clamp(zoomPercent + 15, 60, 200))}
-              />
-            </Tooltip>
-          </Space>
+          {/* 统一复用紧凑缩放控件（100% = 完整一页） */}
+          <PdfZoomControl
+            zoom={zoomPercent}
+            min={60}
+            max={200}
+            step={15}
+            showSlider
+            sliderWidth={58}
+            sliderStep={5}
+            resetTooltip="100%（完整一页）"
+            zoomOutTooltip="双栏同步缩小 (Ctrl/⌘ + 滚轮)"
+            zoomInTooltip="双栏同步放大 (Ctrl/⌘ + 滚轮)"
+            onChange={onChangeZoom}
+          />
 
           <Tooltip title="撤销 (Ctrl/⌘+Z)">
             <Button size="small" disabled={!canUndo} icon={<Undo2 size={12} />} onClick={onUndo} />

@@ -1,6 +1,6 @@
 export type ThemeId = 'crystal-aurora' | 'glacier-mint' | 'swiss-archival';
 
-export type NavId = 'work' | 'tables' | 'logs' | 'editor' | 'batch' | 'reupload';
+export type NavId = 'work' | 'tables' | 'logs' | 'editor' | 'batch' | 'reupload' | 'certBatch';
 
 export type WorkCategory = 'work' | 'message' | 'sign' | 'picture';
 
@@ -55,6 +55,7 @@ export interface BootstrapPayload {
   apiLogs: ApiLogEntry[];
   reuploadHistory: ReuploadHistoryEntry[];
   batchRuns: BatchRunSummary[];
+  certBatchRuns: CertBatchRunSummary[];
 }
 
 export interface QueryHistoryEntry {
@@ -124,6 +125,42 @@ export interface ObsUploadResponse {
   body: string;
   durationMs: number;
   success: boolean;
+}
+
+export const PDF_UPLOAD_LIMIT_BYTES = 2 * 1024 * 1024;
+export const PDF_UPLOAD_FILE_LIMIT = PDF_UPLOAD_LIMIT_BYTES - 8 * 1024; // 2088960
+
+export interface OptimizePdfRequest {
+  bytesBase64: string;
+  limitBytes?: number;
+  startLevel?: number;
+}
+
+export interface OptimizePdfResponse {
+  bytesBase64: string;
+  level: number;
+  label: string;
+  beforeSize: number;
+  afterSize: number;
+  fontsSubset: number;
+  objectsMerged: number;
+  lossy: boolean;
+  fits: boolean;
+  optimized: boolean;
+}
+
+export interface PdfOptimizeSummary {
+  level: number;
+  label: string;
+  beforeSize: number;
+  afterSize: number;
+  fontsSubset: number;
+  objectsMerged: number;
+  lossy: boolean;
+  fits: boolean;
+  optimized: boolean;
+  /** 前端页数/解析核验失败后是否触发了安全回退 */
+  verifiedFallback?: boolean;
 }
 
 export interface SignPicSaveRequest {
@@ -240,4 +277,53 @@ export interface BatchRunSummary {
   repairedCount: number;
   uploadedCount: number;
   items: BatchRunItemRecord[];
+}
+
+export interface DebugLogStatus {
+  logPath: string;
+  logDir: string;
+  exists: boolean;
+  sizeBytes: number;
+  lineCount: number;
+  updatedAt?: string | null;
+}
+
+export interface CertPhotoFileEntry {
+  orderNo: string;
+  fileName: string;
+  sizeBytes: number;
+}
+
+export interface CertPhotoFolderScanResponse {
+  dirPath: string;
+  files: CertPhotoFileEntry[];
+  ignoredCount: number;
+}
+
+export interface CertPhotoReadResponse {
+  bytesBase64: string;
+  size: number;
+}
+
+export interface CertBatchRunItemRecord {
+  orderNo: string;
+  status: string;
+  caseNo: string;
+  pdfObject: string;
+  picSeq: string;
+  picObject: string;
+  auditStatus: string;
+  summary: string;
+}
+
+export interface CertBatchRunSummary {
+  id: number;
+  createdAt: string;
+  envName: string;
+  folderPath: string;
+  onlyAbnormal: boolean;
+  totalOrders: number;
+  repairedCount: number;
+  uploadedCount: number;
+  items: CertBatchRunItemRecord[];
 }

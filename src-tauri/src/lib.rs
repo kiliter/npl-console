@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod db;
 pub mod jks;
 pub mod models;
+pub mod pdf_opt;
 pub mod sm4;
 
 use std::fs::OpenOptions;
@@ -71,6 +72,15 @@ pub fn run() {
             commands::clear_api_logs,
             commands::save_batch_run,
             commands::list_batch_runs,
+            commands::scan_cert_photo_folder,
+            commands::read_cert_photo_file,
+            commands::save_cert_batch_run,
+            commands::list_cert_batch_runs,
+            commands::optimize_pdf,
+            commands::append_debug_logs,
+            commands::get_debug_log_status,
+            commands::clear_debug_logs,
+            commands::read_debug_logs,
         ])
         .run(tauri::generate_context!())
     {

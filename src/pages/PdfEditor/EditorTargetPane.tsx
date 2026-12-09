@@ -13,7 +13,6 @@ import { useContextMenu } from '../../components/ContextMenu';
 import type { PdfAnalyzedPage, PdfDetectedImage } from '../../lib/pdfEngine';
 import {
   PdfThumbnailRail,
-  computeFitWidthScale,
   type PdfThumbnailRailHandle,
 } from '../../components/Pdf';
 import { EditorTargetPageItem } from './EditorTargetPageItem';
@@ -35,7 +34,7 @@ export interface EditorTargetPaneProps {
   workingTargetToken: number;
   newPage: number; // 1-based
   zoomPercent: number;
-  fitInnerWidth: number;
+  sharedFitScale: number;
   isDirty: boolean;
   displayedOverlays: EditorOverlay[];
   erasedRegions: EditorErasedRegion[];
@@ -83,7 +82,7 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
     workingTargetToken,
     newPage,
     zoomPercent,
-    fitInnerWidth,
+    sharedFitScale,
     isDirty,
     displayedOverlays,
     erasedRegions,
@@ -190,6 +189,7 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
     );
 
     const scale = zoomPercent / 100;
+    const pageZoomScale = sharedFitScale * scale;
     const totalPages = workingTargetPages.length || newDoc?.meta.pageCount || 1;
 
     return (
@@ -375,47 +375,43 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
           style={{ gap: 14, padding: 14, paddingBottom: 32, alignItems: 'flex-start' }}
         >
           {newDoc && workingTargetBytes && workingTargetPages.length > 0 ? (
-            workingTargetPages.map((page) => {
-              const pageZoomScale =
-                computeFitWidthScale(fitInnerWidth, page.widthPt, 0.35, 1.8) * scale;
-              return (
-                <EditorTargetPageItem
-                  key={`${workingTargetToken}-${page.pageIndex}`}
-                  pdfBytes={workingTargetBytes}
-                  docToken={workingTargetToken}
-                  page={page}
-                  totalPages={totalPages}
-                  activePage={newPage}
-                  zoomScale={pageZoomScale}
-                  isPadded={paddedSet.has(page.pageIndex)}
-                  pageOverlays={overlaysByPage.get(page.pageIndex) ?? EMPTY_OVERLAYS}
-                  pageErasedRegions={erasedByPage.get(page.pageIndex) ?? EMPTY_ERASED}
-                  assetMap={assetMap}
-                  selectedOverlayId={selectedOverlayId}
-                  selectedTargetNativeImg={selectedTargetNativeImg}
-                  scrollRootRef={newColBodyRef}
-                  setWrapperRef={setWrapperRef}
-                  setPaperRef={setPaperRef}
-                  onRotatePage={onRotatePage}
-                  onDuplicatePage={onDuplicatePage}
-                  onSelectOverlay={onSelectOverlay}
-                  onSelectTargetNativeImg={onSelectTargetNativeImg}
-                  onStartOverlayDrag={onStartOverlayDrag}
-                  onInspectOverlay={onInspectOverlay}
-                  onFlipOverlayHorizontal={onFlipOverlayHorizontal}
-                  onDuplicateOverlay={onDuplicateOverlay}
-                  onToggleOverlayWhiteBg={onToggleOverlayWhiteBg}
-                  onDeleteOverlay={onDeleteOverlay}
-                  onInspectTargetImage={onInspectTargetImage}
-                  onCopyTargetImageBase64={onCopyTargetImageBase64}
-                  onExtractTargetImageToShared={onExtractTargetImageToShared}
-                  onDeleteTargetImage={onDeleteTargetImage}
-                  onRestoreErasedRegion={onRestoreErasedRegion}
-                  onRestorePageErasedRegions={onRestorePageErasedRegions}
-                  onPageRendered={onPageRendered}
-                />
-              );
-            })
+            workingTargetPages.map((page) => (
+              <EditorTargetPageItem
+                key={`${workingTargetToken}-${page.pageIndex}`}
+                pdfBytes={workingTargetBytes}
+                docToken={workingTargetToken}
+                page={page}
+                totalPages={totalPages}
+                activePage={newPage}
+                zoomScale={pageZoomScale}
+                isPadded={paddedSet.has(page.pageIndex)}
+                pageOverlays={overlaysByPage.get(page.pageIndex) ?? EMPTY_OVERLAYS}
+                pageErasedRegions={erasedByPage.get(page.pageIndex) ?? EMPTY_ERASED}
+                assetMap={assetMap}
+                selectedOverlayId={selectedOverlayId}
+                selectedTargetNativeImg={selectedTargetNativeImg}
+                scrollRootRef={newColBodyRef}
+                setWrapperRef={setWrapperRef}
+                setPaperRef={setPaperRef}
+                onRotatePage={onRotatePage}
+                onDuplicatePage={onDuplicatePage}
+                onSelectOverlay={onSelectOverlay}
+                onSelectTargetNativeImg={onSelectTargetNativeImg}
+                onStartOverlayDrag={onStartOverlayDrag}
+                onInspectOverlay={onInspectOverlay}
+                onFlipOverlayHorizontal={onFlipOverlayHorizontal}
+                onDuplicateOverlay={onDuplicateOverlay}
+                onToggleOverlayWhiteBg={onToggleOverlayWhiteBg}
+                onDeleteOverlay={onDeleteOverlay}
+                onInspectTargetImage={onInspectTargetImage}
+                onCopyTargetImageBase64={onCopyTargetImageBase64}
+                onExtractTargetImageToShared={onExtractTargetImageToShared}
+                onDeleteTargetImage={onDeleteTargetImage}
+                onRestoreErasedRegion={onRestoreErasedRegion}
+                onRestorePageErasedRegions={onRestorePageErasedRegions}
+                onPageRendered={onPageRendered}
+              />
+            ))
           ) : (
             <Card
               className="v4-card"

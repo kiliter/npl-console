@@ -94,6 +94,9 @@ const PdfThumbnailRailBase = React.forwardRef<
     const suppressUntilRef = useRef<number>(0);
     const expectedProgrammaticPosRef = useRef<number | null>(null);
     const isSmoothScrollingRef = useRef<boolean>(false);
+    const prevActiveIndexRef = useRef<number>(activePageIndex);
+    const cachedMaxScrollRef = useRef<number>(-1);
+    const lastWrittenPosRef = useRef<number>(-1);
 
     const isHorizontal = orientation === 'horizontal';
     const maxWidth = thumbnailMaxWidth ?? (isHorizontal ? 96 : 144);
@@ -134,6 +137,42 @@ const PdfThumbnailRailBase = React.forwardRef<
       [],
     );
 
+    const refreshCachedMaxScroll = useCallback(() => {
+      const el = internalScrollRef.current;
+      if (!el) {
+        cachedMaxScrollRef.current = -1;
+        return;
+      }
+      cachedMaxScrollRef.current = Math.max(
+        0,
+        isHorizontal
+          ? el.scrollWidth - el.clientWidth
+          : el.scrollHeight - el.clientHeight,
+      );
+    }, [isHorizontal]);
+
+    useEffect(() => {
+      lastWrittenPosRef.current = -1;
+      const el = internalScrollRef.current;
+      if (!el) {
+        cachedMaxScrollRef.current = -1;
+        return;
+      }
+      refreshCachedMaxScroll();
+      const rafId = requestAnimationFrame(refreshCachedMaxScroll);
+      if (typeof ResizeObserver === 'undefined') {
+        return () => cancelAnimationFrame(rafId);
+      }
+      const ro = new ResizeObserver(() => {
+        refreshCachedMaxScroll();
+      });
+      ro.observe(el);
+      return () => {
+        cancelAnimationFrame(rafId);
+        ro.disconnect();
+      };
+    }, [pages.length, docToken, bytesFp, isHorizontal, refreshCachedMaxScroll]);
+
     const releaseProgrammaticLock = useCallback(() => {
       suppressUntilRef.current = 0;
       expectedProgrammaticPosRef.current = null;
@@ -143,9 +182,16 @@ const PdfThumbnailRailBase = React.forwardRef<
     const getScrollRatio = useCallback((): number => {
       const el = internalScrollRef.current;
       if (!el) return 0;
-      const maxScroll = isHorizontal
-        ? el.scrollWidth - el.clientWidth
-        : el.scrollHeight - el.clientHeight;
+      let maxScroll = cachedMaxScrollRef.current;
+      if (maxScroll < 0) {
+        maxScroll = Math.max(
+          0,
+          isHorizontal
+            ? el.scrollWidth - el.clientWidth
+            : el.scrollHeight - el.clientHeight,
+        );
+        cachedMaxScrollRef.current = maxScroll;
+      }
       if (maxScroll <= 0) return 0;
       const current = isHorizontal ? el.scrollLeft : el.scrollTop;
       return Math.max(0, Math.min(1, current / maxScroll));
@@ -156,18 +202,30 @@ const PdfThumbnailRailBase = React.forwardRef<
         const el = internalScrollRef.current;
         if (!el) return;
         const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
-        const maxScroll = isHorizontal
-          ? el.scrollWidth - el.clientWidth
-          : el.scrollHeight - el.clientHeight;
+        let maxScroll = cachedMaxScrollRef.current;
+        if (maxScroll < 0) {
+          maxScroll = Math.max(
+            0,
+            isHorizontal
+              ? el.scrollWidth - el.clientWidth
+              : el.scrollHeight - el.clientHeight,
+          );
+          cachedMaxScrollRef.current = maxScroll;
+        }
         if (maxScroll <= 0) return;
 
         const targetPos = clamped * maxScroll;
-        const currentPos = isHorizontal ? el.scrollLeft : el.scrollTop;
-        if (Math.abs(currentPos - targetPos) < 0.5) return;
+        if (
+          lastWrittenPosRef.current >= 0 &&
+          Math.abs(lastWrittenPosRef.current - targetPos) < 0.5
+        ) {
+          return;
+        }
 
-        // 直接同步赋值（0 延迟跟手），记录目标值与极短窗口仅过滤本帧回声
+        // 直接同步赋值（0 次同步布局回流、0 延迟跟手），记录目标值与极短窗口仅过滤本帧回声
         isSmoothScrollingRef.current = false;
         expectedProgrammaticPosRef.current = targetPos;
+        lastWrittenPosRef.current = targetPos;
         suppressUntilRef.current = Date.now() + 32;
         if (isHorizontal) {
           el.scrollLeft = targetPos;
@@ -179,14 +237,18 @@ const PdfThumbnailRailBase = React.forwardRef<
     );
 
     const scrollToPage = useCallback(
-      (pageIndex: number, behavior: ScrollBehavior = 'smooth') => {
+      (pageIndex: number, behavior: ScrollBehavior = 'auto') => {
         const container = internalScrollRef.current;
         const item = itemElsRef.current.get(pageIndex);
         if (!container || !item) return;
 
-        const maxScroll = isHorizontal
-          ? container.scrollWidth - container.clientWidth
-          : container.scrollHeight - container.clientHeight;
+        const maxScroll = Math.max(
+          0,
+          isHorizontal
+            ? container.scrollWidth - container.clientWidth
+            : container.scrollHeight - container.clientHeight,
+        );
+        cachedMaxScrollRef.current = maxScroll;
         if (maxScroll <= 0) return;
 
         const rawTarget = isHorizontal
@@ -196,14 +258,28 @@ const PdfThumbnailRailBase = React.forwardRef<
         const currentPos = isHorizontal ? container.scrollLeft : container.scrollTop;
         if (Math.abs(currentPos - targetPos) < 1) return;
 
-        expectedProgrammaticPosRef.current = targetPos;
-        isSmoothScrollingRef.current = behavior === 'smooth';
-        suppressUntilRef.current = Date.now() + (behavior === 'smooth' ? 520 : 32);
+        // 长距离跨页跳转强制瞬间直达，禁止 smooth 扫过中间缩略图引发级联渲染
+        const viewportExtent = isHorizontal ? container.clientWidth : container.clientHeight;
+        const effectiveBehavior: ScrollBehavior =
+          behavior === 'smooth' && Math.abs(targetPos - currentPos) > viewportExtent * 1.4
+            ? 'auto'
+            : behavior;
 
-        if (isHorizontal) {
-          container.scrollTo({ left: targetPos, behavior });
+        expectedProgrammaticPosRef.current = targetPos;
+        lastWrittenPosRef.current = targetPos;
+        isSmoothScrollingRef.current = effectiveBehavior === 'smooth';
+        suppressUntilRef.current = Date.now() + (effectiveBehavior === 'smooth' ? 520 : 32);
+
+        if (effectiveBehavior === 'auto') {
+          if (isHorizontal) {
+            container.scrollLeft = targetPos;
+          } else {
+            container.scrollTop = targetPos;
+          }
+        } else if (isHorizontal) {
+          container.scrollTo({ left: targetPos, behavior: 'smooth' });
         } else {
-          container.scrollTo({ top: targetPos, behavior });
+          container.scrollTo({ top: targetPos, behavior: 'smooth' });
         }
       },
       [isHorizontal],
@@ -221,36 +297,56 @@ const PdfThumbnailRailBase = React.forwardRef<
     );
 
     useEffect(() => {
+      const prevIdx = prevActiveIndexRef.current;
+      prevActiveIndexRef.current = activePageIndex;
       if (!autoScrollActive || pages.length === 0) return;
-      scrollToPage(activePageIndex, 'smooth');
+      const behavior: ScrollBehavior =
+        Math.abs(activePageIndex - prevIdx) > 1 ? 'auto' : 'smooth';
+      scrollToPage(activePageIndex, behavior);
     }, [activePageIndex, autoScrollActive, pages.length, scrollToPage]);
 
     const handleScroll = useCallback(
       (event: React.UIEvent<HTMLDivElement>) => {
-        if (!onScroll) return;
         const el = event.currentTarget;
+        const currentPos = isHorizontal ? el.scrollLeft : el.scrollTop;
         const now = Date.now();
 
         if (now < suppressUntilRef.current) {
-          const currentPos = isHorizontal ? el.scrollLeft : el.scrollTop;
           const expected = expectedProgrammaticPosRef.current;
           if (isSmoothScrollingRef.current) {
             if (expected !== null && Math.abs(currentPos - expected) <= 1.5) {
+              lastWrittenPosRef.current = currentPos;
               releaseProgrammaticLock();
             }
             return;
           }
           // 精确比对程序化赋值落点：命中回声则仅忽略一次并立刻解锁；偏差 > 1.5px 说明用户在主动拖动，直接放行
           if (expected !== null && Math.abs(currentPos - expected) <= 1.5) {
+            lastWrittenPosRef.current = currentPos;
             releaseProgrammaticLock();
             return;
           }
           releaseProgrammaticLock();
         }
 
-        onScroll(getScrollRatio(), event);
+        lastWrittenPosRef.current = currentPos;
+        if (!onScroll) return;
+
+        let maxScroll = cachedMaxScrollRef.current;
+        if (maxScroll < 0) {
+          maxScroll = Math.max(
+            0,
+            isHorizontal
+              ? el.scrollWidth - el.clientWidth
+              : el.scrollHeight - el.clientHeight,
+          );
+          cachedMaxScrollRef.current = maxScroll;
+        }
+        const ratio =
+          maxScroll <= 0 ? 0 : Math.max(0, Math.min(1, currentPos / maxScroll));
+        onScroll(ratio, event);
       },
-      [onScroll, isHorizontal, getScrollRatio, releaseProgrammaticLock],
+      [onScroll, isHorizontal, releaseProgrammaticLock],
     );
 
     if (pages.length === 0) return null;
@@ -276,6 +372,8 @@ const PdfThumbnailRailBase = React.forwardRef<
           borderRight: !isHorizontal ? '1px solid var(--line)' : undefined,
           position: 'relative',
           flexShrink: 0,
+          willChange: 'scroll-position',
+          contain: 'layout style',
           ...style,
         }}
       >

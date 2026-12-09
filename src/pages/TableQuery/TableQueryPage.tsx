@@ -5,10 +5,8 @@ import {
   Button,
   Card,
   DatePicker,
-  Empty,
   Input,
   Space,
-  Table,
   Tabs,
   Tag,
   Tooltip,
@@ -26,6 +24,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
+import { AppDataTable } from '../../components/Table/AppDataTable';
 import { useAppStore } from '../../store/appStore';
 import { decryptInterResult, extractErrorMessage, queryTable } from '../../lib/ipc';
 import { copyTextToClipboard } from '../../lib/platform';
@@ -506,147 +505,128 @@ export const TableQueryPage: React.FC = () => {
               />
             )}
 
-            <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-              <Table<IndexedRow>
-                size="small"
-                loading={loading}
-                rowKey="_rowIndex"
-                columns={tableColumns}
-                dataSource={indexedRows}
-                pagination={{
-                  defaultPageSize: 50,
-                  showSizeChanger: true,
-                  pageSizeOptions: [50, 100, 200],
-                  showQuickJumper: true,
-                  showTotal: (t) => `共 ${t} 条`,
-                }}
-                scroll={{
-                  x: 'max-content',
-                  y: activeTable === 'interResult' ? 'max(180px, calc(100vh - 415px))' : 'max(200px, calc(100vh - 340px))',
-                }}
-              locale={{
-                emptyText: (
-                  <Empty
-                    image={Empty.PRESENTED_IMAGE_SIMPLE}
-                    description="暂无查询数据，请填写条件后点击「执行查询」；点击任意行可弹出 Drawer 检视完整 JSON"
-                  />
-                ),
+            <AppDataTable<IndexedRow>
+              flexFill
+              minBodyHeight={160}
+              loading={loading}
+              rowKey="_rowIndex"
+              columns={tableColumns}
+              dataSource={indexedRows}
+              selectedRowKey={drawerOpen ? selectedRowIdx : null}
+              pagination={{
+                defaultPageSize: 50,
+                showSizeChanger: true,
+                pageSizeOptions: [50, 100, 200],
+                showQuickJumper: true,
+                showTotal: (t) => `共 ${t} 条`,
               }}
-              onRow={(rec) => ({
-                onClick: () => {
-                  setSelectedRowIdx(rec._rowIndex);
-                  setDrawerOpen(true);
-                },
-                onContextMenu: (e) => {
-                  const rowObj = displayRows[rec._rowIndex] ?? rec;
-                  const rowCaseNo = String(rowObj.caseNo ?? '').trim();
-                  const rowAccept = String(rowObj.sysAccept ?? '').trim();
-                  const rowPicSeq = String(rowObj.picSeq ?? '').trim();
-                  const rowRegion = String(rowObj.regionCode ?? '').trim();
-                  const rowCrmId = String(rowObj.crmId ?? rowObj.sysAccept ?? '').trim();
-                  const td = (e.target as HTMLElement | null)?.closest('td');
-                  const cellText = td?.textContent?.trim() ?? '';
+              scroll={{ x: 'max-content' }}
+              emptyText="暂无查询数据，请填写条件后点击「执行查询」；点击任意行可弹出 Drawer 检视完整 JSON"
+              onRowClick={(rec) => {
+                setSelectedRowIdx(rec._rowIndex);
+                setDrawerOpen(true);
+              }}
+              onRowContextMenu={(rec, _idx, e) => {
+                const rowObj = displayRows[rec._rowIndex] ?? rec;
+                const rowCaseNo = String(rowObj.caseNo ?? '').trim();
+                const rowAccept = String(rowObj.sysAccept ?? '').trim();
+                const rowPicSeq = String(rowObj.picSeq ?? '').trim();
+                const rowRegion = String(rowObj.regionCode ?? '').trim();
+                const rowCrmId = String(rowObj.crmId ?? rowObj.sysAccept ?? '').trim();
+                const td = (e.target as HTMLElement | null)?.closest('td');
+                const cellText = td?.textContent?.trim() ?? '';
 
-                  setSelectedRowIdx(rec._rowIndex);
-                  showContextMenu(e, [
-                    { type: 'header', label: `${spec.tableName} · 第 ${rec._rowIndex + 1} 行` },
-                    {
-                      key: 'open-json',
-                      label: '查看完整 JSON 详情',
-                      icon: <Eye size={13} />,
-                      onClick: () => {
-                        setSelectedRowIdx(rec._rowIndex);
-                        setDrawerOpen(true);
-                      },
+                setSelectedRowIdx(rec._rowIndex);
+                showContextMenu(e, [
+                  { type: 'header', label: `${spec.tableName} · 第 ${rec._rowIndex + 1} 行` },
+                  {
+                    key: 'open-json',
+                    label: '查看完整 JSON 详情',
+                    icon: <Eye size={13} />,
+                    onClick: () => {
+                      setSelectedRowIdx(rec._rowIndex);
+                      setDrawerOpen(true);
                     },
-                    {
-                      key: 'copy-json',
-                      label: '复制本行完整 JSON',
-                      icon: <Code2 size={13} />,
-                      onClick: () => copyText(JSON.stringify(rowObj, null, 2), '本行完整 JSON'),
-                    },
-                    cellText && cellText !== '—' && cellText !== 'JSON'
+                  },
+                  {
+                    key: 'copy-json',
+                    label: '复制本行完整 JSON',
+                    icon: <Code2 size={13} />,
+                    onClick: () => copyText(JSON.stringify(rowObj, null, 2), '本行完整 JSON'),
+                  },
+                  cellText && cellText !== '—' && cellText !== 'JSON'
+                    ? {
+                        key: 'copy-cell',
+                        label: `复制单元格内容 (${cellText.length > 16 ? `${cellText.slice(0, 14)}…` : cellText})`,
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(cellText, '单元格内容'),
+                      }
+                    : null,
+                  { type: 'divider' },
+                  rowCaseNo
+                    ? {
+                        key: 'copy-case',
+                        label: `复制单据号 (${rowCaseNo})`,
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(rowCaseNo, '单据号'),
+                      }
+                    : null,
+                  rowAccept
+                    ? {
+                        key: 'copy-accept',
+                        label: '复制受理流水 (sysAccept)',
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(rowAccept, '受理流水'),
+                      }
+                    : null,
+                  rowPicSeq
+                    ? {
+                        key: 'copy-seq',
+                        label: '复制图片流水 (picSeq)',
+                        icon: <Copy size={13} />,
+                        onClick: () => copyText(rowPicSeq, '图片流水'),
+                      }
+                    : null,
+                  { type: 'divider' },
+                  rowCaseNo
+                    ? {
+                        key: 'go-work',
+                        label: '在「工单核查」中查看此单',
+                        icon: <Search size={13} />,
+                        onClick: () => sendToWorkQuery('caseNo', rowCaseNo, true),
+                      }
+                    : rowAccept
                       ? {
-                          key: 'copy-cell',
-                          label: `复制单元格内容 (${cellText.length > 16 ? `${cellText.slice(0, 14)}…` : cellText})`,
-                          icon: <Copy size={13} />,
-                          onClick: () => copyText(cellText, '单元格内容'),
-                        }
-                      : null,
-                    { type: 'divider' },
-                    rowCaseNo
-                      ? {
-                          key: 'copy-case',
-                          label: `复制单据号 (${rowCaseNo})`,
-                          icon: <Copy size={13} />,
-                          onClick: () => copyText(rowCaseNo, '单据号'),
-                        }
-                      : null,
-                    rowAccept
-                      ? {
-                          key: 'copy-accept',
-                          label: '复制受理流水 (sysAccept)',
-                          icon: <Copy size={13} />,
-                          onClick: () => copyText(rowAccept, '受理流水'),
-                        }
-                      : null,
-                    rowPicSeq
-                      ? {
-                          key: 'copy-seq',
-                          label: '复制图片流水 (picSeq)',
-                          icon: <Copy size={13} />,
-                          onClick: () => copyText(rowPicSeq, '图片流水'),
-                        }
-                      : null,
-                    { type: 'divider' },
-                    rowCaseNo
-                      ? {
-                          key: 'go-work',
-                          label: '在「工单核查」中查看此单',
+                          key: 'go-work-accept',
+                          label: '在「工单核查」按受理流水查',
                           icon: <Search size={13} />,
-                          onClick: () => sendToWorkQuery('caseNo', rowCaseNo, true),
-                        }
-                      : rowAccept
-                        ? {
-                            key: 'go-work-accept',
-                            label: '在「工单核查」按受理流水查',
-                            icon: <Search size={13} />,
-                            onClick: () => sendToWorkQuery('sysAccept', rowAccept, true),
-                          }
-                        : null,
-                    rowPicSeq || rowCrmId
-                      ? {
-                          key: 'go-reupload',
-                          label: '携参跳转「业务补传中心」',
-                          icon: <CloudUpload size={13} />,
-                          onClick: () =>
-                            sendToReupload({
-                              region: rowRegion || undefined,
-                              picSeq: rowPicSeq || undefined,
-                              crmId: rowCrmId || undefined,
-                            }),
+                          onClick: () => sendToWorkQuery('sysAccept', rowAccept, true),
                         }
                       : null,
-                    activeTable === 'interResult'
-                      ? {
-                          key: 'sm4-toggle',
-                          label: showDecrypted ? '切回 SM4 原始密文' : '一键 SM4 解密结果',
-                          icon: showDecrypted ? <Lock size={13} /> : <Unlock size={13} />,
-                          onClick: () => void handleDecryptSm4(),
-                        }
-                      : null,
-                  ]);
-                },
-                style: {
-                  cursor: 'pointer',
-                  background:
-                    drawerOpen && rec._rowIndex === selectedRowIdx
-                      ? 'var(--accent-soft)'
-                      : undefined,
-                },
-              })}
+                  rowPicSeq || rowCrmId
+                    ? {
+                        key: 'go-reupload',
+                        label: '携参跳转「业务补传中心」',
+                        icon: <CloudUpload size={13} />,
+                        onClick: () =>
+                          sendToReupload({
+                            region: rowRegion || undefined,
+                            picSeq: rowPicSeq || undefined,
+                            crmId: rowCrmId || undefined,
+                          }),
+                      }
+                    : null,
+                  activeTable === 'interResult'
+                    ? {
+                        key: 'sm4-toggle',
+                        label: showDecrypted ? '切回 SM4 原始密文' : '一键 SM4 解密结果',
+                        icon: showDecrypted ? <Lock size={13} /> : <Unlock size={13} />,
+                        onClick: () => void handleDecryptSm4(),
+                      }
+                    : null,
+                ]);
+              }}
             />
-            </div>
           </div>
         </Card>
       </div>

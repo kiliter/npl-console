@@ -10,6 +10,7 @@ import React, {
 import type {
   BatchRunSummary,
   BootstrapPayload,
+  CertBatchRunSummary,
   ConnectionSettings,
   EnvironmentConfig,
   KeyStatus,
@@ -26,6 +27,7 @@ import {
   extractErrorMessage,
   isTauriRuntime,
   listBatchRuns,
+  listCertBatchRuns,
   listQueryHistory,
   listReuploadHistory,
   saveSettings,
@@ -99,6 +101,7 @@ export interface AppStoreContextValue {
   queryHistory: QueryHistoryEntry[];
   reuploadHistory: ReuploadHistoryEntry[];
   batchRuns: BatchRunSummary[];
+  certBatchRuns: CertBatchRunSummary[];
 
   // 稳定引用动作方法（调用 refreshLogs / showToast / toggleInspector 不触发消费 useAppStore 的业务页重渲染）
   reloadBootstrap: () => Promise<void>;
@@ -106,6 +109,7 @@ export interface AppStoreContextValue {
   clearLogs: () => Promise<void>;
   refreshReuploadHistory: () => Promise<void>;
   refreshBatchRuns: () => Promise<void>;
+  refreshCertBatchRuns: () => Promise<void>;
   refreshQueryHistory: () => Promise<void>;
   updateKeyStatus: (next: KeyStatus) => void;
   saveConnectionSettings: (next: ConnectionSettings) => Promise<ConnectionSettings>;
@@ -215,6 +219,7 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       seedApiLogs(payload.apiLogs);
       setBootstrap({
         ...payload,
+        certBatchRuns: payload.certBatchRuns ?? [],
         apiLogs: [],
         settings: {
           ...payload.settings,
@@ -286,6 +291,15 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setBootstrap((prev) => ({ ...prev, batchRuns: runs }));
     } catch (err) {
       showToast(`刷新批量修复批次失败：${extractErrorMessage(err)}`, true);
+    }
+  }, [showToast]);
+
+  const refreshCertBatchRuns = useCallback(async () => {
+    try {
+      const runs = await listCertBatchRuns(50);
+      setBootstrap((prev) => ({ ...prev, certBatchRuns: runs }));
+    } catch (err) {
+      showToast(`刷新批量证件照批次失败：${extractErrorMessage(err)}`, true);
     }
   }, [showToast]);
 
@@ -438,11 +452,13 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       queryHistory: bootstrap.queryHistory,
       reuploadHistory: bootstrap.reuploadHistory,
       batchRuns: bootstrap.batchRuns,
+      certBatchRuns: bootstrap.certBatchRuns ?? [],
       reloadBootstrap,
       refreshLogs,
       clearLogs,
       refreshReuploadHistory,
       refreshBatchRuns,
+      refreshCertBatchRuns,
       refreshQueryHistory,
       updateKeyStatus,
       saveConnectionSettings,
@@ -491,6 +507,7 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       clearLogs,
       refreshReuploadHistory,
       refreshBatchRuns,
+      refreshCertBatchRuns,
       refreshQueryHistory,
       updateKeyStatus,
       saveConnectionSettings,

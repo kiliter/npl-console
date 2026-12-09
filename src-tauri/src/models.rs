@@ -169,6 +169,8 @@ pub struct BootstrapPayload {
     pub api_logs: Vec<ApiLogEntry>,
     pub reupload_history: Vec<ReuploadHistoryEntry>,
     pub batch_runs: Vec<BatchRunSummary>,
+    #[serde(default)]
+    pub cert_batch_runs: Vec<CertBatchRunSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -411,4 +413,91 @@ pub struct BatchRunSummary {
     pub repaired_count: i64,
     pub uploaded_count: i64,
     pub items: Vec<BatchRunItemRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizePdfRequest {
+    pub bytes_base64: String,
+    #[serde(default)]
+    pub limit_bytes: Option<usize>,
+    #[serde(default)]
+    pub start_level: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizePdfResponse {
+    pub bytes_base64: String,
+    pub level: u8,
+    pub label: String,
+    pub before_size: usize,
+    pub after_size: usize,
+    pub fonts_subset: usize,
+    pub objects_merged: usize,
+    pub lossy: bool,
+    pub fits: bool,
+    pub optimized: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugLogStatus {
+    pub log_path: String,
+    pub log_dir: String,
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub line_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CertPhotoFileEntry {
+    pub order_no: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CertPhotoFolderScanResponse {
+    pub dir_path: String,
+    pub files: Vec<CertPhotoFileEntry>,
+    pub ignored_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CertPhotoReadResponse {
+    pub bytes_base64: String,
+    pub size: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CertBatchRunItemRecord {
+    pub order_no: String,
+    pub status: String,
+    pub case_no: String,
+    pub pdf_object: String,
+    pub pic_seq: String,
+    pub pic_object: String,
+    pub audit_status: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CertBatchRunSummary {
+    pub id: i64,
+    pub created_at: String,
+    pub env_name: String,
+    pub folder_path: String,
+    pub only_abnormal: bool,
+    pub total_orders: i64,
+    pub repaired_count: i64,
+    pub uploaded_count: i64,
+    pub items: Vec<CertBatchRunItemRecord>,
 }

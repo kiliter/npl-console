@@ -19,17 +19,21 @@ const MAX_CONCURRENT_MONTH_QUERIES: usize = 4;
 fn parse_year_month(text: &str) -> Result<(u32, u32), String> {
     let trimmed = text.trim();
     let bytes = trimmed.as_bytes();
-    if bytes.len() != 7
-        || bytes[4] != b'-'
-        || !bytes[0..4].iter().all(u8::is_ascii_digit)
-        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+    let (year_str, month_str) = if bytes.len() == 7
+        && bytes[4] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
     {
+        (&trimmed[0..4], &trimmed[5..7])
+    } else if bytes.len() == 6 && bytes.iter().all(u8::is_ascii_digit) {
+        (&trimmed[0..4], &trimmed[4..6])
+    } else {
         return Err("月份格式应为 YYYY-MM，例如 2026-09".to_string());
-    }
-    let year: u32 = trimmed[0..4]
+    };
+    let year: u32 = year_str
         .parse()
         .map_err(|_| "月份格式应为 YYYY-MM，例如 2026-09".to_string())?;
-    let month: u32 = trimmed[5..7]
+    let month: u32 = month_str
         .parse()
         .map_err(|_| "月份格式应为 YYYY-MM，例如 2026-09".to_string())?;
     if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {

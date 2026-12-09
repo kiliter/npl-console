@@ -1,5 +1,5 @@
 import React from 'react';
-import { Badge, Button, Slider, Space, Switch, Tag, Tooltip } from 'antd';
+import { Badge, Button, Space, Switch, Tag, Tooltip } from 'antd';
 import {
   ChevronLeft,
   ChevronRight,
@@ -11,12 +11,9 @@ import {
   PanelLeftOpen,
   RefreshCw,
   Upload,
-  ZoomIn,
-  ZoomOut,
 } from 'lucide-react';
+import { PdfZoomControl } from '../../components/Pdf';
 import { formatByteSize } from '../../lib/ipc';
-
-const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 
 interface WorkPdfToolbarProps {
   thumbRailOpen: boolean;
@@ -94,41 +91,17 @@ export const WorkPdfToolbar: React.FC<WorkPdfToolbarProps> = React.memo(
           />
         </Space.Compact>
 
-        <Space size={4} align="center">
-          <Button
-            size="small"
-            disabled={zoom <= 50}
-            icon={<ZoomOut size={13} />}
-            onClick={() => onZoomChange(clamp(zoom - 15, 50, 200))}
-          />
-          <div style={{ width: 76, display: 'flex', alignItems: 'center' }}>
-            <Slider
-              min={50}
-              max={200}
-              step={10}
-              value={zoom}
-              onChange={onZoomChange}
-              tooltip={{ formatter: (v) => `${v}%` }}
-              style={{ width: '100%', margin: '0 4px' }}
-            />
-          </div>
-          <Tooltip title="点击还原自适应列宽（100%）">
-            <Button
-              size="small"
-              className="mono"
-              style={{ minWidth: 46, paddingInline: 5 }}
-              onClick={() => onZoomChange(100)}
-            >
-              {zoom}%
-            </Button>
-          </Tooltip>
-          <Button
-            size="small"
-            disabled={zoom >= 200}
-            icon={<ZoomIn size={13} />}
-            onClick={() => onZoomChange(clamp(zoom + 15, 50, 200))}
-          />
-        </Space>
+        <PdfZoomControl
+          zoom={zoom}
+          min={50}
+          max={200}
+          step={15}
+          showSlider
+          sliderWidth={76}
+          sliderStep={10}
+          resetTooltip="100%（完整一页）"
+          onChange={onZoomChange}
+        />
       </Space>
 
       <Space size={6} wrap>

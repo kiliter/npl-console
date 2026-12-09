@@ -5,7 +5,6 @@ import {
   Empty,
   Input,
   Space,
-  Table,
   Tag,
   Tooltip,
   type TableColumnsType,
@@ -23,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useInspectorStore, useToastActions } from '../../store/appStore';
 import { useContextMenu } from '../ContextMenu';
+import { AppDataTable } from '../Table/AppDataTable';
 import { copyTextToClipboard, formatJsonHtml, modShortcut } from '../../lib/ipc';
 import type { ApiLogEntry } from '../../types/ipc';
 
@@ -402,38 +402,24 @@ export const DockedInspector: React.FC = React.memo(() => {
               />
             </div>
 
-            <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '4px 6px' }}>
-              <Table<ApiLogEntry>
-                size="small"
+            <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', padding: '4px 6px', display: 'flex', flexDirection: 'column' }}>
+              <AppDataTable<ApiLogEntry>
+                flexFill
+                density="compact"
+                minBodyHeight={72}
                 rowKey="id"
+                selectedRowKey={activeLog?.id ?? null}
                 columns={columns}
                 dataSource={filteredLogs}
                 pagination={{
-                  pageSize: 15,
+                  pageSize: 20,
                   simple: true,
                   size: 'small',
                   showSizeChanger: false,
                 }}
-                scroll={{ y: 152 }}
-                locale={{
-                  emptyText: (
-                    <Empty
-                      image={Empty.PRESENTED_IMAGE_SIMPLE}
-                      description={
-                        apiLogs.length === 0 ? '暂无 SQLite 接口记录' : '没有匹配的日志条目'
-                      }
-                    />
-                  ),
-                }}
-                onRow={(record) => ({
-                  onClick: () => setSelectedId(record.id),
-                  onContextMenu: (e) => openLogRowMenu(e, record),
-                  style: {
-                    cursor: 'pointer',
-                    background:
-                      activeLog?.id === record.id ? 'var(--accent-soft)' : undefined,
-                  },
-                })}
+                emptyText={apiLogs.length === 0 ? '暂无 SQLite 接口记录' : '没有匹配的日志条目'}
+                onRowClick={(record) => setSelectedId(record.id)}
+                onRowContextMenu={(record, _idx, e) => openLogRowMenu(e, record)}
               />
             </div>
           </div>

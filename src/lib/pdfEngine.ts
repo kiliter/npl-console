@@ -37,10 +37,16 @@ export {
   cancelCanvasRenderTask,
   clearPdfDocumentCache,
   computePdfBytesFingerprint,
+  extractPageRegionsAsPng,
+  extractPageRegionsRawAndPreview,
   getCachedPdfDocument,
+  isPdfUiBusy,
   loadPdfMeta,
   renderPdfPageThumbnail,
   renderPdfPageToCanvas,
+  setPdfScrollBusy,
+  waitForPdfUiIdle,
+  type RawRegionAuditSlice,
 } from './pdf/cache';
 
 export {
@@ -48,6 +54,7 @@ export {
   PAGE_TITLE_BAND,
   PDF_PAGE_KIND_META,
   analyzePdfDocument,
+  analyzePdfForCertPhoto,
   classifyPageKind,
   classifyPageKindFromText,
   matchesAcceptanceTitle,

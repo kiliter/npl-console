@@ -124,7 +124,15 @@ export const WorkPdfPageItem: React.FC<WorkPdfPageItemProps> = React.memo(
     return (
       <div
         ref={(el) => registerWrapper(page.pageIndex, el)}
-        style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 7, minWidth: '100%', width: 'max-content' }}
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: 7,
+          minWidth: '100%',
+          width: 'max-content',
+          marginInline: 'auto',
+        }}
       >
         <div
           style={{

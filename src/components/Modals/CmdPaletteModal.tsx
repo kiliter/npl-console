@@ -3,6 +3,7 @@ import { Empty, Input, List, Modal, Tag, type InputRef } from 'antd';
 import {
   CloudUpload,
   FileText,
+  IdCard,
   Palette,
   PenTool,
   Search,
@@ -101,6 +102,15 @@ export const CmdPaletteModal: React.FC = () => {
         keywords: 'reupload buchuan shuaidan sign pic save',
         icon: <CloudUpload size={14} />,
         run: () => setNav('reupload'),
+      },
+      {
+        id: 'nav-cert-batch',
+        label: '前往：批量修复证件照（本地目录 JPG 自动匹配 · 方框异常稽核与双目标覆盖）',
+        hint: '修复与补传',
+        tagColor: 'cyan',
+        keywords: 'certBatch cert idcard shenfenzheng zhengjianzhao fangkuang tofu piliang xiufu',
+        icon: <IdCard size={14} />,
+        run: () => setNav('certBatch'),
       },
       {
         id: 'tool-inspector',

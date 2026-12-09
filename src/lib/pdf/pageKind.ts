@@ -1,4 +1,4 @@
-import { pdfjsLib, withCachedPdfDocument } from './cache';
+import { pdfjsLib, waitForPdfUiIdle, withCachedPdfDocument } from './cache';
 import { ACCEPTANCE_TITLE_THRESHOLD, matchesAcceptanceTitle, rgbaToGray } from './fingerprint';
 import { assignImageLabels, detectPageImages } from './imageDetect';
 import {
@@ -240,14 +240,14 @@ export async function classifyPageKind(
 }
 
 /**
- * 单次打开（并复用缓存）分析整份 PDF：以有限并发（4 页批次）提取每页尺寸、正文文本、页面类型与真实内嵌图片坐标。
+ * 单次打开（并复用缓存）分析整份 PDF：以有限并发（2 页批次 + 让出主线程）提取每页尺寸、正文文本、页面类型与真实内嵌图片坐标。
  */
 export async function analyzePdfDocument(
   bytes: Uint8Array,
 ): Promise<{ pageCount: number; pages: PdfAnalyzedPage[] }> {
   return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const pages: PdfAnalyzedPage[] = new Array(doc.numPages);
-    const BATCH_SIZE = 4;
+    const BATCH_SIZE = 2;
 
     const analyzeOne = async (pageNum: number): Promise<void> => {
       const pageIndex = pageNum - 1;
@@ -292,8 +292,135 @@ export async function analyzePdfDocument(
         batch.push(analyzeOne(p));
       }
       await Promise.all(batch);
+      if (end < doc.numPages) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
     }
 
     return { pageCount: doc.numPages, pages };
+  });
+}
+
+/**
+ * 面向「批量修复证件照」的极速倒序签字页扫描：
+ * - 爱知无纸化单据的签字页位于文档末尾（末 1~2 页）。从末页倒序扫描：一旦定位到连续签字页并遇到其前方的非签字页，
+ *   前方所有冗余协议/受理页仅读取 0 开销的 getViewport 尺寸（0 次 getTextContent、0 次 OperatorList、0 次标题带光栅化）；
+ * - 若末尾 3 页未检出签字页，自动继续倒序扫描全书兜底，确保异构单据零漏检；
+ * - 批次间调用 waitForPdfUiIdle() 为右侧预览主动让路。
+ */
+export async function analyzePdfForCertPhoto(
+  bytes: Uint8Array,
+): Promise<{ pageCount: number; pages: PdfAnalyzedPage[] }> {
+  await waitForPdfUiIdle();
+  return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
+    const total = doc.numPages;
+    const pages: PdfAnalyzedPage[] = new Array(total);
+
+    const inspectFullTextPage = async (pageNum: number): Promise<PdfPageKind> => {
+      const pageIndex = pageNum - 1;
+      const page = await doc.getPage(pageNum);
+      try {
+        const vp = page.getViewport({ scale: 1 });
+        const textContent = await page.getTextContent();
+        const textParts: string[] = [];
+        for (const rawItem of textContent.items) {
+          if ('str' in rawItem && rawItem.str) {
+            textParts.push(rawItem.str);
+          }
+        }
+        const fullText = textParts.join('');
+        const compact = compactText(fullText);
+
+        let kind: PdfPageKind;
+        if (
+          compact.includes('本人已经阅读并理解以上业务受理单相关内容') ||
+          compact.includes('本人同意所办理的业务采用电子协议模式')
+        ) {
+          kind = 'signature';
+        } else if (compact.includes('反电信网络诈骗提示书')) {
+          kind = 'riskTranscript';
+        } else if (compact.includes('业务受理单')) {
+          kind = 'acceptance';
+        } else {
+          kind = 'cityAgreement';
+        }
+
+        const images =
+          kind === 'signature' ? await detectPageImages(page, pageIndex, 'signature') : [];
+
+        pages[pageIndex] = {
+          pageIndex,
+          widthPt: vp.width,
+          heightPt: vp.height,
+          kind,
+          fullText: kind === 'signature' ? fullText : '',
+          images,
+        };
+        return kind;
+      } finally {
+        if (canCleanupPage()) {
+          try {
+            page.cleanup();
+          } catch {
+            // 忽略清理异常
+          }
+        }
+      }
+    };
+
+    const fillMetaOnlyPage = async (pageNum: number): Promise<void> => {
+      const pageIndex = pageNum - 1;
+      const page = await doc.getPage(pageNum);
+      try {
+        const vp = page.getViewport({ scale: 1 });
+        pages[pageIndex] = {
+          pageIndex,
+          widthPt: vp.width,
+          heightPt: vp.height,
+          kind: 'cityAgreement',
+          fullText: '',
+          images: [],
+        };
+      } finally {
+        if (canCleanupPage()) {
+          try {
+            page.cleanup();
+          } catch {
+            // 忽略清理异常
+          }
+        }
+      }
+    };
+
+    let foundSignature = false;
+    let stopTextScanFrom = 0;
+    for (let p = total; p >= 1; p -= 1) {
+      await waitForPdfUiIdle();
+      const kind = await inspectFullTextPage(p);
+      if (kind === 'signature') {
+        foundSignature = true;
+      } else if (foundSignature) {
+        // 已越过末尾连续签字页区间，前方剩余页面无需再解析文本或 OperatorList
+        stopTextScanFrom = p - 1;
+        break;
+      }
+      if ((total - p + 1) % 3 === 0) {
+        await new Promise<void>((r) => setTimeout(r, 0));
+      }
+    }
+
+    if (stopTextScanFrom >= 1) {
+      const META_BATCH = 6;
+      for (let p = stopTextScanFrom; p >= 1; p -= META_BATCH) {
+        const batch: Promise<void>[] = [];
+        const low = Math.max(1, p - META_BATCH + 1);
+        for (let k = p; k >= low; k -= 1) {
+          batch.push(fillMetaOnlyPage(k));
+        }
+        await Promise.all(batch);
+      }
+    }
+
+    return { pageCount: total, pages };
   });
 }

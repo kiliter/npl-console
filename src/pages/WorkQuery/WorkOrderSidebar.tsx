@@ -1,16 +1,13 @@
 import React, { useMemo } from 'react';
-import dayjs, { type Dayjs } from 'dayjs';
 import {
   Alert,
   Badge,
   Button,
-  DatePicker,
   Empty,
   Input,
   Popover,
   Segmented,
   Space,
-  Table,
   Tag,
   Tooltip,
   type TableColumnsType,
@@ -32,28 +29,18 @@ import {
   X,
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
+import { AppDataTable } from '../../components/Table/AppDataTable';
+import {
+  currentYearMonth,
+  getRecentMonthsRange,
+  MonthRangePicker,
+} from '../../components/Query/MonthRangePicker';
 import type { ReuploadPreset, TableQueryPreset } from '../../store/appStore';
 import type { JsonRecord, QueryHistoryEntry } from '../../types/ipc';
 
+export { currentYearMonth, getRecentMonthsRange };
+
 export type QueryField = 'caseNo' | 'phoneNo' | 'sysAccept';
-
-const QUICK_MONTH_RANGES: Array<{ key: string; label: string; months: number }> = [
-  { key: '3m', label: '近 3 个月', months: 3 },
-  { key: '6m', label: '近 6 个月', months: 6 },
-  { key: '1y', label: '近 1 年', months: 12 },
-];
-
-export function currentYearMonth(): string {
-  return dayjs().format('YYYY-MM');
-}
-
-export function getRecentMonthsRange(months: number): { startMonth: string; endMonth: string } {
-  const now = dayjs();
-  return {
-    startMonth: now.subtract(months - 1, 'month').format('YYYY-MM'),
-    endMonth: now.format('YYYY-MM'),
-  };
-}
 
 export function fieldLabel(field: QueryField): string {
   if (field === 'phoneNo') return '手机号';
@@ -186,58 +173,52 @@ export const WorkOrderSidebar: React.FC<WorkOrderSidebarProps> = React.memo(
 
     const historyPopoverContent = (
       <div style={{ width: 450 }}>
-        <Table<QueryHistoryEntry>
-          size="small"
+        <AppDataTable<QueryHistoryEntry>
+          density="compact"
           rowKey="id"
           columns={historyColumns}
           dataSource={queryHistory}
           pagination={{ pageSize: 6, simple: true, size: 'small' }}
-          locale={{
-            emptyText: (
-              <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无 SQLite 查询历史" />
-            ),
-          }}
-          onRow={(entry) => ({
-            onClick: () => onApplyHistory(entry),
-            onContextMenu: (e) =>
-              showContextMenu(e, [
-                { type: 'header', label: `${fieldLabel(entry.field)} · ${entry.value}` },
-                {
-                  key: 'run',
-                  label: '立即重新查询',
-                  icon: <Search size={13} />,
-                  onClick: () => onApplyHistory(entry),
+          emptyText="暂无 SQLite 查询历史"
+          onRowClick={(entry) => onApplyHistory(entry)}
+          onRowContextMenu={(entry, _idx, e) =>
+            showContextMenu(e, [
+              { type: 'header', label: `${fieldLabel(entry.field)} · ${entry.value}` },
+              {
+                key: 'run',
+                label: '立即重新查询',
+                icon: <Search size={13} />,
+                onClick: () => onApplyHistory(entry),
+              },
+              {
+                key: 'fill',
+                label: '仅填充到搜索框',
+                icon: <ArrowRight size={13} />,
+                onClick: () => {
+                  onFieldChange(entry.field);
+                  onValueChange(entry.value);
+                  if (entry.startMonth) onStartMonthChange(entry.startMonth);
+                  if (entry.endMonth) onEndMonthChange(entry.endMonth);
+                  onRangeModeChange(entry.rangeMode);
+                  onHistoryOpenChange(false);
                 },
-                {
-                  key: 'fill',
-                  label: '仅填充到搜索框',
-                  icon: <ArrowRight size={13} />,
-                  onClick: () => {
-                    onFieldChange(entry.field);
-                    onValueChange(entry.value);
-                    if (entry.startMonth) onStartMonthChange(entry.startMonth);
-                    if (entry.endMonth) onEndMonthChange(entry.endMonth);
-                    onRangeModeChange(entry.rangeMode);
-                    onHistoryOpenChange(false);
-                  },
-                },
-                {
-                  key: 'copy',
-                  label: `复制${fieldLabel(entry.field)}`,
-                  icon: <Copy size={13} />,
-                  onClick: () => onCopyField(fieldLabel(entry.field), entry.value),
-                },
-                { type: 'divider' },
-                {
-                  key: 'delete',
-                  label: '删除该条历史',
-                  icon: <Trash2 size={13} />,
-                  danger: true,
-                  onClick: () => onDeleteHistory(e, entry.id),
-                },
-              ]),
-            style: { cursor: 'pointer' },
-          })}
+              },
+              {
+                key: 'copy',
+                label: `复制${fieldLabel(entry.field)}`,
+                icon: <Copy size={13} />,
+                onClick: () => onCopyField(fieldLabel(entry.field), entry.value),
+              },
+              { type: 'divider' },
+              {
+                key: 'delete',
+                label: '删除该条历史',
+                icon: <Trash2 size={13} />,
+                danger: true,
+                onClick: () => onDeleteHistory(e, entry.id),
+              },
+            ])
+          }
         />
       </div>
     );
@@ -298,73 +279,15 @@ export const WorkOrderSidebar: React.FC<WorkOrderSidebarProps> = React.memo(
           />
 
           {field !== 'caseNo' && (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div className="pill-row">
-                <Segmented
-                  size="small"
-                  value={rangeMode ? 'range' : 'single'}
-                  onChange={(val) => {
-                    const isRange = val === 'range';
-                    onRangeModeChange(isRange);
-                    if (!isRange) {
-                      onEndMonthChange(startMonth);
-                    }
-                  }}
-                  options={[
-                    { label: '单月', value: 'single' },
-                    { label: '跨月', value: 'range' },
-                  ]}
-                />
-                {QUICK_MONTH_RANGES.map((preset) => {
-                  const target = getRecentMonthsRange(preset.months);
-                  const isActive =
-                    rangeMode &&
-                    startMonth === target.startMonth &&
-                    endMonth === target.endMonth;
-                  return (
-                    <button
-                      key={preset.key}
-                      type="button"
-                      className={`mini-pill ${isActive ? 'active' : ''}`}
-                      onClick={() => onQuickRange(preset.months)}
-                    >
-                      {preset.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {rangeMode ? (
-                <DatePicker.RangePicker
-                  size="small"
-                  picker="month"
-                  allowClear={false}
-                  style={{ width: '100%' }}
-                  value={[dayjs(startMonth, 'YYYY-MM'), dayjs(endMonth, 'YYYY-MM')]}
-                  onChange={(dates: [Dayjs | null, Dayjs | null] | null) => {
-                    if (dates && dates[0] && dates[1]) {
-                      onStartMonthChange(dates[0].format('YYYY-MM'));
-                      onEndMonthChange(dates[1].format('YYYY-MM'));
-                    }
-                  }}
-                />
-              ) : (
-                <DatePicker
-                  size="small"
-                  picker="month"
-                  allowClear={false}
-                  style={{ width: '100%' }}
-                  value={dayjs(startMonth, 'YYYY-MM')}
-                  onChange={(d: Dayjs | null) => {
-                    if (d) {
-                      const ym = d.format('YYYY-MM');
-                      onStartMonthChange(ym);
-                      onEndMonthChange(ym);
-                    }
-                  }}
-                />
-              )}
-            </div>
+            <MonthRangePicker
+              startMonth={startMonth}
+              endMonth={endMonth}
+              rangeMode={rangeMode}
+              onStartMonthChange={onStartMonthChange}
+              onEndMonthChange={onEndMonthChange}
+              onRangeModeChange={onRangeModeChange}
+              onQuickRange={onQuickRange}
+            />
           )}
 
           {failures.length > 0 && (

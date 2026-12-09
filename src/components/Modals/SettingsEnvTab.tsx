@@ -8,7 +8,6 @@ import {
   Popconfirm,
   Row,
   Space,
-  Table,
   Tag,
   Tooltip,
   type TableColumnsType,
@@ -17,6 +16,7 @@ import { CheckCircle2, Copy, CopyPlus, Edit3, Palette, Plus, Trash2 } from 'luci
 import { inferEnvRiskLevel } from '../../store/appStore';
 import { copyTextToClipboard } from '../../lib/ipc';
 import { useContextMenu } from '../ContextMenu';
+import { AppDataTable } from '../Table/AppDataTable';
 import type { ConnectionSettings, EnvironmentConfig, ThemeId } from '../../types/ipc';
 import { SettingsEnvFormModal } from './SettingsEnvFormModal';
 
@@ -324,64 +324,62 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
               </Button>
             }
           >
-            <Table<EnvTableRow>
-              size="small"
+            <AppDataTable<EnvTableRow>
               rowKey="_idx"
               columns={envColumns}
               dataSource={envRows}
               pagination={false}
               scroll={{ x: 'max-content' }}
-              onRow={(row) => ({
-                onContextMenu: (e) => {
-                  const isActive = draft.active === row._idx;
-                  showContextMenu(e, [
-                    { type: 'header', label: row.name },
-                    {
-                      key: 'activate',
-                      label: isActive ? '已是当前环境' : '设为当前环境',
-                      icon: <CheckCircle2 size={13} />,
-                      disabled: isActive,
-                      onClick: () => setDraft((prev) => ({ ...prev, active: row._idx })),
-                    },
-                    {
-                      key: 'edit',
-                      label: '编辑环境配置',
-                      icon: <Edit3 size={13} />,
-                      onClick: () => openEditEnvModal(row),
-                    },
-                    {
-                      key: 'clone',
-                      label: '克隆为新环境',
-                      icon: <CopyPlus size={13} />,
-                      onClick: () => handleCloneEnv(row),
-                    },
-                    { type: 'divider' },
-                    {
-                      key: 'copy-base',
-                      label: '复制服务基址 (baseUrl)',
-                      icon: <Copy size={13} />,
-                      disabled: !row.baseUrl,
-                      onClick: () => copyText(row.baseUrl, '服务基址'),
-                    },
-                    {
-                      key: 'copy-web',
-                      label: '复制 Web 地址 (webBaseUrl)',
-                      icon: <Copy size={13} />,
-                      disabled: !row.webBaseUrl,
-                      onClick: () => copyText(row.webBaseUrl, 'Web 地址'),
-                    },
-                    { type: 'divider' },
-                    {
-                      key: 'delete',
-                      label: '删除该环境',
-                      icon: <Trash2 size={13} />,
-                      danger: true,
-                      disabled: draft.environments.length <= 1,
-                      onClick: () => handleRemoveEnv(row._idx),
-                    },
-                  ]);
-                },
-              })}
+              selectedRowKey={draft.active}
+              onRowContextMenu={(row, _idx, e) => {
+                const isActive = draft.active === row._idx;
+                showContextMenu(e, [
+                  { type: 'header', label: row.name },
+                  {
+                    key: 'activate',
+                    label: isActive ? '已是当前环境' : '设为当前环境',
+                    icon: <CheckCircle2 size={13} />,
+                    disabled: isActive,
+                    onClick: () => setDraft((prev) => ({ ...prev, active: row._idx })),
+                  },
+                  {
+                    key: 'edit',
+                    label: '编辑环境配置',
+                    icon: <Edit3 size={13} />,
+                    onClick: () => openEditEnvModal(row),
+                  },
+                  {
+                    key: 'clone',
+                    label: '克隆为新环境',
+                    icon: <CopyPlus size={13} />,
+                    onClick: () => handleCloneEnv(row),
+                  },
+                  { type: 'divider' },
+                  {
+                    key: 'copy-base',
+                    label: '复制服务基址 (baseUrl)',
+                    icon: <Copy size={13} />,
+                    disabled: !row.baseUrl,
+                    onClick: () => copyText(row.baseUrl, '服务基址'),
+                  },
+                  {
+                    key: 'copy-web',
+                    label: '复制 Web 地址 (webBaseUrl)',
+                    icon: <Copy size={13} />,
+                    disabled: !row.webBaseUrl,
+                    onClick: () => copyText(row.webBaseUrl, 'Web 地址'),
+                  },
+                  { type: 'divider' },
+                  {
+                    key: 'delete',
+                    label: '删除该环境',
+                    icon: <Trash2 size={13} />,
+                    danger: true,
+                    disabled: draft.environments.length <= 1,
+                    onClick: () => handleRemoveEnv(row._idx),
+                  },
+                ]);
+              }}
             />
           </Card>
 

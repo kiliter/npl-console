@@ -1,7 +1,8 @@
 import React, { useMemo } from 'react';
 import { Alert, Button, Card, Checkbox, Col, Input, Modal, Row, Space, Steps, Tag } from 'antd';
-import { CheckCircle2, CloudUpload, Download, ShieldAlert } from 'lucide-react';
-import { formatByteSize } from '../../lib/ipc';
+import { CheckCircle2, CloudUpload, Download, FileArchive, Loader2 } from 'lucide-react';
+import { formatByteSize, PDF_UPLOAD_LIMIT_BYTES, type PdfOptimizeSummary } from '../../lib/ipc';
+import { AntiPastePhraseInput, ObsModalTitleBadge } from '../../components/Modals/ObsWriteGuard';
 import type { BackupResult, LoadedPdfDoc } from './types';
 
 export interface EditorUploadModalProps {
@@ -22,6 +23,10 @@ export interface EditorUploadModalProps {
   uploadPhrase: string;
   uploadingObs: boolean;
   uploadError: string | null;
+  preparingUpload: boolean;
+  optimizeInfo: PdfOptimizeSummary | null;
+  prepareError: string | null;
+  onRetryPrepare: () => void;
   onChangeBucket: (v: string) => void;
   onChangeObject: (v: string) => void;
   onChangeExt8: (v: string) => void;
@@ -53,6 +58,10 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
     uploadPhrase,
     uploadingObs,
     uploadError,
+    preparingUpload,
+    optimizeInfo,
+    prepareError,
+    onRetryPrepare,
     onChangeBucket,
     onChangeObject,
     onChangeExt8,
@@ -70,9 +79,6 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
       return 2;
     }, [uploadTargetsChecked, backupResult, uploadBackupChecked]);
 
-    const envTagColor =
-      envLevel === 'prod' ? 'error' : envLevel === 'gray' ? 'warning' : 'success';
-
     const alignedAdded = newDoc?.alignedAddedPages ?? 0;
 
     return (
@@ -88,34 +94,20 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
           if (!uploadingObs && !backingUp) onClose();
         }}
         title={
-          <Space size={10}>
-            <div
-              className="tc-ico"
-              style={{
-                width: 30,
-                height: 30,
-                borderRadius: 8,
-                background: 'var(--danger-solid)',
-              }}
-            >
-              <ShieldAlert size={15} />
-            </div>
-            <div>
-              <Space size={8} wrap>
-                <span style={{ fontWeight: 800, fontSize: 15 }}>
-                  生产写操作安全确认：覆盖上传 OBS
-                </span>
-                <Tag color={envTagColor}>{envName}</Tag>
-              </Space>
-              {newDoc ? (
-                <div className="mono" style={{ fontSize: 11, fontWeight: 500, color: 'var(--muted)' }}>
-                  POST /test/look · 单据 {newDoc.caseNo} · 共 {overlayCount} 处图像补入
-                  {erasedCount > 0 ? `，${erasedCount} 处原图删除` : ''}，{pageOpsCount} 次页面操作
-                  {alignedAdded > 0 ? `，含自动补齐 ${alignedAdded} 页签字页` : ''}
-                </div>
-              ) : null}
-            </div>
-          </Space>
+          <ObsModalTitleBadge
+            title="生产写操作安全确认：覆盖上传 OBS"
+            envName={envName}
+            envLevel={envLevel}
+            subtitle={
+              newDoc
+                ? `POST /test/look · 单据 ${newDoc.caseNo} · 共 ${overlayCount} 处图像补入${
+                    erasedCount > 0 ? `，${erasedCount} 处原图删除` : ''
+                  }，${pageOpsCount} 次页面操作${
+                    alignedAdded > 0 ? `，含自动补齐 ${alignedAdded} 页签字页` : ''
+                  }`
+                : undefined
+            }
+          />
         }
         footer={
           <Space>
@@ -127,6 +119,8 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
               danger
               loading={uploadingObs}
               disabled={
+                preparingUpload ||
+                Boolean(prepareError) ||
                 !uploadTargetsChecked ||
                 !uploadBackupChecked ||
                 uploadPhrase.trim() !== '覆盖上传'
@@ -134,7 +128,11 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
               icon={<CloudUpload size={14} />}
               onClick={onConfirmUpload}
             >
-              {uploadingObs ? '正在覆盖上传…' : '确认覆盖上传 OBS'}
+              {uploadingObs
+                ? '正在覆盖上传…'
+                : preparingUpload
+                  ? '正在合成与压缩…'
+                  : '确认覆盖上传 OBS'}
             </Button>
           </Space>
         }
@@ -156,6 +154,109 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
               { title: '口令确认', content: '手输「覆盖上传」' },
             ]}
           />
+
+          {/* 内置 PDF 压缩与体积核验摘要 */}
+          {preparingUpload ? (
+            <Alert
+              type="info"
+              showIcon
+              icon={<Loader2 size={15} className="animate-spin" />}
+              title="正在合成修复 PDF 并执行内置压缩与页数校验…"
+              description="上传时将直接使用校验通过的压缩成品，无需重复合成。"
+            />
+          ) : prepareError ? (
+            <Alert
+              type="error"
+              showIcon
+              title={prepareError}
+              action={
+                <Button size="small" onClick={onRetryPrepare}>
+                  重试合成
+                </Button>
+              }
+            />
+          ) : optimizeInfo ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <Card
+                size="small"
+                className="v4-card"
+                title={
+                  <Space size={6}>
+                    <FileArchive size={14} style={{ color: 'var(--accent)' }} />
+                    <span style={{ fontWeight: 700, fontSize: 12.5 }}>
+                      待上传修复件体积与内置压缩校验
+                    </span>
+                  </Space>
+                }
+                extra={
+                  <Space size={5}>
+                    <Tag color={optimizeInfo.fits ? 'success' : 'warning'} className="mono" style={{ margin: 0 }}>
+                      {optimizeInfo.fits ? '≤ 2 MiB 达标' : '超 2 MiB 限制'}
+                    </Tag>
+                    <Tag
+                      color={optimizeInfo.optimized ? (optimizeInfo.lossy ? 'orange' : 'blue') : 'default'}
+                      style={{ margin: 0 }}
+                    >
+                      {optimizeInfo.optimized
+                        ? optimizeInfo.lossy
+                          ? `L${optimizeInfo.level} 有损`
+                          : '无损压缩'
+                        : '原件未压缩'}
+                    </Tag>
+                  </Space>
+                }
+                styles={{ body: { display: 'flex', flexDirection: 'column', gap: 6, padding: '8px 12px' } }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    fontSize: 12,
+                  }}
+                >
+                  <span className="mono">
+                    体积变化：
+                    <strong>{formatByteSize(optimizeInfo.beforeSize)}</strong>
+                    {' → '}
+                    <strong style={{ color: optimizeInfo.fits ? 'var(--ok, #16a34a)' : 'var(--warn, #d97706)' }}>
+                      {formatByteSize(optimizeInfo.afterSize)}
+                    </strong>
+                    {optimizeInfo.beforeSize > 0 && optimizeInfo.afterSize < optimizeInfo.beforeSize
+                      ? `（-${Math.round(((optimizeInfo.beforeSize - optimizeInfo.afterSize) / optimizeInfo.beforeSize) * 100)}%）`
+                      : ''}
+                  </span>
+                  <span style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                    档位：{optimizeInfo.label}
+                  </span>
+                </div>
+                <Space size={6} wrap style={{ fontSize: 11.5 }}>
+                  <Tag className="mono" style={{ margin: 0 }}>
+                    去重对象 {optimizeInfo.objectsMerged}
+                  </Tag>
+                  <Tag className="mono" style={{ margin: 0 }}>
+                    精简字体 {optimizeInfo.fontsSubset}
+                  </Tag>
+                  <span style={{ color: 'var(--muted)' }}>
+                    {optimizeInfo.verifiedFallback
+                      ? '页数核验未通过，已自动回退保留未压缩原件'
+                      : '已通过前端页数完整性核验，点击上传将直接复用该成品'}
+                  </span>
+                </Space>
+              </Card>
+
+              {!optimizeInfo.fits && (
+                <Alert
+                  type="warning"
+                  showIcon
+                  title={`压缩后体积仍超过 ${formatByteSize(PDF_UPLOAD_LIMIT_BYTES)}（当前 ${formatByteSize(optimizeInfo.afterSize)}），可能触发接口 413 限制`}
+                  description="OBS 覆盖上传网关通常限制单次请求体不超过 2 MiB，如直接上传失败，请检查高分辨率贴图或删减冗余图片后再试。"
+                />
+              )}
+            </div>
+          ) : null}
 
           {/* 阶段 1：目标核对 */}
           <Card
@@ -267,29 +368,14 @@ export const EditorUploadModal: React.FC<EditorUploadModalProps> = React.memo(
           </Card>
 
           {/* 阶段 3：手输口令确认 */}
-          <Card
-            size="small"
-            className="v4-card"
-            title={
-              <Space size={6}>
-                <span style={{ fontWeight: 700, fontSize: 13 }}>③ 手动输入确认口令</span>
-                <Tag color="error" className="mono" style={{ margin: 0 }}>
-                  覆盖上传
-                </Tag>
-              </Space>
-            }
-          >
-            <Input
-              className="mono"
-              data-disable-paste="true"
+          <Card size="small" className="v4-card">
+            <AntiPastePhraseInput
+              labelPrefix="③ 请手动输入确认口令"
+              expectedPhrase="覆盖上传"
               value={uploadPhrase}
-              onChange={(e) => onChangePhrase(e.target.value)}
-              onPaste={(e) => {
-                e.preventDefault();
-                onPhrasePasteBlocked();
-              }}
-              placeholder="请手动键入：覆盖上传（禁止粘贴）"
               disabled={uploadingObs}
+              onChange={onChangePhrase}
+              onPasteBlocked={onPhrasePasteBlocked}
             />
           </Card>
 
