@@ -822,7 +822,7 @@ mark.hl {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 1fr 228px 1fr;
+  grid-template-columns: minmax(0, 1fr) 228px minmax(0, 1fr);
   position: relative;
   overflow: hidden;
 }
@@ -855,6 +855,53 @@ mark.hl {
   flex-direction: column;
   align-items: center;
   gap: 12px;
+}
+
+/* 编辑器单页容器与当前页标头高亮（纯 DOM class 切换，滚动期零 React 重渲染） */
+.editor-page-item {
+  contain: layout style;
+}
+.editor-page-item-hd {
+  background: #ffffff;
+  border: 1px solid var(--line);
+}
+.editor-page-item.is-current-page > .editor-page-item-hd,
+.editor-page-item-hd.is-current-page {
+  background: var(--bg-panel-solid);
+  border-color: var(--accent-border);
+}
+/* 双栏编辑器白纸 Metal 合成层隔离与轻量单层阴影（降低 WebKit Tile Grid 重绘开销） */
+.editor-page-item > .a4-paper {
+  contain: layout style;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+/* 缩略图导航项激活态与高亮态（支持连续滚动期 setActivePageDom O(1) 切换 .is-active，零 React 重渲染） */
+.pdf-thumb-item {
+  background: var(--bg-panel-solid);
+  border: 1.5px solid var(--line);
+}
+.pdf-thumb-item.is-highlighted {
+  background: #fffbeb;
+  border-color: #f59e0b;
+}
+.pdf-thumb-item.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.pdf-thumb-item-label {
+  font-weight: 600;
+  color: var(--ink);
+}
+.pdf-thumb-item.is-highlighted .pdf-thumb-item-label {
+  font-weight: 800;
+  color: #b45309;
+}
+.pdf-thumb-item.is-active .pdf-thumb-item-label {
+  font-weight: 800;
+  color: var(--accent);
 }
 .repair-shared {
   background: var(--bg-panel);
@@ -900,9 +947,14 @@ mark.hl {
   stroke-dasharray: 6 6;
 }
 
-/* 通用 PDF 热区纯 CSS :hover 与滚动期间 pointer-events 隔离（零 React 重渲染） */
+/* 通用 PDF 热区纯 CSS :hover 与滚动期间 pointer-events / Metal 合成层减负隔离（零 React 重渲染） */
 .batch-pdf-scrolling .batch-pdf-overlay-interactive,
 .pdf-pane-scrolling .pdf-overlay-interactive {
+  pointer-events: none !important;
+}
+.pdf-pane-scrolling .editor-src-img-hotspot:not(.is-selected),
+.pdf-pane-scrolling .editor-native-img-hotspot:not(.is-selected) {
+  opacity: 0;
   pointer-events: none !important;
 }
 .batch-pdf-scrolling .batch-pdf-hover-tip,

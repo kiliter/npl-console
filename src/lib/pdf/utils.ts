@@ -1,5 +1,7 @@
 /* ===================== 基础字节、编码、MIME 与哈希工具 ===================== */
 
+import { tryRemoveWhiteBgWithGpuToCanvas } from './gpuWhiteBg';
+
 export function base64ToBytes(base64: string): Uint8Array {
   const cleaned = base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
   const binary = atob(cleaned);
@@ -51,6 +53,24 @@ export function applyWhiteBgRemoval(imageData: ImageData, threshold: number): vo
       data[i + 3] = Math.round(a * Math.max(0, Math.min(1, ratio)));
     }
   }
+}
+
+/**
+ * 对 2D Canvas 原地执行纯白/近白背景透明化：
+ * - macOS 且支持 WebGL2 时优先走 Fragment Shader 零显存回读 GPU 快速通道；
+ * - 非 macOS、无 WebGL2 或上下文异常时 100% 自动无缝回退到 `applyWhiteBgRemoval` CPU 路径。
+ */
+export function applyWhiteBgRemovalToCanvas(
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  threshold: number,
+): void {
+  if (tryRemoveWhiteBgWithGpuToCanvas(canvas, canvas, ctx, threshold)) {
+    return;
+  }
+  const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  applyWhiteBgRemoval(imgData, threshold);
+  ctx.putImageData(imgData, 0, 0);
 }
 
 export function detectImageMime(bytes: Uint8Array): string {

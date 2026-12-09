@@ -16,8 +16,9 @@ import {
   type PdfDetectedImage,
   type PdfPageKind,
 } from './types';
+import { tryRemoveWhiteBgWithGpuToCanvas } from './gpuWhiteBg';
 import {
-  applyWhiteBgRemoval,
+  applyWhiteBgRemovalToCanvas,
   bytesToDataUrl,
   canvasToPngBytesAsync,
   detectImageMime,
@@ -90,9 +91,7 @@ export async function extractRegionAsPng(
       }).promise;
 
       if (removeWhiteBg) {
-        const imgData = cropCtx.getImageData(0, 0, sw, sh);
-        applyWhiteBgRemoval(imgData, whiteThreshold);
-        cropCtx.putImageData(imgData, 0, 0);
+        applyWhiteBgRemovalToCanvas(cropCanvas, cropCtx, whiteThreshold);
       }
 
       return await canvasToPngResult(cropCanvas, includeDataUrl);
@@ -126,6 +125,7 @@ export async function processImageBytesToPng(
 
   try {
     let drawn = false;
+    let whiteBgHandled = false;
     if (typeof createImageBitmap === 'function') {
       try {
         const bitmap = await createImageBitmap(blob);
@@ -134,13 +134,23 @@ export async function processImageBytesToPng(
           canvas.height = Math.max(1, bitmap.height);
           const ctx = canvas.getContext('2d');
           if (!ctx) throw new Error('无法创建图片处理画布');
-          ctx.drawImage(bitmap, 0, 0);
-          drawn = true;
+          // macOS WebGL2 快速通道：直接将解码后的 ImageBitmap 上传为 GPU 纹理渲染去白底，省去 2D 画布中转与显存回读
+          if (
+            removeWhiteBg &&
+            tryRemoveWhiteBgWithGpuToCanvas(bitmap, canvas, ctx, whiteThreshold)
+          ) {
+            drawn = true;
+            whiteBgHandled = true;
+          } else {
+            ctx.drawImage(bitmap, 0, 0);
+            drawn = true;
+          }
         } finally {
           bitmap.close();
         }
       } catch {
         drawn = false;
+        whiteBgHandled = false;
       }
     }
 
@@ -157,18 +167,23 @@ export async function processImageBytesToPng(
         canvas.height = Math.max(1, img.naturalHeight || img.height);
         const ctx = canvas.getContext('2d');
         if (!ctx) throw new Error('无法创建图片处理画布');
-        ctx.drawImage(img, 0, 0);
+        if (
+          removeWhiteBg &&
+          tryRemoveWhiteBgWithGpuToCanvas(img, canvas, ctx, whiteThreshold)
+        ) {
+          whiteBgHandled = true;
+        } else {
+          ctx.drawImage(img, 0, 0);
+        }
       } finally {
         URL.revokeObjectURL(objUrl);
       }
     }
 
-    if (removeWhiteBg) {
+    if (removeWhiteBg && !whiteBgHandled) {
       const ctx = canvas.getContext('2d');
       if (!ctx) throw new Error('无法创建图片处理画布');
-      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-      applyWhiteBgRemoval(imgData, whiteThreshold);
-      ctx.putImageData(imgData, 0, 0);
+      applyWhiteBgRemovalToCanvas(canvas, ctx, whiteThreshold);
     }
 
     return await canvasToPngResult(canvas, includeDataUrl);

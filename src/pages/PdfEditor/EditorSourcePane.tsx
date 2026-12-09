@@ -20,6 +20,239 @@ import type { CropDraftState, LoadedPdfDoc, SelectedSourceImg, SharedMaterial } 
 
 const EMPTY_ANCHORS: SharedMaterial[] = [];
 
+export interface EditorSourceHeaderProps {
+  oldDoc: LoadedPdfDoc | null;
+  oldPage: number; // 1-based
+  manualCropMode: boolean;
+  oldThumbRailRef: React.RefObject<PdfThumbnailRailHandle | null>;
+  oldPageLabelRef?: React.RefObject<HTMLSpanElement | null>;
+  onThumbScroll: (ratio: number) => void;
+  onSelectPage: (pageNumber: number) => void; // 1-based
+  onStepPage?: (delta: -1 | 1) => void;
+  onToggleManualCrop: () => void;
+  onImportLocalPdf: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onCopyCaseNo: (caseNo: string) => void;
+}
+
+/**
+ * 老单顶部栏头 + 横向缩略图导航进度条：
+ * - 独立 React.memo 隔离；
+ * - 页码文本节点绑定 `oldPageLabelRef`，连续滚动期由 rAF 直接更新 DOM 文本（0 次 React setState）。
+ */
+export const EditorSourceHeader: React.FC<EditorSourceHeaderProps> = React.memo(
+  ({
+    oldDoc,
+    oldPage,
+    manualCropMode,
+    oldThumbRailRef,
+    oldPageLabelRef,
+    onThumbScroll,
+    onSelectPage,
+    onStepPage,
+    onToggleManualCrop,
+    onImportLocalPdf,
+    onCopyCaseNo,
+  }) => {
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const { showContextMenu } = useContextMenu();
+
+    const pageImageCounts = useMemo<Record<number, number>>(() => {
+      const map: Record<number, number> = {};
+      oldDoc?.analyzedPages.forEach((p) => {
+        map[p.pageIndex] = p.images.length;
+      });
+      return map;
+    }, [oldDoc]);
+
+    const handleThumbSelectPage = useCallback(
+      (pageIdx: number) => onSelectPage(pageIdx + 1),
+      [onSelectPage],
+    );
+
+    const handleThumbContextMenu = useCallback(
+      (pageIdx: number, e: React.MouseEvent) => {
+        if (!oldDoc) return;
+        showContextMenu(e, [
+          {
+            type: 'header',
+            label: `来源老单 · 第 ${pageIdx + 1} 页 (${pageImageCounts[pageIdx] ?? 0} 图)`,
+          },
+          {
+            key: 'jump',
+            label: `跳转到第 ${pageIdx + 1} 页`,
+            onClick: () => onSelectPage(pageIdx + 1),
+          },
+          {
+            key: 'crop',
+            label: manualCropMode ? '退出手动框选模式' : '开启手动框选区域',
+            icon: <Crop size={13} />,
+            onClick: onToggleManualCrop,
+          },
+          { type: 'divider' },
+          {
+            key: 'copy-case',
+            label: `复制老单据号 (${oldDoc.caseNo})`,
+            icon: <Copy size={13} />,
+            onClick: () => onCopyCaseNo(oldDoc.caseNo),
+          },
+        ]);
+      },
+      [
+        manualCropMode,
+        oldDoc,
+        onCopyCaseNo,
+        onSelectPage,
+        onToggleManualCrop,
+        pageImageCounts,
+        showContextMenu,
+      ],
+    );
+
+    const totalPages = oldDoc?.analyzedPages.length ?? 0;
+
+    return (
+      <>
+        {/* 严格单行防遮挡栏头（不折行、单据号可点击复制） */}
+        <div
+          className="repair-col-hd"
+          style={{ flexWrap: 'nowrap', minWidth: 0, gap: 6, overflow: 'hidden', padding: '0 10px' }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
+            <Tag
+              color="blue"
+              style={{ margin: 0, fontWeight: 800, fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}
+            >
+              老单
+            </Tag>
+            {oldDoc ? (
+              <>
+                <Tooltip title={`点击复制单据号：${oldDoc.caseNo}`}>
+                  <Tag
+                    color="success"
+                    className="mono"
+                    onClick={() => onCopyCaseNo(oldDoc.caseNo)}
+                    style={{
+                      margin: 0,
+                      maxWidth: 132,
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {oldDoc.caseNo}
+                  </Tag>
+                </Tooltip>
+                {(oldDoc.alignedAddedPages ?? 0) > 0 && (
+                  <Tooltip title={`签字页已自动补齐 ${oldDoc.alignedAddedPages} 页`}>
+                    <Tag
+                      color="processing"
+                      style={{ margin: 0, fontSize: 10.5, flexShrink: 0, whiteSpace: 'nowrap' }}
+                    >
+                      补+{oldDoc.alignedAddedPages}
+                    </Tag>
+                  </Tooltip>
+                )}
+              </>
+            ) : (
+              <span style={{ fontSize: 11.5, color: 'var(--muted)', whiteSpace: 'nowrap' }}>未载入</span>
+            )}
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 3,
+              flexShrink: 0,
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {oldDoc ? (
+              <>
+                <Tooltip
+                  title={
+                    manualCropMode
+                      ? '退出手动框选，切回内嵌图片点击/多选'
+                      : '手动拖拽框选任意区域提取'
+                  }
+                >
+                  <Button
+                    size="small"
+                    type={manualCropMode ? 'primary' : 'default'}
+                    icon={<Crop size={12} />}
+                    style={{ paddingInline: 6, fontSize: 11 }}
+                    onClick={onToggleManualCrop}
+                  >
+                    框选
+                  </Button>
+                </Tooltip>
+                <Button
+                  size="small"
+                  disabled={oldPage <= 1}
+                  icon={<ChevronLeft size={12} />}
+                  onClick={() =>
+                    onStepPage ? onStepPage(-1) : onSelectPage(Math.max(1, oldPage - 1))
+                  }
+                />
+                <Tag className="mono" style={{ margin: 0, paddingInline: 5, fontSize: 11 }}>
+                  <span ref={oldPageLabelRef}>{`${oldPage}/${totalPages}`}</span>
+                </Tag>
+                <Button
+                  size="small"
+                  disabled={oldPage >= totalPages}
+                  icon={<ChevronRight size={12} />}
+                  onClick={() =>
+                    onStepPage ? onStepPage(1) : onSelectPage(Math.min(totalPages, oldPage + 1))
+                  }
+                />
+              </>
+            ) : null}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="application/pdf"
+              style={{ display: 'none' }}
+              onChange={onImportLocalPdf}
+            />
+            <Tooltip title="从本地导入老单据 PDF">
+              <Button
+                size="small"
+                icon={<FileUp size={12} />}
+                style={{ paddingInline: 6, fontSize: 11 }}
+                onClick={() => fileInputRef.current?.click()}
+              >
+                本地
+              </Button>
+            </Tooltip>
+          </div>
+        </div>
+
+        {oldDoc && oldDoc.analyzedPages.length > 0 && (
+          <PdfThumbnailRail
+            ref={oldThumbRailRef}
+            bytes={oldDoc.bytes}
+            pages={oldDoc.analyzedPages}
+            activePageIndex={oldPage - 1}
+            orientation="horizontal"
+            autoScrollActive={false}
+            docToken={oldDoc.docToken}
+            badgeCounts={pageImageCounts}
+            badgeColor="#2563eb"
+            paddedPageIndices={oldDoc.paddedPageIndices}
+            onSelectPage={handleThumbSelectPage}
+            onPageContextMenu={handleThumbContextMenu}
+            onScroll={onThumbScroll}
+          />
+        )}
+      </>
+    );
+  },
+);
+
+EditorSourceHeader.displayName = 'EditorSourceHeader';
+
 export interface EditorSourcePaneProps {
   oldDoc: LoadedPdfDoc | null;
   oldPage: number; // 1-based
@@ -33,9 +266,12 @@ export interface EditorSourcePaneProps {
   oldColBodyRef: React.RefObject<HTMLDivElement | null>;
   oldThumbRailRef: React.RefObject<PdfThumbnailRailHandle | null>;
   oldPageWrapperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
+  /** 栏头页码 DOM 节点 ref（供滚动 rAF 零开销直写页码文本） */
+  oldPageLabelRef?: React.RefObject<HTMLSpanElement | null>;
   onColumnScroll: () => void;
   onThumbScroll: (ratio: number) => void;
   onSelectPage: (pageNumber: number) => void; // 1-based
+  onStepPage?: (delta: -1 | 1) => void;
   onToggleManualCrop: () => void;
   onImportLocalPdf: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onClickSourceImage: (pageIndex: number, image: PdfDetectedImage, multiKey: boolean) => void;
@@ -68,9 +304,11 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     oldColBodyRef,
     oldThumbRailRef,
     oldPageWrapperRefs,
+    oldPageLabelRef,
     onColumnScroll,
     onThumbScroll,
     onSelectPage,
+    onStepPage,
     onToggleManualCrop,
     onImportLocalPdf,
     onClickSourceImage,
@@ -83,7 +321,7 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     onPageRendered,
     onWheelZoom,
   }) => {
-    const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const emptyFileInputRef = useRef<HTMLInputElement | null>(null);
     const paperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
     const [cropDraft, setCropDraft] = useState<CropDraftState | null>(null);
     const cropDraftRef = useRef<CropDraftState | null>(null);
@@ -95,7 +333,6 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     } | null>(null);
     const assetsLenRef = useRef(assets.length);
     assetsLenRef.current = assets.length;
-    const { showContextMenu } = useContextMenu();
 
     useEffect(() => {
       return () => {
@@ -104,6 +341,13 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
         }
       };
     }, []);
+
+    useEffect(() => {
+      if (!manualCropMode && cropDraftRef.current) {
+        cropDraftRef.current = null;
+        setCropDraft(null);
+      }
+    }, [manualCropMode]);
 
     useEffect(() => {
       const el = oldColBodyRef.current;
@@ -116,14 +360,6 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
       el.addEventListener('wheel', handleWheel, { passive: false });
       return () => el.removeEventListener('wheel', handleWheel);
     }, [oldColBodyRef, onWheelZoom]);
-
-    const pageImageCounts = useMemo<Record<number, number>>(() => {
-      const map: Record<number, number> = {};
-      oldDoc?.analyzedPages.forEach((p) => {
-        map[p.pageIndex] = p.images.length;
-      });
-      return map;
-    }, [oldDoc]);
 
     const selectedIndexMap = useMemo(() => {
       const map = new Map<string, number>();
@@ -257,42 +493,6 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
       [getNormPointFromCoords, oldDoc, onExtractSingleImage],
     );
 
-    const handleThumbSelectPage = useCallback(
-      (pageIdx: number) => onSelectPage(pageIdx + 1),
-      [onSelectPage],
-    );
-
-    const handleThumbContextMenu = useCallback(
-      (pageIdx: number, e: React.MouseEvent) => {
-        if (!oldDoc) return;
-        showContextMenu(e, [
-          {
-            type: 'header',
-            label: `来源老单 · 第 ${pageIdx + 1} 页 (${pageImageCounts[pageIdx] ?? 0} 图)`,
-          },
-          {
-            key: 'jump',
-            label: `跳转到第 ${pageIdx + 1} 页`,
-            onClick: () => onSelectPage(pageIdx + 1),
-          },
-          {
-            key: 'crop',
-            label: manualCropMode ? '退出手动框选模式' : '开启手动框选区域',
-            icon: <Crop size={13} />,
-            onClick: onToggleManualCrop,
-          },
-          { type: 'divider' },
-          {
-            key: 'copy-case',
-            label: `复制老单据号 (${oldDoc.caseNo})`,
-            icon: <Copy size={13} />,
-            onClick: () => onCopyCaseNo(oldDoc.caseNo),
-          },
-        ]);
-      },
-      [manualCropMode, oldDoc, onCopyCaseNo, onSelectPage, onToggleManualCrop, pageImageCounts, showContextMenu],
-    );
-
     // 兜底监听 window pointerup / pointercancel，防止拖出纸张边界松手后选框永久卡死
     useEffect(() => {
       if (!cropDraft) return;
@@ -314,140 +514,19 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
 
     return (
       <div className="repair-col">
-        {/* 严格单行防遮挡栏头（不折行、单据号可点击复制） */}
-        <div
-          className="repair-col-hd"
-          style={{ flexWrap: 'nowrap', minWidth: 0, gap: 6, overflow: 'hidden', padding: '0 10px' }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
-            <Tag
-              color="blue"
-              style={{ margin: 0, fontWeight: 800, fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' }}
-            >
-              老单
-            </Tag>
-            {oldDoc ? (
-              <>
-                <Tooltip title={`点击复制单据号：${oldDoc.caseNo}`}>
-                  <Tag
-                    color="success"
-                    className="mono"
-                    onClick={() => onCopyCaseNo(oldDoc.caseNo)}
-                    style={{
-                      margin: 0,
-                      maxWidth: 132,
-                      minWidth: 0,
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      cursor: 'pointer',
-                    }}
-                  >
-                    {oldDoc.caseNo}
-                  </Tag>
-                </Tooltip>
-                {(oldDoc.alignedAddedPages ?? 0) > 0 && (
-                  <Tooltip title={`签字页已自动补齐 ${oldDoc.alignedAddedPages} 页`}>
-                    <Tag
-                      color="processing"
-                      style={{ margin: 0, fontSize: 10.5, flexShrink: 0, whiteSpace: 'nowrap' }}
-                    >
-                      补+{oldDoc.alignedAddedPages}
-                    </Tag>
-                  </Tooltip>
-                )}
-              </>
-            ) : (
-              <span style={{ fontSize: 11.5, color: 'var(--muted)', whiteSpace: 'nowrap' }}>未载入</span>
-            )}
-          </div>
-
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: 3,
-              flexShrink: 0,
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {oldDoc ? (
-              <>
-                <Tooltip
-                  title={
-                    manualCropMode
-                      ? '退出手动框选，切回内嵌图片点击/多选'
-                      : '手动拖拽框选任意区域提取'
-                  }
-                >
-                  <Button
-                    size="small"
-                    type={manualCropMode ? 'primary' : 'default'}
-                    icon={<Crop size={12} />}
-                    style={{ paddingInline: 6, fontSize: 11 }}
-                    onClick={() => {
-                      cropDraftRef.current = null;
-                      setCropDraft(null);
-                      onToggleManualCrop();
-                    }}
-                  >
-                    框选
-                  </Button>
-                </Tooltip>
-                <Button
-                  size="small"
-                  disabled={oldPage <= 1}
-                  icon={<ChevronLeft size={12} />}
-                  onClick={() => onSelectPage(Math.max(1, oldPage - 1))}
-                />
-                <Tag className="mono" style={{ margin: 0, paddingInline: 5, fontSize: 11 }}>
-                  {oldPage}/{totalPages}
-                </Tag>
-                <Button
-                  size="small"
-                  disabled={oldPage >= totalPages}
-                  icon={<ChevronRight size={12} />}
-                  onClick={() => onSelectPage(Math.min(totalPages, oldPage + 1))}
-                />
-              </>
-            ) : null}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="application/pdf"
-              style={{ display: 'none' }}
-              onChange={onImportLocalPdf}
-            />
-            <Tooltip title="从本地导入老单据 PDF">
-              <Button
-                size="small"
-                icon={<FileUp size={12} />}
-                style={{ paddingInline: 6, fontSize: 11 }}
-                onClick={() => fileInputRef.current?.click()}
-              >
-                本地
-              </Button>
-            </Tooltip>
-          </div>
-        </div>
-
-        {oldDoc && oldDoc.analyzedPages.length > 0 && (
-          <PdfThumbnailRail
-            ref={oldThumbRailRef}
-            bytes={oldDoc.bytes}
-            pages={oldDoc.analyzedPages}
-            activePageIndex={oldPage - 1}
-            orientation="horizontal"
-            autoScrollActive={false}
-            docToken={oldDoc.docToken}
-            badgeCounts={pageImageCounts}
-            badgeColor="#2563eb"
-            paddedPageIndices={oldDoc.paddedPageIndices}
-            onSelectPage={handleThumbSelectPage}
-            onPageContextMenu={handleThumbContextMenu}
-            onScroll={onThumbScroll}
-          />
-        )}
+        <EditorSourceHeader
+          oldDoc={oldDoc}
+          oldPage={oldPage}
+          manualCropMode={manualCropMode}
+          oldThumbRailRef={oldThumbRailRef}
+          oldPageLabelRef={oldPageLabelRef}
+          onThumbScroll={onThumbScroll}
+          onSelectPage={onSelectPage}
+          onStepPage={onStepPage}
+          onToggleManualCrop={onToggleManualCrop}
+          onImportLocalPdf={onImportLocalPdf}
+          onCopyCaseNo={onCopyCaseNo}
+        />
 
         <div
           className="repair-col-body"
@@ -490,20 +569,42 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
               />
             ))
           ) : (
-          <Card
-            className="v4-card"
-            style={{ maxWidth: 320, margin: '44px auto 0', textAlign: 'center' }}
-            styles={{ body: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10, padding: 22 } }}
-          >
-            <div className="tc-ico"><Scissors size={18} /></div>
-            <div style={{ fontWeight: 800, fontSize: 13.5 }}>载入来源老单据 PDF</div>
-            <Typography.Text type="secondary" style={{ fontSize: 11.5, lineHeight: 1.55 }}>
-              点击内嵌图可放大查看 Base64 或一键提取补入右侧，按住 Ctrl/⌘ 支持连续多选。
-            </Typography.Text>
-            <Button type="primary" size="small" icon={<FileUp size={13} />} onClick={() => fileInputRef.current?.click()}>
-              导入本地老单 PDF
-            </Button>
-          </Card>
+            <Card
+              className="v4-card"
+              style={{ maxWidth: 320, margin: '44px auto 0', textAlign: 'center' }}
+              styles={{
+                body: {
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  gap: 10,
+                  padding: 22,
+                },
+              }}
+            >
+              <input
+                ref={emptyFileInputRef}
+                type="file"
+                accept="application/pdf"
+                style={{ display: 'none' }}
+                onChange={onImportLocalPdf}
+              />
+              <div className="tc-ico">
+                <Scissors size={18} />
+              </div>
+              <div style={{ fontWeight: 800, fontSize: 13.5 }}>载入来源老单据 PDF</div>
+              <Typography.Text type="secondary" style={{ fontSize: 11.5, lineHeight: 1.55 }}>
+                点击内嵌图可放大查看 Base64 或一键提取补入右侧，按住 Ctrl/⌘ 支持连续多选。
+              </Typography.Text>
+              <Button
+                type="primary"
+                size="small"
+                icon={<FileUp size={13} />}
+                onClick={() => emptyFileInputRef.current?.click()}
+              >
+                导入本地老单 PDF
+              </Button>
+            </Card>
           )}
         </div>
       </div>

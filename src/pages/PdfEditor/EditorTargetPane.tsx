@@ -27,55 +27,35 @@ import type {
 const EMPTY_OVERLAYS: EditorOverlay[] = [];
 const EMPTY_ERASED: EditorErasedRegion[] = [];
 
-export interface EditorTargetPaneProps {
+export interface EditorTargetHeaderProps {
   newDoc: LoadedPdfDoc | null;
   workingTargetBytes: Uint8Array | null;
   workingTargetPages: PdfAnalyzedPage[];
   workingTargetToken: number;
   workingPaddedPageIndices?: number[];
   newPage: number; // 1-based
-  zoomPercent: number;
-  sharedFitScale: number;
   isDirty: boolean;
   displayedOverlays: EditorOverlay[];
   erasedRegions: EditorErasedRegion[];
-  assets: SharedMaterial[];
-  selectedOverlayId: string | null;
-  selectedTargetNativeImg: SelectedTargetNativeImg | null;
-  newColBodyRef: React.RefObject<HTMLDivElement | null>;
   newThumbRailRef: React.RefObject<PdfThumbnailRailHandle | null>;
-  newPageWrapperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
-  newPaperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
-  onColumnScroll: () => void;
+  newPageLabelRef?: React.RefObject<HTMLSpanElement | null>;
   onThumbScroll: (ratio: number) => void;
   onSelectPage: (pageNumber: number) => void; // 1-based
+  onStepPage?: (delta: -1 | 1) => void;
+  onRotateCurrentPage?: () => void;
+  onDuplicateCurrentPage?: () => void;
   onImportLocalPdf: (e: React.ChangeEvent<HTMLInputElement>) => void;
   onRotatePage: (pageIndex: number) => void;
   onDuplicatePage: (pageIndex: number) => void;
-  onSelectOverlay: (overlayId: string | null, assetId?: string | null) => void;
-  onSelectTargetNativeImg: (sel: SelectedTargetNativeImg | null) => void;
-  onStartOverlayDrag: (
-    e: React.PointerEvent,
-    overlay: EditorOverlay,
-    mode: 'move' | 'resize',
-  ) => void;
-  onInspectOverlay: (overlay: EditorOverlay) => void;
-  onFlipOverlayHorizontal: (overlayId: string) => void;
-  onDuplicateOverlay: (overlayId: string) => void;
-  onToggleOverlayWhiteBg: (overlay: EditorOverlay) => void;
-  onDeleteOverlay: (overlayId: string) => void;
-  onInspectTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
-  onCopyTargetImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
-  onExtractTargetImageToShared: (pageIndex: number, image: PdfDetectedImage) => void;
-  onDeleteTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
-  onRestoreErasedRegion: (regionId: string) => void;
-  onRestorePageErasedRegions: (pageIndex: number) => void;
   onCopyCaseNo: (caseNo: string) => void;
-  onPageRendered: () => void;
-  onWheelZoom: (deltaY: number) => void;
 }
 
-export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
+/**
+ * 新单顶部栏头 + 横向缩略图导航进度条：
+ * - 独立 React.memo 隔离；
+ * - 页码文本节点绑定 `newPageLabelRef`，连续滚动期由 rAF 直接更新 DOM 文本（0 次 React setState）。
+ */
+export const EditorTargetHeader: React.FC<EditorTargetHeaderProps> = React.memo(
   ({
     newDoc,
     workingTargetBytes,
@@ -83,56 +63,23 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
     workingTargetToken,
     workingPaddedPageIndices,
     newPage,
-    zoomPercent,
-    sharedFitScale,
     isDirty,
     displayedOverlays,
     erasedRegions,
-    assets,
-    selectedOverlayId,
-    selectedTargetNativeImg,
-    newColBodyRef,
     newThumbRailRef,
-    newPageWrapperRefs,
-    newPaperRefs,
-    onColumnScroll,
+    newPageLabelRef,
     onThumbScroll,
     onSelectPage,
+    onStepPage,
+    onRotateCurrentPage,
+    onDuplicateCurrentPage,
     onImportLocalPdf,
     onRotatePage,
     onDuplicatePage,
-    onSelectOverlay,
-    onSelectTargetNativeImg,
-    onStartOverlayDrag,
-    onInspectOverlay,
-    onFlipOverlayHorizontal,
-    onDuplicateOverlay,
-    onToggleOverlayWhiteBg,
-    onDeleteOverlay,
-    onInspectTargetImage,
-    onCopyTargetImageBase64,
-    onExtractTargetImageToShared,
-    onDeleteTargetImage,
-    onRestoreErasedRegion,
-    onRestorePageErasedRegions,
     onCopyCaseNo,
-    onPageRendered,
-    onWheelZoom,
   }) => {
     const fileInputRef = useRef<HTMLInputElement | null>(null);
     const { showContextMenu } = useContextMenu();
-
-    useEffect(() => {
-      const el = newColBodyRef.current;
-      if (!el) return;
-      const handleWheel = (e: WheelEvent) => {
-        if (!e.ctrlKey && !e.metaKey) return;
-        e.preventDefault();
-        onWheelZoom(e.deltaY);
-      };
-      el.addEventListener('wheel', handleWheel, { passive: false });
-      return () => el.removeEventListener('wheel', handleWheel);
-    }, [newColBodyRef, onWheelZoom]);
 
     const overlayCounts = useMemo<Record<number, number>>(() => {
       const map: Record<number, number> = {};
@@ -141,55 +88,6 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
       }
       return map;
     }, [displayedOverlays]);
-
-    const assetMap = useMemo(() => {
-      const map = new Map<string, SharedMaterial>();
-      for (const a of assets) map.set(a.id, a);
-      return map;
-    }, [assets]);
-
-    const effectivePaddedIndices = workingPaddedPageIndices ?? newDoc?.paddedPageIndices;
-    const paddedSet = useMemo(
-      () => new Set<number>(effectivePaddedIndices ?? []),
-      [effectivePaddedIndices],
-    );
-
-    // 按页预分组叠加层与擦除区，防止 .filter() 生成新引用击穿 EditorTargetPageItem 的 React.memo
-    const overlaysByPage = useMemo(() => {
-      const map = new Map<number, EditorOverlay[]>();
-      for (const ov of displayedOverlays) {
-        const list = map.get(ov.pageIndex);
-        if (list) list.push(ov);
-        else map.set(ov.pageIndex, [ov]);
-      }
-      return map;
-    }, [displayedOverlays]);
-
-    const erasedByPage = useMemo(() => {
-      const map = new Map<number, EditorErasedRegion[]>();
-      for (const r of erasedRegions) {
-        const list = map.get(r.pageIndex);
-        if (list) list.push(r);
-        else map.set(r.pageIndex, [r]);
-      }
-      return map;
-    }, [erasedRegions]);
-
-    const setWrapperRef = useCallback(
-      (pageIndex: number, el: HTMLDivElement | null) => {
-        if (el) newPageWrapperRefs.current.set(pageIndex, el);
-        else newPageWrapperRefs.current.delete(pageIndex);
-      },
-      [newPageWrapperRefs],
-    );
-
-    const setPaperRef = useCallback(
-      (pageIndex: number, el: HTMLDivElement | null) => {
-        if (el) newPaperRefs.current.set(pageIndex, el);
-        else newPaperRefs.current.delete(pageIndex);
-      },
-      [newPaperRefs],
-    );
 
     const handleThumbSelectPage = useCallback(
       (pageIdx: number) => onSelectPage(pageIdx + 1),
@@ -230,12 +128,11 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
       [newDoc, onCopyCaseNo, onDuplicatePage, onRotatePage, onSelectPage, showContextMenu],
     );
 
-    const scale = zoomPercent / 100;
-    const pageZoomScale = sharedFitScale * scale;
+    const effectivePaddedIndices = workingPaddedPageIndices ?? newDoc?.paddedPageIndices;
     const totalPages = workingTargetPages.length || newDoc?.meta.pageCount || 1;
 
     return (
-      <div className="repair-col">
+      <>
         {/* 严格单行防遮挡栏头（不折行、单据号可点击复制） */}
         <div
           className="repair-col-hd"
@@ -317,30 +214,40 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
                   <Button
                     size="small"
                     icon={<RotateCw size={12} />}
-                    onClick={() => onRotatePage(newPage - 1)}
+                    onClick={() =>
+                      onRotateCurrentPage ? onRotateCurrentPage() : onRotatePage(newPage - 1)
+                    }
                   />
                 </Tooltip>
                 <Tooltip title={`复制第 ${newPage} 页`}>
                   <Button
                     size="small"
                     icon={<CopyPlus size={12} />}
-                    onClick={() => onDuplicatePage(newPage - 1)}
+                    onClick={() =>
+                      onDuplicateCurrentPage
+                        ? onDuplicateCurrentPage()
+                        : onDuplicatePage(newPage - 1)
+                    }
                   />
                 </Tooltip>
                 <Button
                   size="small"
                   disabled={newPage <= 1}
                   icon={<ChevronLeft size={12} />}
-                  onClick={() => onSelectPage(Math.max(1, newPage - 1))}
+                  onClick={() =>
+                    onStepPage ? onStepPage(-1) : onSelectPage(Math.max(1, newPage - 1))
+                  }
                 />
                 <Tag className="mono" style={{ margin: 0, paddingInline: 5, fontSize: 11 }}>
-                  {newPage}/{totalPages}
+                  <span ref={newPageLabelRef}>{`${newPage}/${totalPages}`}</span>
                 </Tag>
                 <Button
                   size="small"
                   disabled={newPage >= totalPages}
                   icon={<ChevronRight size={12} />}
-                  onClick={() => onSelectPage(Math.min(totalPages, newPage + 1))}
+                  onClick={() =>
+                    onStepPage ? onStepPage(1) : onSelectPage(Math.min(totalPages, newPage + 1))
+                  }
                 />
               </>
             ) : null}
@@ -381,6 +288,205 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
             onScroll={onThumbScroll}
           />
         )}
+      </>
+    );
+  },
+);
+
+EditorTargetHeader.displayName = 'EditorTargetHeader';
+
+export interface EditorTargetPaneProps {
+  newDoc: LoadedPdfDoc | null;
+  workingTargetBytes: Uint8Array | null;
+  workingTargetPages: PdfAnalyzedPage[];
+  workingTargetToken: number;
+  workingPaddedPageIndices?: number[];
+  newPage: number; // 1-based
+  zoomPercent: number;
+  sharedFitScale: number;
+  isDirty: boolean;
+  displayedOverlays: EditorOverlay[];
+  erasedRegions: EditorErasedRegion[];
+  assets: SharedMaterial[];
+  selectedOverlayId: string | null;
+  selectedTargetNativeImg: SelectedTargetNativeImg | null;
+  newColBodyRef: React.RefObject<HTMLDivElement | null>;
+  newThumbRailRef: React.RefObject<PdfThumbnailRailHandle | null>;
+  newPageWrapperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
+  newPaperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
+  /** 栏头页码 DOM 节点 ref（供滚动 rAF 零开销直写页码文本） */
+  newPageLabelRef?: React.RefObject<HTMLSpanElement | null>;
+  onColumnScroll: () => void;
+  onThumbScroll: (ratio: number) => void;
+  onSelectPage: (pageNumber: number) => void; // 1-based
+  onStepPage?: (delta: -1 | 1) => void;
+  onRotateCurrentPage?: () => void;
+  onDuplicateCurrentPage?: () => void;
+  onImportLocalPdf: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onRotatePage: (pageIndex: number) => void;
+  onDuplicatePage: (pageIndex: number) => void;
+  onSelectOverlay: (overlayId: string | null, assetId?: string | null) => void;
+  onSelectTargetNativeImg: (sel: SelectedTargetNativeImg | null) => void;
+  onStartOverlayDrag: (
+    e: React.PointerEvent,
+    overlay: EditorOverlay,
+    mode: 'move' | 'resize',
+  ) => void;
+  onInspectOverlay: (overlay: EditorOverlay) => void;
+  onFlipOverlayHorizontal: (overlayId: string) => void;
+  onDuplicateOverlay: (overlayId: string) => void;
+  onToggleOverlayWhiteBg: (overlay: EditorOverlay) => void;
+  onDeleteOverlay: (overlayId: string) => void;
+  onInspectTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
+  onCopyTargetImageBase64: (pageIndex: number, image: PdfDetectedImage) => void;
+  onExtractTargetImageToShared: (pageIndex: number, image: PdfDetectedImage) => void;
+  onDeleteTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
+  onRestoreErasedRegion: (regionId: string) => void;
+  onRestorePageErasedRegions: (pageIndex: number) => void;
+  onCopyCaseNo: (caseNo: string) => void;
+  onPageRendered: () => void;
+  onWheelZoom: (deltaY: number) => void;
+}
+
+export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
+  ({
+    newDoc,
+    workingTargetBytes,
+    workingTargetPages,
+    workingTargetToken,
+    workingPaddedPageIndices,
+    newPage,
+    zoomPercent,
+    sharedFitScale,
+    isDirty,
+    displayedOverlays,
+    erasedRegions,
+    assets,
+    selectedOverlayId,
+    selectedTargetNativeImg,
+    newColBodyRef,
+    newThumbRailRef,
+    newPageWrapperRefs,
+    newPaperRefs,
+    newPageLabelRef,
+    onColumnScroll,
+    onThumbScroll,
+    onSelectPage,
+    onStepPage,
+    onRotateCurrentPage,
+    onDuplicateCurrentPage,
+    onImportLocalPdf,
+    onRotatePage,
+    onDuplicatePage,
+    onSelectOverlay,
+    onSelectTargetNativeImg,
+    onStartOverlayDrag,
+    onInspectOverlay,
+    onFlipOverlayHorizontal,
+    onDuplicateOverlay,
+    onToggleOverlayWhiteBg,
+    onDeleteOverlay,
+    onInspectTargetImage,
+    onCopyTargetImageBase64,
+    onExtractTargetImageToShared,
+    onDeleteTargetImage,
+    onRestoreErasedRegion,
+    onRestorePageErasedRegions,
+    onCopyCaseNo,
+    onPageRendered,
+    onWheelZoom,
+  }) => {
+    const emptyFileInputRef = useRef<HTMLInputElement | null>(null);
+
+    useEffect(() => {
+      const el = newColBodyRef.current;
+      if (!el) return;
+      const handleWheel = (e: WheelEvent) => {
+        if (!e.ctrlKey && !e.metaKey) return;
+        e.preventDefault();
+        onWheelZoom(e.deltaY);
+      };
+      el.addEventListener('wheel', handleWheel, { passive: false });
+      return () => el.removeEventListener('wheel', handleWheel);
+    }, [newColBodyRef, onWheelZoom]);
+
+    const assetMap = useMemo(() => {
+      const map = new Map<string, SharedMaterial>();
+      for (const a of assets) map.set(a.id, a);
+      return map;
+    }, [assets]);
+
+    const effectivePaddedIndices = workingPaddedPageIndices ?? newDoc?.paddedPageIndices;
+    const paddedSet = useMemo(
+      () => new Set<number>(effectivePaddedIndices ?? []),
+      [effectivePaddedIndices],
+    );
+
+    // 按页预分组叠加层与擦除区，防止 .filter() 生成新引用击穿 EditorTargetPageItem 的 React.memo
+    const overlaysByPage = useMemo(() => {
+      const map = new Map<number, EditorOverlay[]>();
+      for (const ov of displayedOverlays) {
+        const list = map.get(ov.pageIndex);
+        if (list) list.push(ov);
+        else map.set(ov.pageIndex, [ov]);
+      }
+      return map;
+    }, [displayedOverlays]);
+
+    const erasedByPage = useMemo(() => {
+      const map = new Map<number, EditorErasedRegion[]>();
+      for (const r of erasedRegions) {
+        const list = map.get(r.pageIndex);
+        if (list) list.push(r);
+        else map.set(r.pageIndex, [r]);
+      }
+      return map;
+    }, [erasedRegions]);
+
+    const setWrapperRef = useCallback(
+      (pageIndex: number, el: HTMLDivElement | null) => {
+        if (el) newPageWrapperRefs.current.set(pageIndex, el);
+        else newPageWrapperRefs.current.delete(pageIndex);
+      },
+      [newPageWrapperRefs],
+    );
+
+    const setPaperRef = useCallback(
+      (pageIndex: number, el: HTMLDivElement | null) => {
+        if (el) newPaperRefs.current.set(pageIndex, el);
+        else newPaperRefs.current.delete(pageIndex);
+      },
+      [newPaperRefs],
+    );
+
+    const scale = zoomPercent / 100;
+    const pageZoomScale = sharedFitScale * scale;
+    const totalPages = workingTargetPages.length || newDoc?.meta.pageCount || 1;
+
+    return (
+      <div className="repair-col">
+        <EditorTargetHeader
+          newDoc={newDoc}
+          workingTargetBytes={workingTargetBytes}
+          workingTargetPages={workingTargetPages}
+          workingTargetToken={workingTargetToken}
+          workingPaddedPageIndices={workingPaddedPageIndices}
+          newPage={newPage}
+          isDirty={isDirty}
+          displayedOverlays={displayedOverlays}
+          erasedRegions={erasedRegions}
+          newThumbRailRef={newThumbRailRef}
+          newPageLabelRef={newPageLabelRef}
+          onThumbScroll={onThumbScroll}
+          onSelectPage={onSelectPage}
+          onStepPage={onStepPage}
+          onRotateCurrentPage={onRotateCurrentPage}
+          onDuplicateCurrentPage={onDuplicateCurrentPage}
+          onImportLocalPdf={onImportLocalPdf}
+          onRotatePage={onRotatePage}
+          onDuplicatePage={onDuplicatePage}
+          onCopyCaseNo={onCopyCaseNo}
+        />
 
         <div
           className="repair-col-body"
@@ -440,6 +546,13 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
                 },
               }}
             >
+              <input
+                ref={emptyFileInputRef}
+                type="file"
+                accept="application/pdf"
+                style={{ display: 'none' }}
+                onChange={onImportLocalPdf}
+              />
               <div className="tc-ico">
                 <Layers size={18} />
               </div>
@@ -451,7 +564,7 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
                 type="primary"
                 size="small"
                 icon={<FileUp size={13} />}
-                onClick={() => fileInputRef.current?.click()}
+                onClick={() => emptyFileInputRef.current?.click()}
               >
                 导入本地新单 PDF
               </Button>

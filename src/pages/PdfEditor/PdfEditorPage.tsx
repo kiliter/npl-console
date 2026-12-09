@@ -58,6 +58,8 @@ export const PdfEditorPage: React.FC = () => {
   const newColBodyRef = useRef<HTMLDivElement | null>(null);
   const oldThumbRailRef = useRef<PdfThumbnailRailHandle | null>(null);
   const newThumbRailRef = useRef<PdfThumbnailRailHandle | null>(null);
+  const oldPageLabelRef = useRef<HTMLSpanElement | null>(null);
+  const newPageLabelRef = useRef<HTMLSpanElement | null>(null);
   const flowOverlayRef = useRef<EditorFlowOverlayHandle | null>(null);
 
   const oldPageWrapperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
@@ -70,6 +72,12 @@ export const PdfEditorPage: React.FC = () => {
   const handleResetOldSide = useCallback(() => {
     setOldPage(1);
     resetSourceSelectionRef.current();
+    if (oldColBodyRef.current) {
+      oldColBodyRef.current.scrollTop = 0;
+      oldColBodyRef.current.scrollLeft = 0;
+    }
+    oldThumbRailRef.current?.setScrollRatio(0);
+    oldThumbRailRef.current?.setActivePageDom(0, false);
   }, []);
 
   const handleResetNewSide = useCallback(() => {
@@ -77,6 +85,12 @@ export const PdfEditorPage: React.FC = () => {
     setHistory(createEditorHistory());
     setSelectedTargetNativeImg(null);
     resetTargetSelectionRef.current();
+    if (newColBodyRef.current) {
+      newColBodyRef.current.scrollTop = 0;
+      newColBodyRef.current.scrollLeft = 0;
+    }
+    newThumbRailRef.current?.setScrollRatio(0);
+    newThumbRailRef.current?.setActivePageDom(0, false);
   }, []);
 
   const docs = useEditorDocuments({
@@ -165,6 +179,8 @@ export const PdfEditorPage: React.FC = () => {
 
   const sync = useSyncScroll({
     syncScroll,
+    oldPage,
+    newPage,
     oldPageCount: docs.oldDoc?.analyzedPages.length ?? 0,
     newPageCount: docs.workingTargetPages.length,
     layoutKey: `${docs.oldDoc?.docToken ?? 0}:${docs.workingTargetToken}:${sharedFitScale}:${zoomPercent}`,
@@ -174,11 +190,36 @@ export const PdfEditorPage: React.FC = () => {
     newThumbRailRef,
     oldPageWrapperRefs,
     newPageWrapperRefs,
+    oldPageLabelRef,
+    newPageLabelRef,
     setOldPage,
     setNewPage,
     onFlowUpdate: scheduleFlowUpdate,
     onWheelZoomRaw: handleWheelZoomRaw,
   });
+
+  const {
+    scrollToPage,
+    stepPage,
+    getLivePage,
+    finishScrollingActivity,
+    alignToActiveSide,
+  } = sync;
+
+  const hasOldDoc = Boolean(docs.oldDoc);
+  const hasNewDoc = Boolean(docs.newDoc);
+
+  // 切换顶栏「同步」开关：独立双栏容器不卸载，关闭时原地保留位置；重新开启时立即按最近活跃侧比例同步对齐 4 条进度条
+  const handleToggleSyncScroll = useCallback(
+    (nextSync: boolean) => {
+      finishScrollingActivity();
+      setSyncScroll(nextSync);
+      if (nextSync) {
+        alignToActiveSide();
+      }
+    },
+    [finishScrollingActivity, alignToActiveSide],
+  );
 
   const autoFillSuggestions = useMemo<AutoFillSuggestion[]>(() => {
     if (!docs.oldDoc || docs.workingTargetPages.length === 0) return [];
@@ -195,7 +236,7 @@ export const PdfEditorPage: React.FC = () => {
     history,
     setHistory,
     autoFillSuggestions,
-    scrollToPage: sync.scrollToPage,
+    scrollToPage,
     showToast,
   });
 
@@ -208,7 +249,6 @@ export const PdfEditorPage: React.FC = () => {
   // 稳定化组合回调，防止内联函数击穿 React.memo（直接透传的 Hook 回调已通过 useCallback 稳定）
   const { setSelectedSourceImgs, setSelectedOverlayId, setActiveAssetId, setManualCropMode } = ops;
   const { setUploadModalOpen } = exportUpload;
-  const { scrollToPage } = sync;
   const { handleInspectPdfImage, handleCopyPdfImageBase64 } = inspect;
 
   const handleCloseUploadModal = useCallback(
@@ -226,6 +266,8 @@ export const PdfEditorPage: React.FC = () => {
   }, [setManualCropMode, setSelectedSourceImgs]);
   const handleSelectOldPage = useCallback((p: number) => scrollToPage('old', p), [scrollToPage]);
   const handleSelectNewPage = useCallback((p: number) => scrollToPage('new', p), [scrollToPage]);
+  const handleStepOldPage = useCallback((delta: -1 | 1) => stepPage('old', delta), [stepPage]);
+  const handleStepNewPage = useCallback((delta: -1 | 1) => stepPage('new', delta), [stepPage]);
   const handleSelectTargetOverlay = useCallback(
     (ovId: string | null, assetId?: string | null) => {
       setSelectedOverlayId(ovId);
@@ -260,7 +302,7 @@ export const PdfEditorPage: React.FC = () => {
 
   const dragAndKeys = useOverlayDragAndKeys({
     isActive: isEditorActive,
-    hasNewDoc: Boolean(docs.newDoc),
+    hasNewDoc,
     modalOpen: exportUpload.uploadModalOpen || inspect.inspectState.open,
     history,
     setHistory,
@@ -276,6 +318,17 @@ export const PdfEditorPage: React.FC = () => {
     newPaperRefs,
     showToast,
   });
+
+  const { handleRotateTargetPage, handleDuplicateTargetPage } = dragAndKeys;
+  const handleRotateCurrentNewPage = useCallback(() => {
+    finishScrollingActivity();
+    handleRotateTargetPage(Math.max(0, getLivePage('new') - 1));
+  }, [finishScrollingActivity, handleRotateTargetPage, getLivePage]);
+
+  const handleDuplicateCurrentNewPage = useCallback(() => {
+    finishScrollingActivity();
+    handleDuplicateTargetPage(Math.max(0, getLivePage('new') - 1));
+  }, [finishScrollingActivity, handleDuplicateTargetPage, getLivePage]);
 
   resetSourceSelectionRef.current = clearSourceSelection;
   resetTargetSelectionRef.current = () => {
@@ -314,8 +367,8 @@ export const PdfEditorPage: React.FC = () => {
         newCaseInput={docs.newCaseInput}
         loadingOld={docs.loadingOld}
         loadingNew={docs.loadingNew}
-        hasOldDoc={Boolean(docs.oldDoc)}
-        hasNewDoc={Boolean(docs.newDoc)}
+        hasOldDoc={hasOldDoc}
+        hasNewDoc={hasNewDoc}
         alignResult={docs.alignResult}
         autoFillSuggestions={autoFillSuggestions}
         autoFilling={ops.autoFilling}
@@ -329,7 +382,7 @@ export const PdfEditorPage: React.FC = () => {
         onLoadOld={docs.loadOldDoc}
         onLoadNew={docs.loadNewDoc}
         onAutoFill={ops.handleAutoSignFill}
-        onToggleSyncScroll={setSyncScroll}
+        onToggleSyncScroll={handleToggleSyncScroll}
         onChangeZoom={setZoomPercent}
         onUndo={dragAndKeys.handleUndo}
         onRedo={dragAndKeys.handleRedo}
@@ -362,9 +415,11 @@ export const PdfEditorPage: React.FC = () => {
           oldColBodyRef={oldColBodyRef}
           oldThumbRailRef={oldThumbRailRef}
           oldPageWrapperRefs={oldPageWrapperRefs}
+          oldPageLabelRef={oldPageLabelRef}
           onColumnScroll={sync.handleOldColumnScroll}
           onThumbScroll={sync.handleOldThumbScroll}
           onSelectPage={handleSelectOldPage}
+          onStepPage={handleStepOldPage}
           onToggleManualCrop={handleToggleManualCrop}
           onImportLocalPdf={docs.importOldLocalPdf}
           onClickSourceImage={ops.handleClickSourceImage}
@@ -384,7 +439,7 @@ export const PdfEditorPage: React.FC = () => {
           displayedOverlays={dragAndKeys.displayedOverlays}
           activeAssetId={ops.activeAssetId}
           newPage={newPage}
-          hasTargetDoc={Boolean(docs.newDoc)}
+          hasTargetDoc={hasNewDoc}
           selectedSourceCount={selectedSourceCount}
           extracting={ops.extracting}
           onBatchExtractSelected={ops.handleBatchExtractSelected}
@@ -418,9 +473,13 @@ export const PdfEditorPage: React.FC = () => {
           newThumbRailRef={newThumbRailRef}
           newPageWrapperRefs={newPageWrapperRefs}
           newPaperRefs={newPaperRefs}
+          newPageLabelRef={newPageLabelRef}
           onColumnScroll={sync.handleNewColumnScroll}
           onThumbScroll={sync.handleNewThumbScroll}
           onSelectPage={handleSelectNewPage}
+          onStepPage={handleStepNewPage}
+          onRotateCurrentPage={handleRotateCurrentNewPage}
+          onDuplicateCurrentPage={handleDuplicateCurrentNewPage}
           onImportLocalPdf={docs.importNewLocalPdf}
           onRotatePage={dragAndKeys.handleRotateTargetPage}
           onDuplicatePage={dragAndKeys.handleDuplicateTargetPage}

@@ -1,9 +1,16 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Spin } from 'antd';
 import {
   cancelCanvasRenderTask,
+  canUseMacOffscreenGpu,
   computePdfBytesFingerprint,
+  MAC_PRIORITY_ACTIVE_HIGH,
+  MAC_PRIORITY_RESIDENT_LOW,
+  MAC_PRIORITY_RESIDENT_UPGRADE,
   renderPdfPageToCanvas,
+  requestMacOffscreenRender,
+  type MacOffscreenRenderHandle,
+  type MacRenderPriority,
   type RenderResult,
 } from '../../lib/pdfEngine';
 import { isPerfLogEnabled, perfLog } from '../../lib/perfLogger';
@@ -19,6 +26,8 @@ export interface PdfPageCanvasProps {
   widthPt: number;
   /** 页面基准高度（pt） */
   heightPt: number;
+  /** 可选文档总页数（<= 32 页时激活 macOS UMA 全本 GPU 纹理常驻；未传时自动按同文档挂载页数统计） */
+  totalPages?: number;
   /** 可选文档版本号（同字节强制重绘或区分会话时传入） */
   docToken?: number | string;
   /** 可选额外旋转角度（0 | 90 | 180 | 270，默认 0） */
@@ -48,6 +57,14 @@ const SKIM_RENDER_DEBOUNCE_MS = 90;
 const SPIN_SHOW_DELAY_MS = 180;
 const ZOOM_TOLERANCE_RATIO = 0.015;
 
+/** macOS UMA 全本双级 GPU 纹理常驻页数上限（<= 32 页关闭滚动驱逐，> 32 页保留窗口驱逐保护显存） */
+const MAC_RESIDENT_MAX_PAGES = 32;
+/** 离屏页极速预铺底图 DPR（快速铺满全本消灭白板，空闲期自动静默升格为 2x Retina） */
+const MAC_RESIDENT_LOW_DPR = 0.85;
+/** 离屏页挂载后错峰派发 residentLow 的基准延迟与页间步进（40 + pageIndex * 12 ms） */
+const MAC_RESIDENT_STAGGER_BASE_MS = 40;
+const MAC_RESIDENT_STAGGER_STEP_MS = 12;
+
 function isZoomWithinTolerance(a: number, b: number): boolean {
   if (a <= 0 || b <= 0) return false;
   return Math.abs(a - b) / Math.max(a, b) < ZOOM_TOLERANCE_RATIO;
@@ -76,7 +93,116 @@ function isCancelError(err: unknown): boolean {
       : typeof err === 'string'
         ? err
         : String(err);
-  return msg.toLowerCase().includes('cancel');
+  const lower = msg.toLowerCase();
+  return lower.includes('cancel') || lower.includes('abort');
+}
+
+/* ===================== 同文档挂载页数自动统计器（未传 totalPages 时自动判定 <= 32 页） ===================== */
+
+interface DocMountBucket {
+  instances: Set<number>;
+  exceedsLimit: boolean;
+  listeners: Set<(exceeds: boolean) => void>;
+}
+
+const docMountRegistry = new Map<string, DocMountBucket>();
+let nextCanvasInstanceId = 1;
+
+function registerMountedDocPage(
+  docKey: string,
+  instanceId: number,
+  listener: (exceeds: boolean) => void,
+): { initialExceeds: boolean; unregister: () => void } {
+  let bucket = docMountRegistry.get(docKey);
+  if (!bucket) {
+    bucket = {
+      instances: new Set<number>(),
+      exceedsLimit: false,
+      listeners: new Set<(exceeds: boolean) => void>(),
+    };
+    docMountRegistry.set(docKey, bucket);
+  }
+
+  bucket.instances.add(instanceId);
+  bucket.listeners.add(listener);
+
+  const nextExceeds = bucket.instances.size > MAC_RESIDENT_MAX_PAGES;
+  if (nextExceeds !== bucket.exceedsLimit) {
+    bucket.exceedsLimit = nextExceeds;
+    for (const cb of bucket.listeners) {
+      if (cb !== listener) {
+        cb(nextExceeds);
+      }
+    }
+  }
+
+  return {
+    initialExceeds: bucket.exceedsLimit,
+    unregister: () => {
+      const cur = docMountRegistry.get(docKey);
+      if (!cur) return;
+      cur.instances.delete(instanceId);
+      cur.listeners.delete(listener);
+      if (cur.instances.size === 0 && cur.listeners.size === 0) {
+        docMountRegistry.delete(docKey);
+        return;
+      }
+      const afterExceeds = cur.instances.size > MAC_RESIDENT_MAX_PAGES;
+      if (afterExceeds !== cur.exceedsLimit) {
+        cur.exceedsLimit = afterExceeds;
+        for (const cb of cur.listeners) {
+          cb(afterExceeds);
+        }
+      }
+    },
+  };
+}
+
+/* ===================== Canvas 'bitmaprenderer' 上下文绑定与显存安全释放 ===================== */
+
+const bitmapRendererCtxCache = new WeakMap<
+  HTMLCanvasElement,
+  ImageBitmapRenderingContext
+>();
+
+function acquireBitmapRendererContext(
+  canvas: HTMLCanvasElement,
+): ImageBitmapRenderingContext | null {
+  const existing = bitmapRendererCtxCache.get(canvas);
+  if (existing) return existing;
+  try {
+    const ctx = canvas.getContext('bitmaprenderer');
+    if (ctx && typeof ctx.transferFromImageBitmap === 'function') {
+      bitmapRendererCtxCache.set(canvas, ctx);
+      return ctx;
+    }
+  } catch {
+    // 若上下文创建异常则交由调用方切换 key="cpu-2d" 降级
+  }
+  return null;
+}
+
+function releaseGpuCanvasBitmap(canvas: HTMLCanvasElement | null): void {
+  if (!canvas) return;
+  const ctx = bitmapRendererCtxCache.get(canvas);
+  if (ctx) {
+    try {
+      ctx.transferFromImageBitmap(null);
+    } catch {
+      // 忽略空释放异常
+    }
+  }
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+interface InFlightMacState {
+  handle: MacOffscreenRenderHandle;
+  docKey: string;
+  baseKey: string;
+  zoom: number;
+  dpr: number;
+  priority: MacRenderPriority;
 }
 
 const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
@@ -85,6 +211,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   zoom,
   widthPt,
   heightPt,
+  totalPages,
   docToken,
   extraRotation = 0,
   scrollRootRef,
@@ -96,22 +223,75 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   className,
   style,
 }) => {
+  const instanceIdRef = useRef<number>(0);
+  if (instanceIdRef.current === 0) {
+    instanceIdRef.current = nextCanvasInstanceId++;
+  }
+
   const hostRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // 通用与 2D 路径状态追踪
+  const renderedDocKeyRef = useRef<string>('');
   const renderedKeyRef = useRef<string>('');
   const renderedBaseKeyRef = useRef<string>('');
   const renderedZoomRef = useRef<number>(0);
+  const renderedDprRef = useRef<number>(0);
+  const hasGpuBitmapRef = useRef<boolean>(false);
+
   const inFlightRenderKeyRef = useRef<string>('');
   const inFlightBaseKeyRef = useRef<string>('');
   const inFlightZoomRef = useRef<number>(0);
+  const inFlightMacRef = useRef<InFlightMacState | null>(null);
+
   const pendingTimerRef = useRef<number>(0);
   const pendingTimerKeyRef = useRef<string>('');
   const pendingTimerBaseKeyRef = useRef<string>('');
   const pendingTimerZoomRef = useRef<number>(0);
+  const pendingTimerDprRef = useRef<number>(0);
+
   const spinTimerRef = useRef<number>(0);
   const unmountedRef = useRef<boolean>(false);
+  const isVisibleRef = useRef<boolean>(false);
   const onRenderedRef = useRef(onRendered);
   onRenderedRef.current = onRendered;
+
+  // 若单页 OffscreenCanvas Worker 出现异常则自动切换 <canvas key="cpu-2d"> 无缝回退 2D 渲染
+  const [use2dFallback, setUse2dFallback] = useState<boolean>(false);
+  const useGpuCanvas = canUseMacOffscreenGpu() && !use2dFallback;
+
+  const bytesFp = computePdfBytesFingerprint(bytes);
+  const docKey = `${bytesFp}|${docToken ?? ''}`;
+
+  const [mountedExceedsLimit, setMountedExceedsLimit] = useState<boolean>(() => {
+    if (totalPages !== undefined && totalPages > 0) {
+      return totalPages > MAC_RESIDENT_MAX_PAGES;
+    }
+    return (docMountRegistry.get(docKey)?.instances.size ?? 0) >= MAC_RESIDENT_MAX_PAGES;
+  });
+
+  useLayoutEffect(() => {
+    if (!useGpuCanvas) return;
+    if (totalPages !== undefined && totalPages > 0) {
+      setMountedExceedsLimit(totalPages > MAC_RESIDENT_MAX_PAGES);
+      return;
+    }
+    const { initialExceeds, unregister } = registerMountedDocPage(
+      docKey,
+      instanceIdRef.current,
+      (exceeds) => {
+        setMountedExceedsLimit(exceeds);
+      },
+    );
+    setMountedExceedsLimit(initialExceeds);
+    return unregister;
+  }, [useGpuCanvas, docKey, totalPages]);
+
+  const exceedsResidentLimit =
+    totalPages !== undefined && totalPages > 0
+      ? totalPages > MAC_RESIDENT_MAX_PAGES
+      : mountedExceedsLimit;
+  const isMacResidentMode = useGpuCanvas && !exceedsResidentLimit;
 
   const safeZoom = Math.max(0.1, Number.isFinite(zoom) ? zoom : 1);
   const normRotation = ((Math.round(extraRotation / 90) * 90) % 360 + 360) % 360;
@@ -141,6 +321,8 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
   const [inKeepZone, setInKeepZone] = useState<boolean>(!isFarByActive);
   const [showSpin, setShowSpin] = useState<boolean>(false);
 
+  isVisibleRef.current = inRenderZone || isActivePage;
+
   const clearPendingTimer = () => {
     if (pendingTimerRef.current !== 0) {
       window.clearTimeout(pendingTimerRef.current);
@@ -149,6 +331,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     pendingTimerKeyRef.current = '';
     pendingTimerBaseKeyRef.current = '';
     pendingTimerZoomRef.current = 0;
+    pendingTimerDprRef.current = 0;
   };
 
   const clearSpinTimer = () => {
@@ -158,24 +341,65 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     }
   };
 
+  const cancelInFlightMac = (reason: string) => {
+    const cur = inFlightMacRef.current;
+    if (cur) {
+      inFlightMacRef.current = null;
+      cur.handle.cancel(reason);
+    }
+  };
+
   const abortInFlight = (reason: string) => {
     clearPendingTimer();
     clearSpinTimer();
+    cancelInFlightMac(reason);
     const canvas = canvasRef.current;
     if (inFlightRenderKeyRef.current !== '') {
       inFlightRenderKeyRef.current = '';
       inFlightBaseKeyRef.current = '';
       inFlightZoomRef.current = 0;
-      if (canvas) {
+      if (canvas && !useGpuCanvas) {
         cancelCanvasRenderTask(canvas, reason);
       }
     }
     setShowSpin(false);
   };
 
-  const bytesFp = computePdfBytesFingerprint(bytes);
+  // 组件挂载/卸载生命周期置顶（确保 StrictMode remount 时在后续渲染 Effect 之前将 unmountedRef 复位为 false）
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      clearPendingTimer();
+      clearSpinTimer();
+      const macJob = inFlightMacRef.current;
+      if (macJob) {
+        inFlightMacRef.current = null;
+        macJob.handle.cancel('unmount');
+      }
+      const canvas = canvasRef.current;
+      inFlightRenderKeyRef.current = '';
+      inFlightBaseKeyRef.current = '';
+      inFlightZoomRef.current = 0;
+      if (canvas) {
+        if (bitmapRendererCtxCache.has(canvas)) {
+          releaseGpuCanvasBitmap(canvas);
+        } else {
+          cancelCanvasRenderTask(canvas, 'unmount');
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+      }
+      hasGpuBitmapRef.current = false;
+      renderedDocKeyRef.current = '';
+      renderedKeyRef.current = '';
+      renderedBaseKeyRef.current = '';
+      renderedZoomRef.current = 0;
+      renderedDprRef.current = 0;
+    };
+  }, []);
 
-  // 监听进入预渲染区与离开内存保留区（> evictDistance 页），支持 scrollRootRef 延迟挂载
+  // 监听进入预渲染区与离开内存保留区（常驻模式下无需注册 keepObserver，减少一半 Observer 实例）
   useEffect(() => {
     const target = hostRef.current;
     if (!target || typeof IntersectionObserver === 'undefined') {
@@ -201,17 +425,18 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         },
         { root, rootMargin: `${rootMarginPx}px 0px`, threshold: 0.01 },
       );
-
-      keepObserver = new IntersectionObserver(
-        (entries) => {
-          const entry = entries[0];
-          if (entry) setInKeepZone(entry.isIntersecting);
-        },
-        { root, rootMargin: `${keepMarginPx}px 0px`, threshold: 0 },
-      );
-
       renderObserver.observe(target);
-      keepObserver.observe(target);
+
+      if (!isMacResidentMode) {
+        keepObserver = new IntersectionObserver(
+          (entries) => {
+            const entry = entries[0];
+            if (entry) setInKeepZone(entry.isIntersecting);
+          },
+          { root, rootMargin: `${keepMarginPx}px 0px`, threshold: 0 },
+        );
+        keepObserver.observe(target);
+      }
     };
 
     const tryBind = () => {
@@ -232,15 +457,22 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       renderObserver?.disconnect();
       keepObserver?.disconnect();
     };
-  }, [scrollRootRef, rootMarginPx, keepMarginPx, docToken, bytesFp]);
+  }, [
+    scrollRootRef,
+    rootMarginPx,
+    keepMarginPx,
+    isMacResidentMode,
+    docToken,
+    bytesFp,
+  ]);
 
-  // 离开视口超过 evictDistance 页时主动清空 Canvas 释放 GPU 纹理显存
-  // 当 activePageIndex 已传入时，只要 Math.abs(pageIndex - activePageIndex) <= evictDistance（!isFarByActive）绝不执行 evict，
-  // 彻底避免 Keep-Alive Tab 切换时 keepObserver 误报把当前活跃页相邻页清空。
-  const shouldEvict =
-    !inRenderZone &&
-    !isActivePage &&
-    (activePageIndex !== undefined ? isFarByActive : !inKeepZone);
+  // macOS UMA 常驻模式（页数 <= 32）下彻底关闭滚动驱逐（shouldEvict = false），上下高速往返滑动 0ms 瞬现；
+  // 超长文档（> 32 页）或非 Mac 2D 路径保留 evictDistance 窗口驱逐保护显存。
+  const shouldEvict = isMacResidentMode
+    ? false
+    : !inRenderZone &&
+      !isActivePage &&
+      (activePageIndex !== undefined ? isFarByActive : !inKeepZone);
   const shouldRender = (inRenderZone || isActivePage) && !shouldEvict;
 
   useEffect(() => {
@@ -248,8 +480,10 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return;
     const hasActiveOrPixels =
+      hasGpuBitmapRef.current ||
       renderedKeyRef.current !== '' ||
       inFlightRenderKeyRef.current !== '' ||
+      inFlightMacRef.current !== null ||
       canvas.width > 0 ||
       canvas.height > 0;
     if (!hasActiveOrPixels) {
@@ -264,22 +498,367 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         pageIndex,
         activePageIndex: activePageIndex ?? -1,
         evictDistance,
+        gpu: useGpuCanvas,
       });
     }
-    canvas.width = 0;
-    canvas.height = 0;
+    if (useGpuCanvas) {
+      releaseGpuCanvasBitmap(canvas);
+    } else {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+    hasGpuBitmapRef.current = false;
+    renderedDocKeyRef.current = '';
     renderedKeyRef.current = '';
     renderedBaseKeyRef.current = '';
     renderedZoomRef.current = 0;
-  }, [shouldEvict, pageIndex, activePageIndex, evictDistance]);
+    renderedDprRef.current = 0;
+  }, [shouldEvict, pageIndex, activePageIndex, evictDistance, useGpuCanvas]);
 
-  // 进入渲染区时按需高清渲染（彻底避免 isActivePage 翻转导致在途渲染被取消震荡）：
-  // - 同一 renderKey 或缩放差 <1.5% 的已有位图 / 在途渲染直接复用，绝不取消重绘；
-  // - 当前目标页（isActivePage）：0ms 优先插队立即渲染；若原本在 90ms 延迟 timer 等待中，立即取消 timer 并启动渲染；
-  // - 非当前页（快速滚过的掠过页）：延迟 90ms 再渲染，离开渲染区立即取消 timer 与在途任务；
-  // - 仅 zoom 变化 >=1.5% 时走 120ms 防抖（CSS 尺寸已 60fps 跟随）；
-  // - 仅在 shouldRender=false、renderKey 真实变更或组件卸载时才真正调用 cancelCanvasRenderTask。
+  /* ===================== 路径 A：macOS 双路 OffscreenCanvas + 双级 ImageBitmap (IOSurface) 常驻 ===================== */
   useEffect(() => {
+    if (!useGpuCanvas) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const baseKey = `${docKey}|${pageIndex}|${normRotation}`;
+    const isVisible = inRenderZone || isActivePage;
+    const isPriorityFocus =
+      isActivePage || (activePageIndex === undefined && pageIndex === 0);
+
+    // 切换不同文档/订单时，立即擦除旧单残留画面避免短暂串单残影（同文档缩放/升格则保留旧 ImageBitmap 零闪白）
+    if (
+      hasGpuBitmapRef.current &&
+      renderedDocKeyRef.current !== '' &&
+      renderedDocKeyRef.current !== docKey
+    ) {
+      abortInFlight('doc_changed');
+      releaseGpuCanvasBitmap(canvas);
+      hasGpuBitmapRef.current = false;
+      renderedDocKeyRef.current = '';
+      renderedBaseKeyRef.current = '';
+      renderedKeyRef.current = '';
+      renderedZoomRef.current = 0;
+      renderedDprRef.current = 0;
+    }
+
+    // 超长文档（> 32 页）非可见页不执行离屏预铺，离开渲染区即取消未完成请求
+    if (!isMacResidentMode && !isVisible) {
+      if (pendingTimerRef.current !== 0 || inFlightMacRef.current !== null) {
+        abortInFlight(shouldEvict ? 'evict' : 'out_of_render_zone');
+      }
+      return;
+    }
+
+    const highDpr =
+      typeof window !== 'undefined'
+        ? Math.min(window.devicePixelRatio || 1, 2)
+        : 1;
+    const lowDpr = Math.min(MAC_RESIDENT_LOW_DPR, highDpr);
+
+    const hasSamePageBitmap =
+      hasGpuBitmapRef.current && renderedBaseKeyRef.current === baseKey;
+    const isZoomMatched =
+      hasSamePageBitmap &&
+      isZoomWithinTolerance(renderedZoomRef.current, safeZoom);
+    const isHighResSatisfied =
+      isZoomMatched && renderedDprRef.current >= highDpr - 0.01;
+
+    if (isHighResSatisfied) {
+      if (pendingTimerRef.current !== 0) {
+        clearPendingTimer();
+      }
+      const cur = inFlightMacRef.current;
+      if (
+        cur &&
+        !(
+          cur.baseKey === baseKey &&
+          isZoomWithinTolerance(cur.zoom, safeZoom)
+        )
+      ) {
+        cancelInFlightMac('render_key_changed');
+      }
+      clearSpinTimer();
+      setShowSpin(false);
+      return;
+    }
+
+    // 检查在途 Worker 任务：参数匹配则复用或原地提权，绝不无谓取消重启
+    const curInFlight = inFlightMacRef.current;
+    if (curInFlight) {
+      const inFlightMatchesZoom =
+        curInFlight.baseKey === baseKey &&
+        isZoomWithinTolerance(curInFlight.zoom, safeZoom);
+      if (!inFlightMatchesZoom) {
+        cancelInFlightMac('render_key_changed');
+      } else if (curInFlight.dpr >= highDpr - 0.01) {
+        // 已在途渲染高清版：若当前页已滚入可见区，直接提权为 activeHigh 插队加速
+        if (isVisible && curInFlight.priority !== MAC_PRIORITY_ACTIVE_HIGH) {
+          curInFlight.priority = MAC_PRIORITY_ACTIVE_HIGH;
+          curInFlight.handle.promoteToActiveHigh(isPriorityFocus);
+        }
+        if (pendingTimerRef.current !== 0) {
+          clearPendingTimer();
+        }
+        return;
+      } else {
+        // 已在途渲染 residentLow (0.85x) 底图：
+        // - 仍在离屏则继续等它画完（完成后会自动排入 residentUpgrade）；
+        // - 若已滑入可见区则取消未完的低清任务，立即 0ms 改发 activeHigh 直出高清！
+        if (!isVisible) {
+          if (pendingTimerRef.current !== 0) {
+            clearPendingTimer();
+          }
+          return;
+        }
+        cancelInFlightMac('upgraded_to_visible_high');
+      }
+    }
+
+    // 决定本次目标 DPR、优先级与启动延迟
+    let targetDpr: number;
+    let targetPriority: MacRenderPriority;
+    let delayMs: number;
+
+    if (isVisible) {
+      targetDpr = highDpr;
+      targetPriority = MAC_PRIORITY_ACTIVE_HIGH;
+      if (hasSamePageBitmap && !isZoomMatched) {
+        // 滚轮缩放：保持画布上旧 ImageBitmap 随 CSS 尺寸 120fps 硬件缩放不闪白，停稳后无缝替换
+        delayMs = Math.max(0, zoomDebounceMs);
+      } else if (!isMacResidentMode && !isPriorityFocus && !hasSamePageBitmap) {
+        // 仅 > 32 页超长文档掠过空白中间页时保留 90ms 防抖
+        delayMs = SKIM_RENDER_DEBOUNCE_MS;
+      } else {
+        // 可见页（含 <= 32 页常驻模式）：0ms 立即请求 activeHigh，彻底消灭 90ms 延迟
+        delayMs = 0;
+      }
+    } else {
+      // 离屏常驻页（isMacResidentMode === true）
+      if (!hasSamePageBitmap) {
+        // 首次挂载尚无底图：按 40 + pageIndex * 12 ms 错峰派发 residentLow 快速铺满全本底图
+        targetDpr = lowDpr;
+        targetPriority = MAC_PRIORITY_RESIDENT_LOW;
+        delayMs =
+          MAC_RESIDENT_STAGGER_BASE_MS +
+          pageIndex * MAC_RESIDENT_STAGGER_STEP_MS;
+      } else if (isZoomMatched) {
+        // 已有 0.85x 底图：0ms 入池排入 residentUpgrade，由调度池在空闲期静默升格为 2x Retina
+        targetDpr = highDpr;
+        targetPriority = MAC_PRIORITY_RESIDENT_UPGRADE;
+        delayMs = 0;
+      } else {
+        // 已有同页旧缩放倍率 ImageBitmap 保底：缩放停稳后错峰静默升格到新倍率 2x Retina
+        targetDpr = highDpr;
+        targetPriority = MAC_PRIORITY_RESIDENT_UPGRADE;
+        delayMs = Math.max(zoomDebounceMs, 140) + Math.min(pageIndex, 32) * 10;
+      }
+    }
+
+    const timerKey = `${baseKey}|${safeZoom.toFixed(4)}|${targetDpr.toFixed(2)}`;
+    if (pendingTimerRef.current !== 0) {
+      const pendingMatches =
+        pendingTimerBaseKeyRef.current === baseKey &&
+        isZoomWithinTolerance(pendingTimerZoomRef.current, safeZoom) &&
+        Math.abs(pendingTimerDprRef.current - targetDpr) < 0.02;
+      if (pendingMatches && delayMs > 0) {
+        return;
+      }
+      clearPendingTimer();
+    }
+
+    const fallbackTo2d = () => {
+      if (unmountedRef.current) return;
+      clearPendingTimer();
+      clearSpinTimer();
+      setShowSpin(false);
+      cancelInFlightMac('fallback_2d');
+      releaseGpuCanvasBitmap(canvasRef.current);
+      hasGpuBitmapRef.current = false;
+      renderedDocKeyRef.current = '';
+      renderedBaseKeyRef.current = '';
+      renderedKeyRef.current = '';
+      renderedZoomRef.current = 0;
+      renderedDprRef.current = 0;
+      setUse2dFallback(true);
+    };
+
+    const dispatchMacJob = (dprToRun: number, priorityToRun: MacRenderPriority) => {
+      clearPendingTimer();
+      const targetCanvas = canvasRef.current;
+      if (unmountedRef.current || !targetCanvas) return;
+
+      // 二次校验是否已满足
+      if (
+        hasGpuBitmapRef.current &&
+        renderedBaseKeyRef.current === baseKey &&
+        isZoomWithinTolerance(renderedZoomRef.current, safeZoom) &&
+        renderedDprRef.current >= dprToRun - 0.01
+      ) {
+        return;
+      }
+
+      const bitmapCtx = acquireBitmapRendererContext(targetCanvas);
+      if (!bitmapCtx) {
+        fallbackTo2d();
+        return;
+      }
+
+      const handle = requestMacOffscreenRender({
+        bytes,
+        fingerprint: bytesFp,
+        pageNumber: pageIndex + 1,
+        scale: safeZoom,
+        dpr: dprToRun,
+        extraRotation: normRotation,
+        priority: priorityToRun,
+        isFocusTarget: isPriorityFocus,
+      });
+
+      const jobState: InFlightMacState = {
+        handle,
+        docKey,
+        baseKey,
+        zoom: safeZoom,
+        dpr: dprToRun,
+        priority: priorityToRun,
+      };
+      inFlightMacRef.current = jobState;
+
+      clearSpinTimer();
+      // 仅当可见页且画布完全空白（无任何旧图或 0.85x 底图）时才在 180ms 后显示 <Spin>
+      if (
+        priorityToRun === MAC_PRIORITY_ACTIVE_HIGH &&
+        !(hasGpuBitmapRef.current && renderedBaseKeyRef.current === baseKey)
+      ) {
+        spinTimerRef.current = window.setTimeout(() => {
+          spinTimerRef.current = 0;
+          if (!unmountedRef.current && inFlightMacRef.current === jobState) {
+            setShowSpin(true);
+          }
+        }, SPIN_SHOW_DELAY_MS);
+      }
+
+      void handle.promise
+        .then((res) => {
+          const liveCanvas = canvasRef.current;
+          if (
+            unmountedRef.current ||
+            !liveCanvas ||
+            inFlightMacRef.current !== jobState
+          ) {
+            // 组件已卸载或任务已被新请求取代：立即 close() 释放 IOSurface 显存！
+            try {
+              res.bitmap.close();
+            } catch {
+              // 忽略重复 close
+            }
+            return;
+          }
+
+          inFlightMacRef.current = null;
+          clearSpinTimer();
+          setShowSpin(false);
+
+          const ctx = acquireBitmapRendererContext(liveCanvas);
+          if (!ctx) {
+            try {
+              res.bitmap.close();
+            } catch {
+              // 忽略重复 close
+            }
+            fallbackTo2d();
+            return;
+          }
+
+          try {
+            ctx.transferFromImageBitmap(res.bitmap);
+          } catch {
+            try {
+              res.bitmap.close();
+            } catch {
+              // 忽略重复 close
+            }
+            fallbackTo2d();
+            return;
+          }
+
+          hasGpuBitmapRef.current = true;
+          renderedDocKeyRef.current = docKey;
+          renderedBaseKeyRef.current = baseKey;
+          renderedKeyRef.current = `${baseKey}|${safeZoom.toFixed(4)}`;
+          renderedZoomRef.current = safeZoom;
+          renderedDprRef.current = res.dpr;
+
+          onRenderedRef.current?.({
+            width: res.width,
+            height: res.height,
+            originalWidth: res.originalWidth,
+            originalHeight: res.originalHeight,
+            pageIndex,
+          });
+
+          // 若本次完成的是 residentLow (0.85x) 底图，立即无感排入 residentUpgrade 在空闲期静默替换为 2x Retina！
+          if (
+            !unmountedRef.current &&
+            isMacResidentMode &&
+            res.dpr < highDpr - 0.01
+          ) {
+            const nextPriority = isVisibleRef.current
+              ? MAC_PRIORITY_ACTIVE_HIGH
+              : MAC_PRIORITY_RESIDENT_UPGRADE;
+            dispatchMacJob(highDpr, nextPriority);
+          }
+        })
+        .catch((err) => {
+          if (unmountedRef.current) return;
+          if (inFlightMacRef.current === jobState) {
+            inFlightMacRef.current = null;
+            clearSpinTimer();
+            setShowSpin(false);
+          }
+          if (!isCancelError(err)) {
+            // 任何单次 Worker 非取消异常均无缝降级到主线程 2D 渲染路径，绝不白屏
+            fallbackTo2d();
+          }
+        });
+    };
+
+    if (delayMs > 0) {
+      pendingTimerKeyRef.current = timerKey;
+      pendingTimerBaseKeyRef.current = baseKey;
+      pendingTimerZoomRef.current = safeZoom;
+      pendingTimerDprRef.current = targetDpr;
+      pendingTimerRef.current = window.setTimeout(() => {
+        pendingTimerRef.current = 0;
+        pendingTimerKeyRef.current = '';
+        pendingTimerBaseKeyRef.current = '';
+        pendingTimerZoomRef.current = 0;
+        pendingTimerDprRef.current = 0;
+        dispatchMacJob(targetDpr, targetPriority);
+      }, delayMs);
+    } else {
+      dispatchMacJob(targetDpr, targetPriority);
+    }
+  }, [
+    useGpuCanvas,
+    isMacResidentMode,
+    inRenderZone,
+    isActivePage,
+    shouldEvict,
+    activePageIndex === undefined,
+    bytes,
+    bytesFp,
+    docKey,
+    pageIndex,
+    safeZoom,
+    normRotation,
+    zoomDebounceMs,
+  ]);
+
+  /* ===================== 路径 B：非 Mac / Windows / 降级兜底 2D Canvas 路径（100% 保持原行为） ===================== */
+  useEffect(() => {
+    if (useGpuCanvas) return;
     const canvas = canvasRef.current;
     if (!shouldRender) {
       if (pendingTimerRef.current !== 0 || inFlightRenderKeyRef.current !== '') {
@@ -347,9 +926,6 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
         ? 0
         : SKIM_RENDER_DEBOUNCE_MS;
 
-    // 若已在等待同一 renderKey（或缩放差 <1.5%）的定时器：
-    // - 仍需等待（delayMs > 0）则保留原 timer，避免无谓推迟；
-    // - 变为当前页（delayMs === 0）则取消 timer 立即 0ms 优先启动。
     if (pendingTimerRef.current !== 0) {
       const pendingMatches =
         pendingTimerKeyRef.current === renderKey ||
@@ -410,6 +986,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
           inFlightZoomRef.current = 0;
           clearSpinTimer();
           setShowSpin(false);
+          renderedDocKeyRef.current = docKey;
           renderedBaseKeyRef.current = baseKey;
           renderedKeyRef.current = renderKey;
           renderedZoomRef.current = safeZoom;
@@ -447,40 +1024,20 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       startRender();
     }
   }, [
+    useGpuCanvas,
     shouldRender,
     shouldEvict,
     isActivePage,
     activePageIndex === undefined,
     bytes,
     bytesFp,
+    docKey,
     docToken,
     pageIndex,
     safeZoom,
     normRotation,
     zoomDebounceMs,
   ]);
-
-  // 组件销毁时取消在途渲染并释放 Canvas 显存
-  useEffect(() => {
-    unmountedRef.current = false;
-    const canvas = canvasRef.current;
-    return () => {
-      unmountedRef.current = true;
-      clearPendingTimer();
-      clearSpinTimer();
-      inFlightRenderKeyRef.current = '';
-      inFlightBaseKeyRef.current = '';
-      inFlightZoomRef.current = 0;
-      if (canvas) {
-        cancelCanvasRenderTask(canvas, 'unmount');
-        canvas.width = 0;
-        canvas.height = 0;
-      }
-      renderedKeyRef.current = '';
-      renderedBaseKeyRef.current = '';
-      renderedZoomRef.current = 0;
-    };
-  }, []);
 
   return (
     <div
@@ -498,6 +1055,7 @@ const PdfPageCanvasInner: React.FC<PdfPageCanvasProps> = ({
       }}
     >
       <canvas
+        key={useGpuCanvas ? 'gpu-bitmap' : 'cpu-2d'}
         ref={canvasRef}
         width={0}
         height={0}
@@ -533,6 +1091,7 @@ export const PdfPageCanvas = React.memo(PdfPageCanvasInner, (prev, next) => {
     prev.zoom !== next.zoom ||
     prev.widthPt !== next.widthPt ||
     prev.heightPt !== next.heightPt ||
+    prev.totalPages !== next.totalPages ||
     prev.docToken !== next.docToken ||
     prev.extraRotation !== next.extraRotation ||
     prev.scrollRootRef !== next.scrollRootRef ||
@@ -557,16 +1116,24 @@ export const PdfPageCanvas = React.memo(PdfPageCanvasInner, (prev, next) => {
     return false;
   }
 
-  const prevDist = prev.evictDistance ?? DEFAULT_EVICT_DISTANCE;
-  const nextDist = next.evictDistance ?? DEFAULT_EVICT_DISTANCE;
-  const prevFar =
-    prev.activePageIndex !== undefined &&
-    Math.abs(prev.pageIndex - prev.activePageIndex) > prevDist;
-  const nextFar =
-    next.activePageIndex !== undefined &&
-    Math.abs(next.pageIndex - next.activePageIndex) > nextDist;
-  if (prevFar !== nextFar) {
-    return false;
+  // 若已知处于 macOS <= 32 页全本常驻模式（关闭驱逐），跨越 evictDistance 无需重渲染
+  const knownMacResident =
+    prev.totalPages !== undefined &&
+    prev.totalPages > 0 &&
+    prev.totalPages <= MAC_RESIDENT_MAX_PAGES &&
+    canUseMacOffscreenGpu();
+  if (!knownMacResident) {
+    const prevDist = prev.evictDistance ?? DEFAULT_EVICT_DISTANCE;
+    const nextDist = next.evictDistance ?? DEFAULT_EVICT_DISTANCE;
+    const prevFar =
+      prev.activePageIndex !== undefined &&
+      Math.abs(prev.pageIndex - prev.activePageIndex) > prevDist;
+    const nextFar =
+      next.activePageIndex !== undefined &&
+      Math.abs(next.pageIndex - next.activePageIndex) > nextDist;
+    if (prevFar !== nextFar) {
+      return false;
+    }
   }
 
   return shallowEqualStyle(prev.style, next.style);

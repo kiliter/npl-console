@@ -43,17 +43,26 @@ export {
 
 export {
   cancelCanvasRenderTask,
+  canUseMacOffscreenGpu,
   clearPdfDocumentCache,
   computePdfBytesFingerprint,
   extractPageRegionsAsPng,
   extractPageRegionsRawAndPreview,
   isPdfUiBusy,
   loadPdfMeta,
+  MAC_PRIORITY_ACTIVE_HIGH,
+  MAC_PRIORITY_RESIDENT_LOW,
+  MAC_PRIORITY_RESIDENT_UPGRADE,
   readPdfPageCountFast,
   renderPdfPageThumbnail,
   renderPdfPageToCanvas,
+  requestMacOffscreenRender,
   setPdfScrollBusy,
   waitForPdfUiIdle,
+  type MacOffscreenBitmapResult,
+  type MacOffscreenRenderHandle,
+  type MacOffscreenRenderRequest,
+  type MacRenderPriority,
   type RawRegionAuditSlice,
 } from './pdf/cache';
 

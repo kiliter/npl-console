@@ -1,6 +1,6 @@
 [package]
 name = "npl-maintenance"
-version = "2.2.0"
+version = "2.3.0"
 description = "无纸化维护中心桌面端（Tauri v2 + SQLite）"
 authors = ["NPL Maintenance"]
 edition = "2021"

@@ -130,21 +130,13 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
       [page.pageIndex, registerItemEl],
     );
 
-    const cardBg = isActive
-      ? 'var(--accent-soft)'
-      : isHighlighted
-        ? '#fffbeb'
-        : 'var(--bg-panel-solid)';
-    const cardBorder = isActive
-      ? 'var(--accent)'
-      : isHighlighted
-        ? '#f59e0b'
-        : 'var(--line)';
+    const itemClassName = `pdf-thumb-item${isActive ? ' is-active' : ''}${isHighlighted ? ' is-highlighted' : ''}`;
 
     return (
       <button
         ref={bindRef}
         type="button"
+        className={itemClassName}
         onClick={() => onSelect(page.pageIndex)}
         onContextMenu={onContextMenu ? (e) => onContextMenu(page.pageIndex, e) : undefined}
         title={`第 ${page.pageIndex + 1} 页 · ${kindMeta.label}${isHighlighted ? `（${highlightLabel}）` : ''}${isPadded ? '（自动补齐）' : ''}`}
@@ -159,8 +151,6 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
           borderRadius: 7,
           cursor: 'pointer',
           textAlign: 'left',
-          background: cardBg,
-          border: `1.5px solid ${cardBorder}`,
           contain: 'layout style',
         }}
       >
@@ -276,11 +266,9 @@ export const PdfThumbnailItem = React.memo<PdfThumbnailItemProps>(
           }}
         >
           <span
-            className="mono"
+            className="mono pdf-thumb-item-label"
             style={{
               fontSize: 11,
-              fontWeight: isActive || isHighlighted ? 800 : 600,
-              color: isActive ? 'var(--accent)' : isHighlighted ? '#b45309' : 'var(--ink)',
               lineHeight: 1.2,
               whiteSpace: 'nowrap',
             }}

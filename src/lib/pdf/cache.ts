@@ -8,6 +8,34 @@ import type {
 } from './types';
 import { applyWhiteBgRemoval, bytesToDataUrl, canvasToPngBytesAsync, dataUrlToBytes } from './utils';
 import { isPerfLogEnabled, perfLog } from '../perfLogger';
+import {
+  canUseMacOffscreenGpu,
+  clearMacOffscreenDocCache,
+  hasActiveHighMacRenderJobs,
+  MAC_PRIORITY_ACTIVE_HIGH,
+  MAC_PRIORITY_RESIDENT_LOW,
+  MAC_PRIORITY_RESIDENT_UPGRADE,
+  notifyMacOffscreenScrollIdle,
+  requestMacOffscreenRender,
+  setMacPoolActiveHighIdleListener,
+  setMacPoolExternalBusyChecker,
+  type MacOffscreenBitmapResult,
+  type MacOffscreenRenderHandle,
+  type MacOffscreenRenderRequest,
+  type MacRenderPriority,
+} from './macOffscreenPool';
+
+export {
+  canUseMacOffscreenGpu,
+  MAC_PRIORITY_ACTIVE_HIGH,
+  MAC_PRIORITY_RESIDENT_LOW,
+  MAC_PRIORITY_RESIDENT_UPGRADE,
+  requestMacOffscreenRender,
+  type MacOffscreenBitmapResult,
+  type MacOffscreenRenderHandle,
+  type MacOffscreenRenderRequest,
+  type MacRenderPriority,
+};
 
 // 配置 pdfjs-dist Worker（Vite 打包会将其解析为静态资源 URL）
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -49,9 +77,23 @@ function isThumbDispatchBlocked(): boolean {
   return (
     activeCanvasJobs > 0 ||
     pendingCanvasQueue.length > 0 ||
+    hasActiveHighMacRenderJobs() ||
     busyScrollSources.size > 0
   );
 }
+
+setMacPoolExternalBusyChecker(
+  () =>
+    activeCanvasJobs > 0 ||
+    pendingCanvasQueue.length > 0 ||
+    busyScrollSources.size > 0,
+);
+
+setMacPoolActiveHighIdleListener(() => {
+  if (!isThumbDispatchBlocked()) {
+    scheduleThumbPump(THUMB_RESUME_DELAY_MS);
+  }
+});
 
 function clearThumbResumeTimer(): void {
   if (thumbResumeTimer !== null) {
@@ -122,6 +164,9 @@ export function setPdfScrollBusy(sourceId: string, busy: boolean): void {
     if (!isThumbDispatchBlocked()) {
       scheduleThumbPump(THUMB_RESUME_DELAY_MS);
     }
+    if (busyScrollSources.size === 0) {
+      notifyMacOffscreenScrollIdle();
+    }
   }
 }
 
@@ -183,11 +228,17 @@ function pumpCanvasQueue(): void {
       pumpCanvasQueue();
       if (activeCanvasJobs === 0 && pendingCanvasQueue.length === 0) {
         scheduleThumbPump(THUMB_RESUME_DELAY_MS);
+        if (busyScrollSources.size === 0) {
+          notifyMacOffscreenScrollIdle();
+        }
       }
     });
   }
   if (activeCanvasJobs === 0 && pendingCanvasQueue.length === 0) {
     scheduleThumbPump(THUMB_RESUME_DELAY_MS);
+    if (busyScrollSources.size === 0) {
+      notifyMacOffscreenScrollIdle();
+    }
   }
 }
 
@@ -345,6 +396,7 @@ function acquireCachedPdfEntry(bytes: Uint8Array): CachedPdfEntry {
  * 主动清空 PDF 文档代理与缩略图缓存并释放底层 Worker 资源。
  */
 export async function clearPdfDocumentCache(): Promise<void> {
+  clearMacOffscreenDocCache();
   thumbnailCache.clear();
   pendingThumbnailTasks.clear();
   const entries = pdfDocumentCache.splice(0, pdfDocumentCache.length);

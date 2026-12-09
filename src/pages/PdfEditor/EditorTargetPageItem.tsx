@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
 import {
+  canUseMacOffscreenGpu,
   PDF_PAGE_KIND_META,
   type PdfAnalyzedPage,
   type PdfDetectedImage,
@@ -125,9 +126,13 @@ function areEditorTargetPageItemPropsEqual(
   const nextIsActive = next.activePage === pageNum;
   if (prevIsActive !== nextIsActive) return false;
 
-  const prevInKeep = Math.abs(prev.activePage - pageNum) <= EVICT_DISTANCE;
-  const nextInKeep = Math.abs(next.activePage - pageNum) <= EVICT_DISTANCE;
-  if (prevInKeep !== nextInKeep) return false;
+  const knownMacResident =
+    next.totalPages > 0 && next.totalPages <= 32 && canUseMacOffscreenGpu();
+  if (!knownMacResident) {
+    const prevInKeep = Math.abs(prev.activePage - pageNum) <= EVICT_DISTANCE;
+    const nextInKeep = Math.abs(next.activePage - pageNum) <= EVICT_DISTANCE;
+    if (prevInKeep !== nextInKeep) return false;
+  }
 
   return true;
 }
@@ -185,6 +190,16 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
     const expectedH = Math.max(180, Math.round(page.heightPt * zoomScale));
     const isCurrentPage = activePage === page.pageIndex + 1;
     const { showContextMenu } = useContextMenu();
+
+    const bindWrapperRef = useCallback(
+      (el: HTMLDivElement | null) => setWrapperRef(page.pageIndex, el),
+      [page.pageIndex, setWrapperRef],
+    );
+
+    const bindPaperRef = useCallback(
+      (el: HTMLDivElement | null) => setPaperRef(page.pageIndex, el),
+      [page.pageIndex, setPaperRef],
+    );
 
     const openOverlayContextMenu = (e: React.MouseEvent, ov: EditorOverlay) => {
       onSelectTargetNativeImg(null);
@@ -275,7 +290,8 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
 
     return (
       <div
-        ref={(el) => setWrapperRef(page.pageIndex, el)}
+        ref={bindWrapperRef}
+        className={`editor-page-item${isCurrentPage ? ' is-current-page' : ''}`}
         style={{
           display: 'flex',
           flexDirection: 'column',
@@ -286,8 +302,9 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
           contain: 'layout style',
         }}
       >
-        {/* 页面类型标头 */}
+        {/* 页面类型标头（高亮态由外层 .is-current-page DOM class 驱动，滚动跨页零 React 重渲染） */}
         <div
+          className="editor-page-item-hd"
           onContextMenu={openPageBlankContextMenu}
           style={{
             width: expectedW,
@@ -298,8 +315,6 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
             gap: 6,
             padding: '4px 10px',
             borderRadius: 6,
-            background: isCurrentPage ? 'var(--bg-panel-solid)' : '#ffffff',
-            border: `1px solid ${isCurrentPage ? 'var(--accent-border)' : 'var(--line)'}`,
           }}
         >
           <Space size={6}>
@@ -350,7 +365,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
 
         {/* 目标白纸容器 */}
         <div
-          ref={(el) => setPaperRef(page.pageIndex, el)}
+          ref={bindPaperRef}
           className="a4-paper"
           style={{
             width: expectedW,
@@ -371,6 +386,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
             pageIndex={page.pageIndex}
             widthPt={page.widthPt}
             heightPt={page.heightPt}
+            totalPages={totalPages}
             zoom={zoomScale}
             scrollRootRef={scrollRootRef}
             activePageIndex={activePage - 1}
