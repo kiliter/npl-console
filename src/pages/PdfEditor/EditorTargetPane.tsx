@@ -32,6 +32,7 @@ export interface EditorTargetPaneProps {
   workingTargetBytes: Uint8Array | null;
   workingTargetPages: PdfAnalyzedPage[];
   workingTargetToken: number;
+  workingPaddedPageIndices?: number[];
   newPage: number; // 1-based
   zoomPercent: number;
   sharedFitScale: number;
@@ -80,6 +81,7 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
     workingTargetBytes,
     workingTargetPages,
     workingTargetToken,
+    workingPaddedPageIndices,
     newPage,
     zoomPercent,
     sharedFitScale,
@@ -146,9 +148,10 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
       return map;
     }, [assets]);
 
+    const effectivePaddedIndices = workingPaddedPageIndices ?? newDoc?.paddedPageIndices;
     const paddedSet = useMemo(
-      () => new Set<number>(newDoc?.paddedPageIndices ?? []),
-      [newDoc?.paddedPageIndices],
+      () => new Set<number>(effectivePaddedIndices ?? []),
+      [effectivePaddedIndices],
     );
 
     // 按页预分组叠加层与擦除区，防止 .filter() 生成新引用击穿 EditorTargetPageItem 的 React.memo
@@ -186,6 +189,45 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
         else newPaperRefs.current.delete(pageIndex);
       },
       [newPaperRefs],
+    );
+
+    const handleThumbSelectPage = useCallback(
+      (pageIdx: number) => onSelectPage(pageIdx + 1),
+      [onSelectPage],
+    );
+
+    const handleThumbContextMenu = useCallback(
+      (pageIdx: number, e: React.MouseEvent) => {
+        if (!newDoc) return;
+        showContextMenu(e, [
+          { type: 'header', label: `目标新单 · 第 ${pageIdx + 1} 页` },
+          {
+            key: 'jump',
+            label: `跳转到第 ${pageIdx + 1} 页`,
+            onClick: () => onSelectPage(pageIdx + 1),
+          },
+          {
+            key: 'rotate',
+            label: '顺时针旋转此页 90°',
+            icon: <RotateCw size={13} />,
+            onClick: () => onRotatePage(pageIdx),
+          },
+          {
+            key: 'dup',
+            label: '复制此页',
+            icon: <CopyPlus size={13} />,
+            onClick: () => onDuplicatePage(pageIdx),
+          },
+          { type: 'divider' },
+          {
+            key: 'copy-case',
+            label: `复制新单据号 (${newDoc.caseNo})`,
+            icon: <Copy size={13} />,
+            onClick: () => onCopyCaseNo(newDoc.caseNo),
+          },
+        ]);
+      },
+      [newDoc, onCopyCaseNo, onDuplicatePage, onRotatePage, onSelectPage, showContextMenu],
     );
 
     const scale = zoomPercent / 100;
@@ -333,38 +375,10 @@ export const EditorTargetPane: React.FC<EditorTargetPaneProps> = React.memo(
             docToken={workingTargetToken}
             badgeCounts={overlayCounts}
             badgeColor="#059669"
-            paddedPageIndices={newDoc.paddedPageIndices}
-            onSelectPage={(pageIdx) => onSelectPage(pageIdx + 1)}
-            onPageContextMenu={(pageIdx, e) =>
-              showContextMenu(e, [
-                { type: 'header', label: `目标新单 · 第 ${pageIdx + 1} 页` },
-                {
-                  key: 'jump',
-                  label: `跳转到第 ${pageIdx + 1} 页`,
-                  onClick: () => onSelectPage(pageIdx + 1),
-                },
-                {
-                  key: 'rotate',
-                  label: '顺时针旋转此页 90°',
-                  icon: <RotateCw size={13} />,
-                  onClick: () => onRotatePage(pageIdx),
-                },
-                {
-                  key: 'dup',
-                  label: '复制此页',
-                  icon: <CopyPlus size={13} />,
-                  onClick: () => onDuplicatePage(pageIdx),
-                },
-                { type: 'divider' },
-                {
-                  key: 'copy-case',
-                  label: `复制新单据号 (${newDoc.caseNo})`,
-                  icon: <Copy size={13} />,
-                  onClick: () => onCopyCaseNo(newDoc.caseNo),
-                },
-              ])
-            }
-            onScroll={(ratio) => onThumbScroll(ratio)}
+            paddedPageIndices={effectivePaddedIndices}
+            onSelectPage={handleThumbSelectPage}
+            onPageContextMenu={handleThumbContextMenu}
+            onScroll={onThumbScroll}
           />
         )}
 

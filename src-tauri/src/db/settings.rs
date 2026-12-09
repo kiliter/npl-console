@@ -146,6 +146,7 @@ impl Database {
         tx.commit()
             .map_err(|e| format!("提交设置保存事务失败：{e}"))?;
 
+        super::bump_auth_revision();
         self.get_settings()
     }
 
@@ -160,6 +161,7 @@ impl Database {
                 params![index as i64, now_iso()],
             )
             .map_err(|e| format!("切换环境失败：{e}"))?;
+        super::bump_auth_revision();
         self.get_settings()
     }
 
@@ -244,6 +246,7 @@ impl Database {
             )
             .map_err(|e| format!("保存签名密钥失败：{e}"))?;
 
+        super::bump_auth_revision();
         Ok(KeyStatus {
             loaded: true,
             alias: key.alias.clone(),
@@ -257,6 +260,7 @@ impl Database {
             .map_err(|e| format!("删除签名密钥失败：{e}"))?;
         // 标记已处理旧密钥，避免下次重启把未删除的旧 signing-key.json 重新复活。
         let _ = self.set_meta("migrated_key", "1");
+        super::bump_auth_revision();
         Ok(KeyStatus {
             loaded: false,
             alias: String::new(),

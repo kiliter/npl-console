@@ -8,7 +8,12 @@ import React, {
   useState,
 } from 'react';
 import type { ApiLogEntry } from '../types/ipc';
-import { clearApiLogs, extractErrorMessage, listApiLogs } from '../lib/ipc';
+import {
+  clearApiLogs,
+  extractErrorMessage,
+  getApiLogDetail,
+  listApiLogSummaries,
+} from '../lib/ipc';
 
 export interface ToastState {
   id: number;
@@ -19,7 +24,8 @@ export interface ToastState {
 export interface InspectorActionsContextValue {
   setInspectorOpen: (v: boolean) => void;
   toggleInspector: () => void;
-  refreshLogs: () => Promise<void>;
+  refreshLogs: (immediate?: boolean) => Promise<void>;
+  ensureLogDetail: (id: number) => Promise<ApiLogEntry | null>;
   clearLogs: () => Promise<void>;
   seedApiLogs: (logs: ApiLogEntry[]) => void;
 }
@@ -49,6 +55,21 @@ export const InspectorAndToastProvider: React.FC<{ children: React.ReactNode }> 
 
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef<number>(1);
+  const refreshTimerRef = useRef<number | null>(null);
+  const pendingRefreshResolversRef = useRef<Array<() => void>>([]);
+  const lastRefreshAtRef = useRef<number>(0);
+  const refreshInflightRef = useRef<Promise<void> | null>(null);
+  const detailCacheRef = useRef<Map<number, ApiLogEntry>>(new Map());
+  const detailInflightRef = useRef<Map<number, Promise<ApiLogEntry | null>>>(new Map());
+
+  const flushPendingRefreshResolvers = useCallback(() => {
+    const resolvers = pendingRefreshResolversRef.current;
+    if (resolvers.length === 0) return;
+    pendingRefreshResolversRef.current = [];
+    for (const resolve of resolvers) {
+      resolve();
+    }
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -56,8 +77,13 @@ export const InspectorAndToastProvider: React.FC<{ children: React.ReactNode }> 
         window.clearTimeout(toastTimerRef.current);
         toastTimerRef.current = null;
       }
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+      flushPendingRefreshResolvers();
     };
-  }, []);
+  }, [flushPendingRefreshResolvers]);
 
   const showToast = useCallback((msg: string, isError = false) => {
     const id = toastSeqRef.current++;
@@ -83,22 +109,118 @@ export const InspectorAndToastProvider: React.FC<{ children: React.ReactNode }> 
     setInspectorOpen((prev) => !prev);
   }, []);
 
-  const seedApiLogs = useCallback((logs: ApiLogEntry[]) => {
-    setApiLogs(logs);
+  const mergeCachedDetails = useCallback((rows: ApiLogEntry[]): ApiLogEntry[] => {
+    const cache = detailCacheRef.current;
+    if (cache.size === 0) return rows;
+    return rows.map((row) => {
+      if (!row.bodyOmitted) return row;
+      const hit = cache.get(row.id);
+      return hit ?? row;
+    });
   }, []);
 
-  const refreshLogs = useCallback(async () => {
-    try {
-      const logs = await listApiLogs(120);
-      setApiLogs(logs);
-    } catch (err) {
-      showToast(`刷新接口日志失败：${extractErrorMessage(err)}`, true);
+  const seedApiLogs = useCallback(
+    (logs: ApiLogEntry[]) => {
+      for (const item of logs) {
+        if (!item.bodyOmitted) {
+          detailCacheRef.current.set(item.id, item);
+        }
+      }
+      setApiLogs(mergeCachedDetails(logs));
+    },
+    [mergeCachedDetails],
+  );
+
+  const doRefreshNow = useCallback(async () => {
+    if (refreshInflightRef.current) {
+      return refreshInflightRef.current;
     }
-  }, [showToast]);
+    const task = (async () => {
+      try {
+        lastRefreshAtRef.current = Date.now();
+        const logs = await listApiLogSummaries(120);
+        // 清理已不在最新列表中的旧缓存，控制内存恒定有界
+        if (detailCacheRef.current.size > 160) {
+          const keepIds = new Set(logs.map((l) => l.id));
+          for (const id of detailCacheRef.current.keys()) {
+            if (!keepIds.has(id)) {
+              detailCacheRef.current.delete(id);
+            }
+          }
+        }
+        setApiLogs(mergeCachedDetails(logs));
+      } catch (err) {
+        showToast(`刷新接口日志失败：${extractErrorMessage(err)}`, true);
+      } finally {
+        refreshInflightRef.current = null;
+      }
+    })();
+    refreshInflightRef.current = task;
+    return task;
+  }, [mergeCachedDetails, showToast]);
+
+  const refreshLogs = useCallback(
+    async (immediate = false) => {
+      const REFRESH_THROTTLE_MS = 250;
+      const elapsed = Date.now() - lastRefreshAtRef.current;
+      if (immediate || elapsed >= REFRESH_THROTTLE_MS) {
+        if (refreshTimerRef.current !== null) {
+          window.clearTimeout(refreshTimerRef.current);
+          refreshTimerRef.current = null;
+        }
+        try {
+          await doRefreshNow();
+        } finally {
+          flushPendingRefreshResolvers();
+        }
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        pendingRefreshResolversRef.current.push(resolve);
+        if (refreshTimerRef.current === null) {
+          refreshTimerRef.current = window.setTimeout(() => {
+            refreshTimerRef.current = null;
+            void doRefreshNow().finally(flushPendingRefreshResolvers);
+          }, Math.max(16, REFRESH_THROTTLE_MS - elapsed));
+        }
+      });
+    },
+    [doRefreshNow, flushPendingRefreshResolvers],
+  );
+
+  const ensureLogDetail = useCallback(async (id: number): Promise<ApiLogEntry | null> => {
+    const cached = detailCacheRef.current.get(id);
+    if (cached) return cached;
+    const inflight = detailInflightRef.current.get(id);
+    if (inflight) return inflight;
+
+    const task = getApiLogDetail(id)
+      .then((detail) => {
+        detailInflightRef.current.delete(id);
+        if (detail) {
+          detailCacheRef.current.set(id, detail);
+          setApiLogs((prev) => prev.map((item) => (item.id === id ? detail : item)));
+        }
+        return detail;
+      })
+      .catch(() => {
+        detailInflightRef.current.delete(id);
+        return null;
+      });
+    detailInflightRef.current.set(id, task);
+    return task;
+  }, []);
 
   const clearLogs = useCallback(async () => {
     try {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+      flushPendingRefreshResolvers();
       await clearApiLogs();
+      detailCacheRef.current.clear();
+      detailInflightRef.current.clear();
       setApiLogs([]);
       showToast('已清空本地接口监视日志');
     } catch (err) {
@@ -111,10 +233,11 @@ export const InspectorAndToastProvider: React.FC<{ children: React.ReactNode }> 
       setInspectorOpen,
       toggleInspector,
       refreshLogs,
+      ensureLogDetail,
       clearLogs,
       seedApiLogs,
     }),
-    [toggleInspector, refreshLogs, clearLogs, seedApiLogs],
+    [toggleInspector, refreshLogs, ensureLogDetail, clearLogs, seedApiLogs],
   );
 
   const inspectorValue = useMemo<InspectorStoreContextValue>(

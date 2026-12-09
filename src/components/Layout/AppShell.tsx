@@ -128,6 +128,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     certBatchRuns,
     reuploadHistory,
     repairDirty,
+    settingsOpen,
+    cmdPaletteOpen,
     openSettings,
     openCmdPalette,
     switchEnvironment,
@@ -392,8 +394,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
         </div>
       </div>
 
-      <SettingsModal />
-      <CmdPaletteModal />
+      {settingsOpen && <SettingsModal />}
+      {cmdPaletteOpen && <CmdPaletteModal />}
       <ToastBanner />
     </>
   );

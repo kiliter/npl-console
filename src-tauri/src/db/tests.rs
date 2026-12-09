@@ -504,3 +504,44 @@ fn migrates_legacy_files_with_windows_utf8_bom() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn api_log_summaries_omit_large_bodies_and_detail_fetches_by_id() {
+    let dir = unique_temp_dir("api_log_summary_detail");
+    let db = Database::open_at(dir.join("npl-maintenance.db")).unwrap();
+
+    let large_req = "R".repeat(32_000);
+    let large_resp = "S".repeat(48_000);
+    let inserted = db
+        .insert_api_log(&NewApiLog {
+            env_name: "生产".into(),
+            label: "OBS 文件读取".into(),
+            method: "POST".into(),
+            url: "https://prod.test/test/un_look".into(),
+            content_type: "application/x-www-form-urlencoded".into(),
+            request_body: large_req.clone(),
+            status: Some(200),
+            state: "成功".into(),
+            duration_ms: 65,
+            response_body: large_resp.clone(),
+        })
+        .unwrap();
+
+    let summaries = db.list_api_log_summaries(10).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].id, inserted.id);
+    assert!(summaries[0].body_omitted);
+    assert!(summaries[0].request_body.is_empty());
+    assert!(summaries[0].response_body.is_empty());
+
+    let detail = db
+        .get_api_log_detail(inserted.id)
+        .unwrap()
+        .expect("detail exists");
+    assert!(!detail.body_omitted);
+    assert_eq!(detail.request_body, large_req);
+    assert_eq!(detail.response_body, large_resp);
+    assert!(db.get_api_log_detail(inserted.id + 9999).unwrap().is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -2,11 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Empty, Spin } from 'antd';
 import { Copy, Download, Eye, RefreshCw } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
-import { useAppStore } from '../../store/appStore';
+import { useAppConfig } from '../../store/appStore';
 import {
-  base64ToUtf8String,
   downloadFullBiz,
-  downloadObsFile,
+  downloadObsFileBytes,
+  escapeHtml,
   extractErrorMessage,
   formatJsonHtml,
   highlightTextHtml,
@@ -30,6 +30,20 @@ import { MessageToolbar, type FocusFrame, type MessageViewMode } from './Message
 
 const AUTO_COLLAPSE_THRESHOLD = 300;
 const MAX_TREE_DEPTH = 64;
+const VIRTUAL_TREE_THRESHOLD = 180;
+const ESTIMATED_TREE_ROW_HEIGHT = 28;
+const TREE_OVERSCAN_ROWS = 24;
+const VIRTUAL_TEXT_LINE_THRESHOLD = 400;
+const TEXT_LINE_HEIGHT_PX = 19;
+const TEXT_OVERSCAN_LINES = 40;
+const MAX_TEXT_HIGHLIGHT_CHARS = 256_000;
+
+function countCaseInsensitiveOccurrences(haystack: string, needle: string): number {
+  if (!haystack || !needle) return 0;
+  const re = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
+  const matches = haystack.match(re);
+  return matches ? matches.length : 0;
+}
 
 function exceedsNodeThreshold(root: MessageNode, limit: number): boolean {
   let count = 0;
@@ -57,7 +71,7 @@ interface FlatTreeRow {
 }
 
 export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
-  const { settings, refreshLogs, showToast } = useAppStore();
+  const { settings, refreshLogs, showToast } = useAppConfig();
   const { showContextMenu } = useContextMenu();
 
   const caseNo = String(work.caseNo ?? '').trim();
@@ -87,6 +101,15 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
   const [debouncedValueSearch, setDebouncedValueSearch] = useState('');
   const [onlyMatchedPaths, setOnlyMatchedPaths] = useState(true);
 
+  const [treeScrollTop, setTreeScrollTop] = useState(0);
+  const [treeViewportHeight, setTreeViewportHeight] = useState(560);
+  const [textScrollTop, setTextScrollTop] = useState(0);
+  const [textViewportHeight, setTextViewportHeight] = useState(560);
+
+  const treeContainerRef = useRef<HTMLDivElement | null>(null);
+  const textContainerRef = useRef<HTMLPreElement | null>(null);
+  const treeScrollRafRef = useRef<number | null>(null);
+  const textScrollRafRef = useRef<number | null>(null);
   const contentMapRef = useRef<Record<string, string>>(contentMap);
   contentMapRef.current = contentMap;
   const listSeqRef = useRef(0);
@@ -99,6 +122,12 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
       mountedRef.current = false;
       listSeqRef.current += 1;
       contentSeqRef.current += 1;
+      if (treeScrollRafRef.current !== null) {
+        cancelAnimationFrame(treeScrollRafRef.current);
+      }
+      if (textScrollRafRef.current !== null) {
+        cancelAnimationFrame(textScrollRafRef.current);
+      }
     };
   }, []);
 
@@ -124,12 +153,36 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
       if (!recCase || !cmdCode) return;
       const prefix = `${recCase}_${cmdCode}`;
       list.push(
-        { id: `orig-${idx}-${prefix}`, name: `${cmdCode} · 原始报文`, fileName: `${prefix}.txt`, tag: '原始', kind: 'obs' },
-        { id: `opr-${idx}-${prefix}`, name: `${cmdCode} · 受理内容`, fileName: `${prefix}_oprInfo.txt`, tag: '受理', kind: 'obs' },
-        { id: `h5-${idx}-${prefix}`, name: `${cmdCode} · H5 报文`, fileName: `${prefix}_h5.txt`, tag: 'H5', kind: 'obs' },
+        {
+          id: `orig-${idx}-${prefix}`,
+          name: `${cmdCode} · 原始报文`,
+          fileName: `${prefix}.txt`,
+          tag: '原始',
+          kind: 'obs',
+        },
+        {
+          id: `opr-${idx}-${prefix}`,
+          name: `${cmdCode} · 受理内容`,
+          fileName: `${prefix}_oprInfo.txt`,
+          tag: '受理',
+          kind: 'obs',
+        },
+        {
+          id: `h5-${idx}-${prefix}`,
+          name: `${cmdCode} · H5 报文`,
+          fileName: `${prefix}_h5.txt`,
+          tag: 'H5',
+          kind: 'obs',
+        },
       );
     });
-    list.push({ id: 'full', name: '全量报文', fileName: `${caseNo}_全量报文.json`, tag: 'downloadBiz', kind: 'full' });
+    list.push({
+      id: 'full',
+      name: '全量报文',
+      fileName: `${caseNo}_全量报文.json`,
+      tag: 'downloadBiz',
+      kind: 'full',
+    });
     return list;
   }, [bizRecords, caseNo]);
 
@@ -193,13 +246,13 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
           rawText = await downloadFullBiz(caseNo);
         } else {
           const bucketName = resolveWorkObsBucket(work, settings);
-          const res = await downloadObsFile({
+          const res = await downloadObsFileBytes({
             bucketName,
             objectName: item.fileName,
             ext8,
             expectedKind: 'text',
           });
-          rawText = base64ToUtf8String(res.bytesBase64);
+          rawText = new TextDecoder('utf-8').decode(res.bytes);
         }
         if (!mountedRef.current) return;
         void refreshLogs();
@@ -231,6 +284,10 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     setOpenedPaths(new Set());
     setKeySearch('');
     setValueSearch('');
+    setTreeScrollTop(0);
+    setTextScrollTop(0);
+    if (treeContainerRef.current) treeContainerRef.current.scrollTop = 0;
+    if (textContainerRef.current) textContainerRef.current.scrollTop = 0;
   }, [activeItem?.id, currentRaw]);
 
   const currentFrame = focusStack[focusStack.length - 1] ?? {
@@ -243,7 +300,19 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     () => parseMessage(currentFrame.value, parseMode),
     [currentFrame.value, parseMode],
   );
-  const formattedText = useMemo(() => formatDocumentText(doc), [doc]);
+
+  const effectiveViewMode: MessageViewMode = doc.structured
+    ? viewMode
+    : viewMode === 'tree'
+      ? 'raw'
+      : viewMode;
+
+  // 仅当真正切换到格式化文本视图时才计算整份大报文 JSON/XML 美化缩进，默认结构树视图 0 序列化开销
+  const formattedText = useMemo(
+    () => (effectiveViewMode === 'formatted' ? formatDocumentText(doc) : ''),
+    [doc, effectiveViewMode],
+  );
+
   const searchResult = useMemo(
     () => searchMessageTree(doc.root, debouncedKeySearch, debouncedValueSearch),
     [doc.root, debouncedKeySearch, debouncedValueSearch],
@@ -259,6 +328,49 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     }
   }, [doc]);
 
+  useEffect(() => {
+    const el = treeContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateH = () => {
+      if (el.clientHeight > 0) setTreeViewportHeight(el.clientHeight);
+    };
+    updateH();
+    const ro = new ResizeObserver(updateH);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [effectiveViewMode, doc.structured]);
+
+  useEffect(() => {
+    if (effectiveViewMode === 'tree' && doc.structured) return;
+    const el = textContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateH = () => {
+      if (el.clientHeight > 0) setTextViewportHeight(el.clientHeight);
+    };
+    updateH();
+    const ro = new ResizeObserver(updateH);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [effectiveViewMode, doc.structured]);
+
+  const handleTreeScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const nextTop = e.currentTarget.scrollTop;
+    if (treeScrollRafRef.current !== null) return;
+    treeScrollRafRef.current = requestAnimationFrame(() => {
+      treeScrollRafRef.current = null;
+      setTreeScrollTop(nextTop);
+    });
+  }, []);
+
+  const handleTextScroll = useCallback((e: React.UIEvent<HTMLPreElement>) => {
+    const nextTop = e.currentTarget.scrollTop;
+    if (textScrollRafRef.current !== null) return;
+    textScrollRafRef.current = requestAnimationFrame(() => {
+      textScrollRafRef.current = null;
+      setTextScrollTop(nextTop);
+    });
+  }, []);
+
   const handleFocusNode = useCallback((node: MessageNode) => {
     setFocusStack((prev) => [...prev, { name: node.name, path: node.path, value: node.focusValue }]);
     setParseMode('auto');
@@ -268,6 +380,8 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     setOpenedPaths(new Set());
     setKeySearch('');
     setValueSearch('');
+    setTreeScrollTop(0);
+    if (treeContainerRef.current) treeContainerRef.current.scrollTop = 0;
   }, []);
 
   const handleJumpToFrame = useCallback((index: number) => {
@@ -278,6 +392,8 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     setOpenedPaths(new Set());
     setKeySearch('');
     setValueSearch('');
+    setTreeScrollTop(0);
+    if (treeContainerRef.current) treeContainerRef.current.scrollTop = 0;
   }, []);
 
   const handleToggleBranch = useCallback(
@@ -305,13 +421,14 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     setCollapseAll((v) => !v);
     setCollapsedPaths(new Set());
     setOpenedPaths(new Set());
+    setTreeScrollTop(0);
+    if (treeContainerRef.current) treeContainerRef.current.scrollTop = 0;
   }, []);
 
   const flatRows = useMemo<FlatTreeRow[]>(() => {
     if (!doc.structured) return [];
     const rows: FlatTreeRow[] = [];
     const { hasQuery, matchedPaths, ancestorPaths } = searchResult;
-    // 改用显式迭代栈 + 深度上限，避免深层报文递归栈溢出
     const stack: Array<{ node: MessageNode; depth: number }> = [];
     const rootChildren = doc.root.getChildren();
     for (let i = rootChildren.length - 1; i >= 0; i -= 1) {
@@ -337,26 +454,115 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     return rows;
   }, [doc, searchResult, onlyMatchedPaths, collapseAll, collapsedPaths, openedPaths]);
 
-  const effectiveViewMode: MessageViewMode = doc.structured
-    ? viewMode
-    : viewMode === 'tree'
-      ? 'raw'
-      : viewMode;
+  const virtualTreeWindow = useMemo(() => {
+    if (flatRows.length <= VIRTUAL_TREE_THRESHOLD) {
+      return {
+        visibleRows: flatRows,
+        paddingTop: 0,
+        paddingBottom: 0,
+      };
+    }
+    const rawStart = Math.floor(treeScrollTop / ESTIMATED_TREE_ROW_HEIGHT) - TREE_OVERSCAN_ROWS;
+    const startIdx = Math.max(0, rawStart);
+    const visibleCount =
+      Math.ceil(Math.max(320, treeViewportHeight) / ESTIMATED_TREE_ROW_HEIGHT) +
+      TREE_OVERSCAN_ROWS * 2;
+    const endIdx = Math.min(flatRows.length, startIdx + visibleCount);
+    return {
+      visibleRows: flatRows.slice(startIdx, endIdx),
+      paddingTop: startIdx * ESTIMATED_TREE_ROW_HEIGHT,
+      paddingBottom: Math.max(0, (flatRows.length - endIdx) * ESTIMATED_TREE_ROW_HEIGHT),
+    };
+  }, [flatRows, treeScrollTop, treeViewportHeight]);
+
+  // 结构树视图下彻底短路全文 HTML 转义与正则高亮；在格式化/原始文本视图下对超长多行报文按行高切片流式虚拟化
+  const activeRawText = useMemo(() => {
+    if (effectiveViewMode === 'tree' && doc.structured) return '';
+    return effectiveViewMode === 'formatted' ? formattedText : doc.source;
+  }, [effectiveViewMode, doc.structured, formattedText, doc.source]);
+
+  const textLines = useMemo<string[] | null>(() => {
+    if (!activeRawText) return null;
+    const lines = activeRawText.split('\n');
+    return lines.length > VIRTUAL_TEXT_LINE_THRESHOLD ? lines : null;
+  }, [activeRawText]);
+
+  const totalTextMatchCount = useMemo(() => {
+    if (!activeRawText || activeRawText.length > MAX_TEXT_HIGHLIGHT_CHARS) return 0;
+    const q = debouncedValueSearch.trim();
+    return q ? countCaseInsensitiveOccurrences(activeRawText, q) : 0;
+  }, [activeRawText, debouncedValueSearch]);
 
   const textViewContent = useMemo(() => {
-    const rawText = effectiveViewMode === 'formatted' ? formattedText : doc.source;
-    if (!rawText) return { html: '', matchCount: 0 };
+    if (!activeRawText) {
+      return { html: '', matchCount: 0, isVirtualized: false, paddingTop: 0, paddingBottom: 0 };
+    }
     const q = debouncedValueSearch.trim();
+    const canHighlight = activeRawText.length <= MAX_TEXT_HIGHLIGHT_CHARS;
+
+    if (textLines) {
+      const rawStart = Math.floor(textScrollTop / TEXT_LINE_HEIGHT_PX) - TEXT_OVERSCAN_LINES;
+      const startLine = Math.max(0, rawStart);
+      const visibleCount =
+        Math.ceil(Math.max(320, textViewportHeight) / TEXT_LINE_HEIGHT_PX) +
+        TEXT_OVERSCAN_LINES * 2;
+      const endLine = Math.min(textLines.length, startLine + visibleCount);
+      const sliceText = textLines.slice(startLine, endLine).join('\n');
+      const sliceHtml =
+        q && canHighlight ? highlightTextHtml(sliceText, q) : escapeHtml(sliceText);
+      return {
+        html: sliceHtml,
+        matchCount: totalTextMatchCount,
+        isVirtualized: true,
+        paddingTop: startLine * TEXT_LINE_HEIGHT_PX,
+        paddingBottom: Math.max(0, (textLines.length - endLine) * TEXT_LINE_HEIGHT_PX),
+      };
+    }
+
+    if (!canHighlight) {
+      return {
+        html: escapeHtml(activeRawText),
+        matchCount: 0,
+        isVirtualized: false,
+        paddingTop: 0,
+        paddingBottom: 0,
+      };
+    }
     if (q) {
-      const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi');
-      const matches = rawText.match(re);
-      return { html: highlightTextHtml(rawText, q), matchCount: matches ? matches.length : 0 };
+      return {
+        html: highlightTextHtml(activeRawText, q),
+        matchCount: totalTextMatchCount,
+        isVirtualized: false,
+        paddingTop: 0,
+        paddingBottom: 0,
+      };
     }
     if (effectiveViewMode === 'formatted' && doc.format === 'json') {
-      return { html: formatJsonHtml(rawText), matchCount: 0 };
+      return {
+        html: formatJsonHtml(activeRawText),
+        matchCount: 0,
+        isVirtualized: false,
+        paddingTop: 0,
+        paddingBottom: 0,
+      };
     }
-    return { html: highlightTextHtml(rawText, ''), matchCount: 0 };
-  }, [effectiveViewMode, formattedText, doc.source, doc.format, debouncedValueSearch]);
+    return {
+      html: escapeHtml(activeRawText),
+      matchCount: 0,
+      isVirtualized: false,
+      paddingTop: 0,
+      paddingBottom: 0,
+    };
+  }, [
+    activeRawText,
+    debouncedValueSearch,
+    textLines,
+    textScrollTop,
+    textViewportHeight,
+    totalTextMatchCount,
+    effectiveViewMode,
+    doc.format,
+  ]);
 
   const copyText = useCallback(
     (text: string, label: string) => {
@@ -368,29 +574,29 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
     [showToast],
   );
 
+  const resolveCurrentExportText = useCallback((): string => {
+    if (effectiveViewMode === 'raw') return doc.source;
+    return formattedText || formatDocumentText(doc);
+  }, [doc, effectiveViewMode, formattedText]);
+
   const handleCopyCurrent = useCallback(() => {
-    copyText(
-      effectiveViewMode === 'raw' ? doc.source : formattedText,
-      `当前层「${currentFrame.name}」`,
-    );
-  }, [copyText, currentFrame.name, doc.source, effectiveViewMode, formattedText]);
+    copyText(resolveCurrentExportText(), `当前层「${currentFrame.name}」`);
+  }, [copyText, currentFrame.name, resolveCurrentExportText]);
 
   const handleSaveCurrent = useCallback(() => {
-    const out = effectiveViewMode === 'raw' ? doc.source : formattedText;
+    const out = resolveCurrentExportText();
     if (!out || !activeItem) return;
     const suffix = focusStack.length > 1 ? `_${currentFrame.name}` : '';
     const safeName = sanitizeFileName(
       `${activeItem.fileName.replace(/\.[^.]+$/, '')}${suffix}.txt`,
       'message.txt',
     );
-    void saveBytesWithDialog(
-      safeName,
-      stringToBase64Utf8(out),
-      'text/plain;charset=utf-8',
-    )
-      .then((saved) => { if (saved) showToast(`已保存报文：${saved}`); })
+    void saveBytesWithDialog(safeName, stringToBase64Utf8(out), 'text/plain;charset=utf-8')
+      .then((saved) => {
+        if (saved) showToast(`已保存报文：${saved}`);
+      })
       .catch((err) => showToast(`保存报文失败：${extractErrorMessage(err)}`, true));
-  }, [activeItem, currentFrame.name, doc.source, effectiveViewMode, focusStack.length, formattedText, showToast]);
+  }, [activeItem, currentFrame.name, focusStack.length, resolveCurrentExportText, showToast]);
 
   const handleReloadCurrent = useCallback(() => {
     if (activeItem) void loadMessageContent(activeItem, true);
@@ -413,12 +619,10 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
         return;
       }
       const safeName = sanitizeFileName(item.fileName, 'message.txt');
-      void saveBytesWithDialog(
-        safeName,
-        stringToBase64Utf8(cached),
-        'text/plain;charset=utf-8',
-      )
-        .then((saved) => { if (saved) showToast(`已保存报文：${saved}`); })
+      void saveBytesWithDialog(safeName, stringToBase64Utf8(cached), 'text/plain;charset=utf-8')
+        .then((saved) => {
+          if (saved) showToast(`已保存报文：${saved}`);
+        })
         .catch((err) => showToast(`保存报文失败：${extractErrorMessage(err)}`, true));
     },
     [showToast],
@@ -469,7 +673,16 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
         />
 
         {loadingId === activeItem?.id ? (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, color: 'var(--muted)' }}>
+          <div
+            style={{
+              flex: 1,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
+              color: 'var(--muted)',
+            }}
+          >
             <Spin size="small" />
             <span>正在加载并递归解析报文…</span>
           </div>
@@ -485,7 +698,7 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
             <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="当前报文内容为空" />
           </div>
         ) : effectiveViewMode === 'tree' && doc.structured ? (
-          <div className="msg-tree">
+          <div ref={treeContainerRef} className="msg-tree" onScroll={handleTreeScroll}>
             {flatRows.length === 0 ? (
               <div style={{ padding: 36, textAlign: 'center' }}>
                 <Empty
@@ -498,28 +711,46 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
                 />
               </div>
             ) : (
-              flatRows.map(({ node, depth, expanded, isMatched }) => (
-                <MessageTreeRow
-                  key={node.path || node.name}
-                  node={node}
-                  depth={depth}
-                  expanded={expanded}
-                  isMatched={isMatched}
-                  hasQuery={searchResult.hasQuery}
-                  keySearch={debouncedKeySearch}
-                  valueSearch={debouncedValueSearch}
-                  onToggleBranch={handleToggleBranch}
-                  onCopy={copyText}
-                  onFocus={handleFocusNode}
-                  onFilterByKey={setKeySearch}
-                  onFilterByValue={setValueSearch}
-                />
-              ))
+              <div
+                style={{
+                  paddingTop: virtualTreeWindow.paddingTop,
+                  paddingBottom: virtualTreeWindow.paddingBottom,
+                }}
+              >
+                {virtualTreeWindow.visibleRows.map(({ node, depth, expanded, isMatched }) => (
+                  <MessageTreeRow
+                    key={node.path || node.name}
+                    node={node}
+                    depth={depth}
+                    expanded={expanded}
+                    isMatched={isMatched}
+                    hasQuery={searchResult.hasQuery}
+                    keySearch={debouncedKeySearch}
+                    valueSearch={debouncedValueSearch}
+                    onToggleBranch={handleToggleBranch}
+                    onCopy={copyText}
+                    onFocus={handleFocusNode}
+                    onFilterByKey={setKeySearch}
+                    onFilterByValue={setValueSearch}
+                  />
+                ))}
+              </div>
             )}
           </div>
         ) : (
           <pre
+            ref={textContainerRef}
             className="msg-code"
+            onScroll={textViewContent.isVirtualized ? handleTextScroll : undefined}
+            style={
+              textViewContent.isVirtualized
+                ? {
+                    lineHeight: `${TEXT_LINE_HEIGHT_PX}px`,
+                    whiteSpace: 'pre',
+                    overflowX: 'auto',
+                  }
+                : undefined
+            }
             onContextMenu={(e) => {
               const sel = window.getSelection()?.toString().trim() ?? '';
               showContextMenu(e, [
@@ -581,8 +812,19 @@ export const WorkMessagePanel: React.FC<{ work: JsonRecord }> = ({ work }) => {
                 },
               ]);
             }}
-            dangerouslySetInnerHTML={{ __html: textViewContent.html }}
-          />
+          >
+            {textViewContent.isVirtualized ? (
+              <div
+                style={{
+                  paddingTop: textViewContent.paddingTop,
+                  paddingBottom: textViewContent.paddingBottom,
+                }}
+                dangerouslySetInnerHTML={{ __html: textViewContent.html }}
+              />
+            ) : (
+              <span dangerouslySetInnerHTML={{ __html: textViewContent.html }} />
+            )}
+          </pre>
         )}
       </div>
     </div>

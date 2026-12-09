@@ -12,7 +12,8 @@ export function buildAntdTheme(themeId: ThemeId): ThemeConfig {
           border: 'rgba(15, 36, 40, 0.11)',
           tableHeaderBg: '#f2f8f8',
           tableRowHover: '#eefaf9',
-          tableSelected: 'rgba(13, 148, 136, 0.09)',
+          tableSelected: '#e9f5f4',
+          tableSelectedHover: '#dff0ef',
         }
       : themeId === 'swiss-archival'
         ? {
@@ -23,7 +24,8 @@ export function buildAntdTheme(themeId: ThemeId): ThemeConfig {
             border: 'rgba(23, 28, 38, 0.12)',
             tableHeaderBg: '#f5f3ed',
             tableRowHover: '#f7f5ef',
-            tableSelected: 'rgba(30, 64, 175, 0.08)',
+            tableSelected: '#ebedf4',
+            tableSelectedHover: '#e2e6f0',
           }
         : {
             primary: '#2563eb',
@@ -33,7 +35,8 @@ export function buildAntdTheme(themeId: ThemeId): ThemeConfig {
             border: 'rgba(15, 23, 42, 0.1)',
             tableHeaderBg: '#f4f7fc',
             tableRowHover: '#f2f7ff',
-            tableSelected: 'rgba(37, 99, 235, 0.08)',
+            tableSelected: '#eef3fd',
+            tableSelectedHover: '#e4ecfc',
           };
 
   return {
@@ -44,7 +47,7 @@ export function buildAntdTheme(themeId: ThemeId): ThemeConfig {
       colorWarning: '#d97706',
       colorError: '#dc2626',
       colorBgLayout: palette.bgLayout,
-      colorBgContainer: '#ffffff',
+      colorBgContainer: palette.bgElevated,
       colorBgElevated: palette.bgElevated,
       colorBorderSecondary: palette.border,
       borderRadius: 10,
@@ -62,7 +65,7 @@ export function buildAntdTheme(themeId: ThemeId): ThemeConfig {
         headerColor: '#475569',
         rowHoverBg: palette.tableRowHover,
         rowSelectedBg: palette.tableSelected,
-        rowSelectedHoverBg: palette.tableSelected,
+        rowSelectedHoverBg: palette.tableSelectedHover,
         borderColor: palette.border,
         cellPaddingBlockSM: 8,
         cellPaddingInlineSM: 12,

@@ -12,20 +12,28 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
-import { useAppStore } from '../../store/appStore';
+import { useAppConfig } from '../../store/appStore';
 import {
-  base64ToUint8Array, downloadObsFile, extractErrorMessage,
-  formatByteSize, resolveWorkObsBucket, saveBytesWithDialog,
+  downloadObsFileBytes,
+  extractErrorMessage,
+  resolveWorkObsBucket,
+  saveBytesWithDialog,
+  uint8ArrayToBase64,
 } from '../../lib/ipc';
 import { copyTextToClipboard, sanitizeFileName } from '../../lib/platform';
 import {
-  analyzePdfDocument, extractRegionAsPng, type CropRectNormalized, type PdfAnalyzedPage, type PdfDetectedImage,
+  analyzePdfDocument,
+  type CropRectNormalized,
+  type PdfAnalyzedPage,
+  type PdfDetectedImage,
 } from '../../lib/pdfEngine';
 import {
   computeFitPageScale,
+  computeWheelZoomNext,
   PdfImageInspectModal,
   PdfThumbnailRail,
   useContainerSize,
+  usePdfRegionInspector,
   type PdfThumbnailRailHandle,
 } from '../../components/Pdf';
 import type { JsonRecord } from '../../types/ipc';
@@ -37,6 +45,7 @@ import { useWorkPdfSyncScroll } from './useWorkPdfSyncScroll';
 
 interface WorkPdfPanelProps {
   work: JsonRecord;
+  isActiveTab?: boolean;
   uploadModalOpen: boolean;
   onCloseUploadModal: () => void;
   onOpenUploadModal: () => void;
@@ -46,16 +55,16 @@ const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(ma
 
 export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
   work,
+  isActiveTab = true,
   uploadModalOpen,
   onCloseUploadModal,
   onOpenUploadModal,
 }) => {
-  const { settings, currentEnv, envLevel, refreshLogs, showToast } = useAppStore();
+  const { settings, currentEnv, envLevel, refreshLogs, showToast } = useAppConfig();
   const { showContextMenu } = useContextMenu();
   const caseNo = String(work.caseNo ?? '').trim();
   const ext8 = String(work.ext8 ?? '0').trim() || '0';
 
-  const [pdfBase64, setPdfBase64] = useState<string | null>(null);
   const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
   const [pdfSize, setPdfSize] = useState(0);
   const [docToken, setDocToken] = useState(0);
@@ -66,13 +75,14 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
   const [thumbRailOpen, setThumbRailOpen] = useState(true);
   const [activePage, setActivePage] = useState(1);
   const [zoom, setZoom] = useState(100);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
 
   const [manualCropMode, setManualCropMode] = useState(false);
   const [selectedDetected, setSelectedDetected] = useState<{
     pageIndex: number;
     image: PdfDetectedImage;
   } | null>(null);
-  const [hoveredImageId, setHoveredImageId] = useState<string | null>(null);
   const [manualCrop, setManualCrop] = useState<{
     pageIndex: number;
     rect: CropRectNormalized;
@@ -80,28 +90,22 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
   const [cropDraft, setCropDraft] = useState<CropDraftState | null>(null);
   const [cropModalOpen, setCropModalOpen] = useState(false);
   const [modalSelection, setModalSelection] = useState<SelectedSourceItem | null>(null);
-  const [inspectState, setInspectState] = useState<{
-    open: boolean;
-    loading: boolean;
-    error: string | null;
-    title: string;
-    subtitle: string;
-    dataUrl?: string;
-    bytes?: Uint8Array;
-    pixelWidth?: number;
-    pixelHeight?: number;
-    pageIndex?: number;
-    rect?: CropRectNormalized;
-    downloadFileName?: string;
-  }>({ open: false, loading: false, error: null, title: '', subtitle: '' });
+
+  const { inspectState, inspectRegion, copyRegionBase64, closeInspect } =
+    usePdfRegionInspector(showToast);
 
   const wellRef = useRef<HTMLDivElement | null>(null);
   const thumbRailRef = useRef<PdfThumbnailRailHandle | null>(null);
   const pageWrapperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const paperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const cropDraftRef = useRef<CropDraftState | null>(null);
+  const cropMoveRafRef = useRef<number | null>(null);
+  const pendingCropPointerRef = useRef<{
+    pageIndex: number;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
   const loadSeqRef = useRef(0);
-  const inspectSeqRef = useRef(0);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -109,12 +113,32 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
     return () => {
       mountedRef.current = false;
       loadSeqRef.current += 1;
-      inspectSeqRef.current += 1;
+      if (cropMoveRafRef.current !== null) {
+        cancelAnimationFrame(cropMoveRafRef.current);
+      }
     };
   }, []);
 
+  // 支持 Ctrl / ⌘ + 滚轮缩放
+  useEffect(() => {
+    const well = wellRef.current;
+    if (!well) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      setZoom((prev) => computeWheelZoomNext(prev, e.deltaY, 50, 200));
+    };
+    well.addEventListener('wheel', onWheel, { passive: false });
+    return () => well.removeEventListener('wheel', onWheel);
+  }, []);
+
   // Fit-Page 整页适配：扣除左右余量 52px 以及单页标头(~36px)+上下 padding(~50px)=86px，默认 100% 完整展示整页
-  const wellSize = useContainerSize(wellRef, 52, 86, `${docToken}-${thumbRailOpen}`);
+  const wellSize = useContainerSize(
+    wellRef,
+    52,
+    86,
+    `${docToken}-${thumbRailOpen}-${isActiveTab}`,
+  );
   const maxPageSizePt = useMemo(
     () =>
       analyzedPages.reduce(
@@ -180,28 +204,46 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
     setSelectedDetected(null);
     setManualCrop(null);
     cropDraftRef.current = null;
+    pendingCropPointerRef.current = null;
+    if (cropMoveRafRef.current !== null) {
+      cancelAnimationFrame(cropMoveRafRef.current);
+      cropMoveRafRef.current = null;
+    }
     setCropDraft(null);
   }, []);
 
-  const registerWrapper = useCallback((idx: number, el: HTMLDivElement | null) => {
-    if (el) pageWrapperRefs.current.set(idx, el);
-    else pageWrapperRefs.current.delete(idx);
-  }, []);
+  const { handleWellScroll, handleThumbScroll, scrollToPage, invalidateOffsets } =
+    useWorkPdfSyncScroll({
+      wellRef,
+      thumbRailRef,
+      pageWrapperRefs,
+      analyzedPages,
+      docToken,
+      scale,
+      thumbRailOpen,
+      onActivePageChange: setActivePage,
+    });
+
+  const registerWrapper = useCallback(
+    (idx: number, el: HTMLDivElement | null) => {
+      const prev = pageWrapperRefs.current.get(idx);
+      if (el) {
+        if (prev !== el) {
+          pageWrapperRefs.current.set(idx, el);
+          invalidateOffsets();
+        }
+      } else if (prev !== undefined) {
+        pageWrapperRefs.current.delete(idx);
+        invalidateOffsets();
+      }
+    },
+    [invalidateOffsets],
+  );
 
   const registerPaper = useCallback((idx: number, el: HTMLDivElement | null) => {
     if (el) paperRefs.current.set(idx, el);
     else paperRefs.current.delete(idx);
   }, []);
-
-  const { handleWellScroll, handleThumbScroll, scrollToPage } = useWorkPdfSyncScroll({
-    wellRef,
-    thumbRailRef,
-    pageWrapperRefs,
-    analyzedPages,
-    docToken,
-    thumbRailOpen,
-    onActivePageChange: setActivePage,
-  });
 
   const loadPdfFromObs = useCallback(async () => {
     if (!caseNo) return;
@@ -211,14 +253,17 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
     clearSelection();
     try {
       const bucketName = resolveWorkObsBucket(work, settings);
-      const res = await downloadObsFile({ bucketName, objectName: `${caseNo}.pdf`, ext8, expectedKind: 'pdf' });
+      const res = await downloadObsFileBytes({
+        bucketName,
+        objectName: `${caseNo}.pdf`,
+        ext8,
+        expectedKind: 'pdf',
+      });
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       void refreshLogs();
-      const bytes = base64ToUint8Array(res.bytesBase64);
-      const analyzed = await analyzePdfDocument(bytes);
+      const analyzed = await analyzePdfDocument(res.bytes);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      setPdfBase64(res.bytesBase64);
-      setPdfBytes(bytes);
+      setPdfBytes(res.bytes);
       setPdfSize(res.size);
       setAnalyzedPages(analyzed.pages);
       setActivePage(1);
@@ -227,7 +272,6 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setPdfError(extractErrorMessage(err));
-      setPdfBase64(null);
       setPdfBytes(null);
       setAnalyzedPages([]);
     } finally {
@@ -249,43 +293,74 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
     setActivePage(pageIndex + 1);
   }, []);
 
-  const handleStartManualCrop = useCallback((pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return;
-    const paper = paperRefs.current.get(pageIndex);
-    if (!paper) return;
-    try {
-      e.currentTarget.setPointerCapture?.(e.pointerId);
-    } catch {
-      // ignore if capture unsupported
-    }
-    const rect = paper.getBoundingClientRect();
-    const x = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
-    const y = clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
-    const nextDraft: CropDraftState = { pageIndex, startX: x, startY: y, currX: x, currY: y };
-    setSelectedDetected(null);
-    setManualCrop(null);
-    cropDraftRef.current = nextDraft;
-    setCropDraft(nextDraft);
-    setActivePage(pageIndex + 1);
-  }, []);
+  const handleStartManualCrop = useCallback(
+    (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      const paper = paperRefs.current.get(pageIndex);
+      if (!paper) return;
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // ignore if capture unsupported
+      }
+      const rect = paper.getBoundingClientRect();
+      const x = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1);
+      const y = clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1);
+      const nextDraft: CropDraftState = { pageIndex, startX: x, startY: y, currX: x, currY: y };
+      setSelectedDetected(null);
+      setManualCrop(null);
+      cropDraftRef.current = nextDraft;
+      setCropDraft(nextDraft);
+      setActivePage(pageIndex + 1);
+    },
+    [],
+  );
 
-  const handleMoveManualCrop = useCallback((pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
-    const prev = cropDraftRef.current;
-    if (!prev || prev.pageIndex !== pageIndex) return;
-    const paper = paperRefs.current.get(pageIndex);
-    if (!paper) return;
-    const rect = paper.getBoundingClientRect();
-    const nextDraft: CropDraftState = {
-      ...prev,
-      currX: clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1),
-      currY: clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1),
-    };
-    cropDraftRef.current = nextDraft;
-    setCropDraft(nextDraft);
-  }, []);
+  const handleMoveManualCrop = useCallback(
+    (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
+      const prev = cropDraftRef.current;
+      if (!prev || prev.pageIndex !== pageIndex) return;
+      pendingCropPointerRef.current = { pageIndex, clientX: e.clientX, clientY: e.clientY };
+      if (cropMoveRafRef.current !== null) return;
+      cropMoveRafRef.current = requestAnimationFrame(() => {
+        cropMoveRafRef.current = null;
+        const pending = pendingCropPointerRef.current;
+        const curDraft = cropDraftRef.current;
+        if (!pending || !curDraft || curDraft.pageIndex !== pending.pageIndex) return;
+        const paper = paperRefs.current.get(pending.pageIndex);
+        if (!paper) return;
+        const rect = paper.getBoundingClientRect();
+        const nextDraft: CropDraftState = {
+          ...curDraft,
+          currX: clamp((pending.clientX - rect.left) / Math.max(1, rect.width), 0, 1),
+          currY: clamp((pending.clientY - rect.top) / Math.max(1, rect.height), 0, 1),
+        };
+        cropDraftRef.current = nextDraft;
+        setCropDraft(nextDraft);
+      });
+    },
+    [],
+  );
 
   const handleEndManualCrop = useCallback((pageIndex: number) => {
-    const prev = cropDraftRef.current;
+    if (cropMoveRafRef.current !== null) {
+      cancelAnimationFrame(cropMoveRafRef.current);
+      cropMoveRafRef.current = null;
+    }
+    const pending = pendingCropPointerRef.current;
+    pendingCropPointerRef.current = null;
+    let prev = cropDraftRef.current;
+    if (prev && pending && prev.pageIndex === pending.pageIndex) {
+      const paper = paperRefs.current.get(pending.pageIndex);
+      if (paper) {
+        const rect = paper.getBoundingClientRect();
+        prev = {
+          ...prev,
+          currX: clamp((pending.clientX - rect.left) / Math.max(1, rect.width), 0, 1),
+          currY: clamp((pending.clientY - rect.top) / Math.max(1, rect.height), 0, 1),
+        };
+      }
+    }
     cropDraftRef.current = null;
     setCropDraft(null);
     if (!prev || prev.pageIndex !== pageIndex) return;
@@ -314,75 +389,75 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
   }, [cropDraft, handleEndManualCrop]);
 
   const handleDownloadPdf = useCallback(() => {
-    if (!pdfBase64) return;
+    if (!pdfBytes) return;
     const safeName = sanitizeFileName(objectName, 'document.pdf');
-    void saveBytesWithDialog(safeName, pdfBase64, 'application/pdf', [
+    void saveBytesWithDialog(safeName, uint8ArrayToBase64(pdfBytes), 'application/pdf', [
       { name: 'PDF 文件', extensions: ['pdf'] },
     ])
-      .then((saved) => { if (saved) showToast(`已保存 PDF：${saved}`); })
+      .then((saved) => {
+        if (saved) showToast(`已保存 PDF：${saved}`);
+      })
       .catch((err) => showToast(`导出 PDF 失败：${extractErrorMessage(err)}`, true));
-  }, [objectName, pdfBase64, showToast]);
+  }, [objectName, pdfBytes, showToast]);
 
-  const openCropObsModal = useCallback((explicit?: SelectedSourceItem) => {
-    const sel = explicit ?? activeSelection;
-    if (!pdfBytes || !sel) {
-      showToast('请先单击选中 PDF 中的图片对象，或开启「手动框选」拖拽区域', true);
-      return;
-    }
-    setModalSelection(sel);
-    setCropModalOpen(true);
-  }, [activeSelection, pdfBytes, showToast]);
+  const openCropObsModal = useCallback(
+    (explicit?: SelectedSourceItem) => {
+      const sel = explicit ?? activeSelection;
+      if (!pdfBytes || !sel) {
+        showToast('请先单击选中 PDF 中的图片对象，或开启「手动框选」拖拽区域', true);
+        return;
+      }
+      setModalSelection(sel);
+      setCropModalOpen(true);
+    },
+    [activeSelection, pdfBytes, showToast],
+  );
 
   const handleCloseCropModal = useCallback(() => setCropModalOpen(false), []);
   const handleCropUploaded = useCallback(() => {
     void refreshLogs();
   }, [refreshLogs]);
+  const handleRepairUploaded = useCallback(() => {
+    void refreshLogs();
+    void loadPdfFromObs();
+  }, [loadPdfFromObs, refreshLogs]);
 
-  const handleInspectSelection = useCallback((sel: SelectedSourceItem) => {
-    if (!pdfBytes) return;
-    const seq = ++inspectSeqRef.current;
-    const safeName = sanitizeFileName(`${caseNo}_p${sel.pageIndex + 1}.png`, `p${sel.pageIndex + 1}.png`);
-    setInspectState({
-      open: true,
-      loading: true,
-      error: null,
-      title: sel.label,
-      subtitle: `单据 ${caseNo} · 第 ${sel.pageIndex + 1} 页`,
-      pageIndex: sel.pageIndex,
-      rect: sel.rect,
-      downloadFileName: safeName,
-    });
-    void extractRegionAsPng(pdfBytes, sel.pageIndex + 1, sel.rect, { scale: 2.6, removeWhiteBg: false })
-      .then((extracted) => {
-        if (!mountedRef.current || seq !== inspectSeqRef.current) return;
-        setInspectState((prev) => ({
-          ...prev,
-          loading: false,
-          dataUrl: extracted.dataUrl,
-          bytes: extracted.pngBytes,
-          pixelWidth: extracted.width,
-          pixelHeight: extracted.height,
-        }));
-      })
-      .catch((err) => {
-        if (!mountedRef.current || seq !== inspectSeqRef.current) return;
-        setInspectState((prev) => ({ ...prev, loading: false, error: extractErrorMessage(err) }));
+  const handleInspectSelection = useCallback(
+    (sel: SelectedSourceItem) => {
+      if (!pdfBytes) return;
+      inspectRegion({
+        bytes: pdfBytes,
+        pageIndex: sel.pageIndex,
+        rect: sel.rect,
+        label: sel.label,
+        sourceTitle: `单据 ${caseNo} · 第 ${sel.pageIndex + 1} 页`,
       });
-  }, [pdfBytes, caseNo]);
+    },
+    [caseNo, inspectRegion, pdfBytes],
+  );
 
-  const handleCopySelectionBase64 = useCallback((sel: SelectedSourceItem) => {
-    if (!pdfBytes) return;
-    void extractRegionAsPng(pdfBytes, sel.pageIndex + 1, sel.rect, { scale: 2.6, removeWhiteBg: false })
-      .then(async (extracted) => {
-        const pureBase64 = extracted.dataUrl.replace(/^data:[^;]+;base64,/, '');
-        await copyTextToClipboard(pureBase64);
-        showToast(`已复制图片 Base64（${extracted.width}×${extracted.height} · ${formatByteSize(extracted.pngBytes.length)}）`);
-      })
-      .catch((err) => showToast(`复制图片 Base64 失败：${extractErrorMessage(err)}`, true));
-  }, [pdfBytes, showToast]);
+  const handleCopySelectionBase64 = useCallback(
+    (sel: SelectedSourceItem) => {
+      if (!pdfBytes) return;
+      copyRegionBase64({
+        bytes: pdfBytes,
+        pageIndex: sel.pageIndex,
+        rect: sel.rect,
+        label: sel.label,
+        sourceTitle: `单据 ${caseNo} · 第 ${sel.pageIndex + 1} 页`,
+      });
+    },
+    [caseNo, copyRegionBase64, pdfBytes],
+  );
 
   const handleToggleThumbRail = useCallback(() => setThumbRailOpen((v) => !v), []);
-  const handleToggleManualCrop = useCallback((c: boolean) => { setManualCropMode(c); clearSelection(); }, [clearSelection]);
+  const handleToggleManualCrop = useCallback(
+    (c: boolean) => {
+      setManualCropMode(c);
+      clearSelection();
+    },
+    [clearSelection],
+  );
   const handleOpenActiveCrop = useCallback(() => openCropObsModal(), [openCropObsModal]);
   const handleReloadPdf = useCallback(() => void loadPdfFromObs(), [loadPdfFromObs]);
   const handleSelectThumbPage = useCallback((idx: number) => scrollToPage(idx + 1), [scrollToPage]);
@@ -413,14 +488,14 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
           label: '放大视图 (+15%)',
           icon: <ZoomIn size={13} />,
           disabled: zoom >= 200,
-          onClick: () => setZoom((z) => clamp(z + 15, 60, 200)),
+          onClick: () => setZoom((z) => clamp(z + 15, 50, 200)),
         },
         {
           key: 'zoom-out',
           label: '缩小视图 (-15%)',
           icon: <ZoomOut size={13} />,
-          disabled: zoom <= 60,
-          onClick: () => setZoom((z) => clamp(z - 15, 60, 200)),
+          disabled: zoom <= 50,
+          onClick: () => setZoom((z) => clamp(z - 15, 50, 200)),
         },
         {
           key: 'zoom-reset',
@@ -442,7 +517,7 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
           key: 'download-pdf',
           label: '导出保存整份 PDF',
           icon: <Download size={13} />,
-          disabled: !pdfBase64,
+          disabled: !pdfBytes,
           onClick: handleDownloadPdf,
         },
         {
@@ -469,7 +544,7 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
       objectName,
       onOpenUploadModal,
       pageCount,
-      pdfBase64,
+      pdfBytes,
       resolvedBucket,
       showContextMenu,
       showToast,
@@ -495,7 +570,7 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
           key: 'download',
           label: '导出保存整份 PDF',
           icon: <Download size={13} />,
-          disabled: !pdfBase64,
+          disabled: !pdfBytes,
           onClick: handleDownloadPdf,
         },
         {
@@ -506,7 +581,7 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
         },
       ]);
     },
-    [analyzedPages, handleDownloadPdf, handleReloadPdf, pdfBase64, scrollToPage, showContextMenu],
+    [analyzedPages, handleDownloadPdf, handleReloadPdf, pdfBytes, scrollToPage, showContextMenu],
   );
 
   return (
@@ -523,7 +598,7 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
         manualCropMode={manualCropMode}
         totalDetectedImages={totalDetectedImages}
         hasActiveSelection={Boolean(activeSelection)}
-        hasPdfBase64={Boolean(pdfBase64)}
+        hasPdfBase64={Boolean(pdfBytes)}
         onToggleThumbRail={handleToggleThumbRail}
         onScrollToPage={scrollToPage}
         onZoomChange={setZoom}
@@ -536,10 +611,33 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
 
       <div style={{ flex: 1, minHeight: 0, display: 'flex', overflow: 'hidden' }}>
         {thumbRailOpen && pdfBytes && analyzedPages.length > 0 && (
-          <div style={{ width: 146, flexShrink: 0, borderRight: '1px solid var(--line-strong)', background: 'var(--bg-panel)', display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-            <div style={{ padding: '7px 9px', borderBottom: '1px solid var(--line)', display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: 11.5, fontWeight: 700, color: 'var(--ink-2)' }}>
+          <div
+            style={{
+              width: 146,
+              flexShrink: 0,
+              borderRight: '1px solid var(--line-strong)',
+              background: 'var(--bg-panel)',
+              display: 'flex',
+              flexDirection: 'column',
+              minHeight: 0,
+            }}
+          >
+            <div
+              style={{
+                padding: '7px 9px',
+                borderBottom: '1px solid var(--line)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                fontSize: 11.5,
+                fontWeight: 700,
+                color: 'var(--ink-2)',
+              }}
+            >
               <span>页面导航</span>
-              <Tag className="mono" style={{ margin: 0, fontSize: 10.5 }}>{pageCount} 页</Tag>
+              <Tag className="mono" style={{ margin: 0, fontSize: 10.5 }}>
+                {pageCount} 页
+              </Tag>
             </div>
             <PdfThumbnailRail
               ref={thumbRailRef}
@@ -563,8 +661,12 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
               <Space size={12}>
                 <Spin />
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: 13 }}>正在从 OBS 拉取并分析 {objectName}…</div>
-                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>自动识别页面类型与内嵌图片坐标</Typography.Text>
+                  <div style={{ fontWeight: 700, fontSize: 13 }}>
+                    正在从 OBS 拉取并分析 {objectName}…
+                  </div>
+                  <Typography.Text type="secondary" style={{ fontSize: 11.5 }}>
+                    自动识别页面类型与内嵌图片坐标
+                  </Typography.Text>
                 </div>
               </Space>
             </Card>
@@ -579,7 +681,13 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
                   <Space orientation="vertical" size={8} style={{ width: '100%' }}>
                     <pre className="err-pre">{pdfError}</pre>
                     <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-                      <Button size="small" icon={<RefreshCw size={12} />} onClick={handleReloadPdf}>重试加载</Button>
+                      <Button
+                        size="small"
+                        icon={<RefreshCw size={12} />}
+                        onClick={handleReloadPdf}
+                      >
+                        重试加载
+                      </Button>
                     </div>
                   </Space>
                 }
@@ -598,10 +706,10 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
                 scrollRootRef={wellRef}
                 manualCropMode={manualCropMode}
                 selectedImageId={selectedDetected?.image.id ?? null}
-                hoveredImageId={hoveredImageId}
-                manualCropRect={manualCrop && manualCrop.pageIndex === page.pageIndex ? manualCrop.rect : null}
+                manualCropRect={
+                  manualCrop && manualCrop.pageIndex === page.pageIndex ? manualCrop.rect : null
+                }
                 cropDraft={cropDraft && cropDraft.pageIndex === page.pageIndex ? cropDraft : null}
-                onHoverImage={setHoveredImageId}
                 onSelectDetected={handleSelectDetected}
                 onClearSelection={clearSelection}
                 onOpenUploadSelection={openCropObsModal}
@@ -616,7 +724,11 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
               />
             ))
           ) : (
-            <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无 PDF 内容" style={{ marginTop: 48, marginInline: 'auto' }} />
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description="暂无 PDF 内容"
+              style={{ marginTop: 48, marginInline: 'auto' }}
+            />
           )}
         </div>
       </div>
@@ -642,20 +754,17 @@ export const WorkPdfPanel: React.FC<WorkPdfPanelProps> = ({
         resolvedBucket={resolvedBucket}
         objectName={objectName}
         ext8={ext8}
-        pdfBase64={pdfBase64}
+        pdfBytes={pdfBytes}
         envName={currentEnv.name}
         envLevel={envLevel}
         onClose={onCloseUploadModal}
-        onUploaded={() => { void refreshLogs(); void loadPdfFromObs(); }}
+        onUploaded={handleRepairUploaded}
         showToast={showToast}
       />
 
       <PdfImageInspectModal
         open={inspectState.open}
-        onClose={() => {
-          inspectSeqRef.current += 1;
-          setInspectState((prev) => ({ ...prev, open: false }));
-        }}
+        onClose={closeInspect}
         title={inspectState.title}
         subtitle={inspectState.subtitle}
         dataUrl={inspectState.dataUrl}

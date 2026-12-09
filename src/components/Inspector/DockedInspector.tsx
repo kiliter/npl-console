@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Badge,
   Button,
@@ -8,6 +8,7 @@ import {
   Tag,
   Tooltip,
   type TableColumnsType,
+  type TablePaginationConfig,
 } from 'antd';
 import {
   ChevronDown,
@@ -44,12 +45,20 @@ function shortPath(url: string): string {
   }
 }
 
+const INSPECTOR_PAGINATION: TablePaginationConfig = {
+  pageSize: 20,
+  simple: true,
+  size: 'small',
+  showSizeChanger: false,
+};
+
 export const DockedInspector: React.FC = React.memo(() => {
   const {
     apiLogs,
     inspectorOpen,
     toggleInspector,
     refreshLogs,
+    ensureLogDetail,
     clearLogs,
   } = useInspectorStore();
   const { showToast } = useToastActions();
@@ -80,27 +89,38 @@ export const DockedInspector: React.FC = React.memo(() => {
 
   const latest = apiLogs[0];
 
-  const requestHtml = useMemo(
-    () =>
-      activeLog?.requestBody
-        ? formatJsonHtml(activeLog.requestBody)
-        : '<span style="color:var(--faint)">(空)</span>',
-    [activeLog?.requestBody],
-  );
+  // 仅当监视器面板展开且当前选中行尚未加载大正文时，按需懒加载单条详情
+  useEffect(() => {
+    if (!inspectorOpen || !activeLog?.bodyOmitted) return;
+    void ensureLogDetail(activeLog.id);
+  }, [inspectorOpen, activeLog?.id, activeLog?.bodyOmitted, ensureLogDetail]);
 
-  const responseHtml = useMemo(
-    () =>
-      activeLog?.responseBody
-        ? formatJsonHtml(activeLog.responseBody)
-        : '<span style="color:var(--faint)">(空)</span>',
-    [activeLog?.responseBody],
-  );
+  // 收起态（!inspectorOpen）彻底短路跳过大 JSON 正文语法高亮重算
+  const requestHtml = useMemo(() => {
+    if (!inspectorOpen) return '';
+    if (activeLog?.bodyOmitted) {
+      return '<span style="color:var(--faint)">正在读取请求体…</span>';
+    }
+    return activeLog?.requestBody
+      ? formatJsonHtml(activeLog.requestBody)
+      : '<span style="color:var(--faint)">(空)</span>';
+  }, [inspectorOpen, activeLog?.bodyOmitted, activeLog?.requestBody]);
+
+  const responseHtml = useMemo(() => {
+    if (!inspectorOpen) return '';
+    if (activeLog?.bodyOmitted) {
+      return '<span style="color:var(--faint)">正在读取响应体…</span>';
+    }
+    return activeLog?.responseBody
+      ? formatJsonHtml(activeLog.responseBody)
+      : '<span style="color:var(--faint)">(空)</span>';
+  }, [inspectorOpen, activeLog?.bodyOmitted, activeLog?.responseBody]);
 
   const handleRefresh = async (e: React.MouseEvent) => {
     e.stopPropagation();
     setRefreshing(true);
     try {
-      await refreshLogs();
+      await refreshLogs(true);
     } finally {
       setRefreshing(false);
     }
@@ -143,6 +163,14 @@ export const DockedInspector: React.FC = React.memo(() => {
     return parts.join(' \\\n');
   };
 
+  const resolveFullEntry = useCallback(
+    async (record: ApiLogEntry): Promise<ApiLogEntry> => {
+      if (!record.bodyOmitted) return record;
+      return (await ensureLogDetail(record.id)) ?? record;
+    },
+    [ensureLogDetail],
+  );
+
   const openLogRowMenu = (e: React.MouseEvent, record: ApiLogEntry) => {
     setSelectedId(record.id);
     showContextMenu(e, [
@@ -164,27 +192,39 @@ export const DockedInspector: React.FC = React.memo(() => {
         key: 'copy-req',
         label: '复制请求体',
         icon: <Copy size={13} />,
-        disabled: !record.requestBody,
-        onClick: () => handleCopy(record.requestBody || '', '请求体'),
+        disabled: !record.bodyOmitted && !record.requestBody,
+        onClick: () =>
+          void resolveFullEntry(record).then((full) =>
+            handleCopy(full.requestBody || '', '请求体'),
+          ),
       },
       {
         key: 'copy-res',
         label: '复制响应体',
         icon: <Copy size={13} />,
-        disabled: !record.responseBody,
-        onClick: () => handleCopy(record.responseBody || '', '响应体'),
+        disabled: !record.bodyOmitted && !record.responseBody,
+        onClick: () =>
+          void resolveFullEntry(record).then((full) =>
+            handleCopy(full.responseBody || '', '响应体'),
+          ),
       },
       {
         key: 'copy-full',
         label: '复制完整请求与响应日志',
         icon: <Copy size={13} />,
-        onClick: () => handleCopy(buildFullCopyText(record), '完整日志'),
+        onClick: () =>
+          void resolveFullEntry(record).then((full) =>
+            handleCopy(buildFullCopyText(full), '完整日志'),
+          ),
       },
       {
         key: 'copy-curl',
         label: '复制为 cURL 命令',
         icon: <Code2 size={13} />,
-        onClick: () => handleCopy(buildCurlCommand(record), 'cURL 命令'),
+        onClick: () =>
+          void resolveFullEntry(record).then((full) =>
+            handleCopy(buildCurlCommand(full), 'cURL 命令'),
+          ),
       },
       { type: 'divider' },
       {
@@ -197,7 +237,7 @@ export const DockedInspector: React.FC = React.memo(() => {
         key: 'refresh',
         label: '刷新接口日志',
         icon: <RefreshCw size={13} />,
-        onClick: () => void refreshLogs(),
+        onClick: () => void refreshLogs(true),
       },
       {
         key: 'clear-all',
@@ -302,7 +342,10 @@ export const DockedInspector: React.FC = React.memo(() => {
                   key: 'copy-latest',
                   label: '复制最近一条完整日志',
                   icon: <Copy size={13} />,
-                  onClick: () => handleCopy(buildFullCopyText(latest), '最近一条日志'),
+                  onClick: () =>
+                    void resolveFullEntry(latest).then((full) =>
+                      handleCopy(buildFullCopyText(full), '最近一条日志'),
+                    ),
                 }
               : null,
             { type: 'divider' },
@@ -411,12 +454,7 @@ export const DockedInspector: React.FC = React.memo(() => {
                 selectedRowKey={activeLog?.id ?? null}
                 columns={columns}
                 dataSource={filteredLogs}
-                pagination={{
-                  pageSize: 20,
-                  simple: true,
-                  size: 'small',
-                  showSizeChanger: false,
-                }}
+                pagination={INSPECTOR_PAGINATION}
                 emptyText={apiLogs.length === 0 ? '暂无 SQLite 接口记录' : '没有匹配的日志条目'}
                 onRowClick={(record) => setSelectedId(record.id)}
                 onRowContextMenu={(record, _idx, e) => openLogRowMenu(e, record)}

@@ -14,13 +14,14 @@ export function computeWheelZoomNext(
   deltaY: number,
   min = 60,
   max = 180,
+  discreteStep = 10,
 ): number {
   const step =
     Math.abs(deltaY) < 40
       ? Math.round(Math.max(-8, Math.min(8, -deltaY * 0.6)))
       : deltaY < 0
-        ? 10
-        : -10;
+        ? discreteStep
+        : -discreteStep;
   if (step === 0) return currentZoom;
   return clampPdfZoom(currentZoom + step, min, max);
 }

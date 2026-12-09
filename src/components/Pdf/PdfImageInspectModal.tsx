@@ -7,13 +7,13 @@ import { copyTextToClipboard, sanitizeFileName, saveBytesWithDialog } from '../.
 import {
   base64ToBytes,
   bytesToBase64,
-  bytesToDataUrl,
   computeMd5Hex,
   computeSha256Hex,
   detectImageMime,
   type CropRectNormalized,
 } from '../../lib/pdfEngine';
 import { PdfImageMetaSidebar } from './PdfImageMetaSidebar';
+import { clampPdfZoom, computeWheelZoomNext } from './PdfZoomControl';
 
 export interface PdfImageInspectModalProps {
   open: boolean;
@@ -67,7 +67,7 @@ function parseDataUrl(url?: string): { mime?: string; base64?: string } {
 }
 
 function clampZoom(v: number): number {
-  return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Math.round(v)));
+  return clampPdfZoom(v, MIN_ZOOM, MAX_ZOOM);
 }
 
 export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.memo(
@@ -100,7 +100,10 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
     const [saving, setSaving] = useState(false);
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [viewportEl, setViewportEl] = useState<HTMLDivElement | null>(null);
+    const [blobPreviewUrl, setBlobPreviewUrl] = useState<string>('');
     const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+    const panRafRef = useRef<number | null>(null);
+    const pendingPanRef = useRef<{ x: number; y: number } | null>(null);
     const copiedTimerRef = useRef<number | null>(null);
     const { showContextMenu } = useContextMenu();
     const { showToast } = useToastActions();
@@ -110,6 +113,10 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
         if (copiedTimerRef.current !== null) {
           window.clearTimeout(copiedTimerRef.current);
           copiedTimerRef.current = null;
+        }
+        if (panRafRef.current !== null) {
+          cancelAnimationFrame(panRafRef.current);
+          panRafRef.current = null;
         }
       };
     }, []);
@@ -130,11 +137,28 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
       }
       const finalBase64 = cleanBase64 || (rawBytes ? bytesToBase64(rawBytes) : '');
       const finalMime = mimeType || parsed.mime || (rawBytes ? detectImageMime(rawBytes) : 'image/png');
-      const finalDataUrl = dataUrl || (finalBase64 ? `data:${finalMime};base64,${finalBase64}` : rawBytes ? bytesToDataUrl(rawBytes, finalMime) : '');
+      const finalDataUrl = dataUrl || (finalBase64 ? `data:${finalMime};base64,${finalBase64}` : '');
       const finalByteSize = typeof byteSize === 'number' && byteSize >= 0 ? byteSize : rawBytes ? rawBytes.byteLength : 0;
       const finalMd5 = md5 || (rawBytes && rawBytes.byteLength > 0 ? computeMd5Hex(rawBytes) : '');
       return { bytes: rawBytes, base64: finalBase64, dataUrl: finalDataUrl, mime: finalMime, byteSize: finalByteSize, md5: finalMd5 };
     }, [open, bytes, dataUrl, base64, mimeType, byteSize, md5]);
+
+    // 优先使用 ObjectURL 渲染 <img> 预览（严格在 useEffect 内配对 revoke，兼容 StrictMode 零泄漏）
+    useEffect(() => {
+      if (!open || !resolved.bytes || resolved.bytes.byteLength === 0) {
+        setBlobPreviewUrl('');
+        return;
+      }
+      const url = URL.createObjectURL(
+        new Blob([resolved.bytes as BlobPart], { type: resolved.mime }),
+      );
+      setBlobPreviewUrl(url);
+      return () => {
+        URL.revokeObjectURL(url);
+      };
+    }, [open, resolved.bytes, resolved.mime]);
+
+    const previewImgSrc = blobPreviewUrl || resolved.dataUrl;
 
     useEffect(() => {
       if (!open) return;
@@ -162,13 +186,13 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
       setCopiedKey(null);
     }, [open, resolved.dataUrl]);
 
-    // 通过回调 ref 绑定的元素挂载非 passive 滚轮事件，兼容 AntD Modal Portal 延迟挂载
+    // 通过回调 ref 绑定的元素挂载非 passive 滚轮事件，复用 computeWheelZoomNext
     useEffect(() => {
       if (!open || !viewportEl) return;
       const onWheel = (e: WheelEvent) => {
         e.preventDefault();
         setFitMode(false);
-        setZoom((prev) => clampZoom(prev + (e.deltaY < 0 ? 15 : -15)));
+        setZoom((prev) => computeWheelZoomNext(prev, e.deltaY, MIN_ZOOM, MAX_ZOOM, 15));
       };
       viewportEl.addEventListener('wheel', onWheel, { passive: false });
       return () => viewportEl.removeEventListener('wheel', onWheel);
@@ -231,11 +255,30 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
     const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
       const d = dragRef.current;
       if (!d) return;
-      setPan({ x: d.origX + (e.clientX - d.startX), y: d.origY + (e.clientY - d.startY) });
+      pendingPanRef.current = {
+        x: d.origX + (e.clientX - d.startX),
+        y: d.origY + (e.clientY - d.startY),
+      };
+      if (panRafRef.current === null) {
+        panRafRef.current = requestAnimationFrame(() => {
+          panRafRef.current = null;
+          if (pendingPanRef.current) {
+            setPan(pendingPanRef.current);
+          }
+        });
+      }
     }, []);
 
     const handlePointerUp = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
       dragRef.current = null;
+      if (panRafRef.current !== null) {
+        cancelAnimationFrame(panRafRef.current);
+        panRafRef.current = null;
+      }
+      if (pendingPanRef.current) {
+        setPan(pendingPanRef.current);
+        pendingPanRef.current = null;
+      }
       if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
         try {
           e.currentTarget.releasePointerCapture(e.pointerId);
@@ -450,9 +493,9 @@ export const PdfImageInspectModal: React.FC<PdfImageInspectModalProps> = React.m
                   <Spin />
                   <span style={{ fontSize: 12, color: 'var(--muted)' }}>正在提取高清图像...</span>
                 </div>
-              ) : resolved.dataUrl ? (
+              ) : previewImgSrc ? (
                 <img
-                  src={resolved.dataUrl}
+                  src={previewImgSrc}
                   alt={title}
                   draggable={false}
                   onLoad={(e) => {

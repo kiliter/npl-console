@@ -30,11 +30,12 @@ pub struct BackupFileResponse {
     pub sha256: String,
 }
 
-pub use client::{build_http_client, endpoint_label, invalidate_jwt_cache};
+pub use client::{build_http_client, endpoint_label, invalidate_auth_cache, invalidate_jwt_cache};
+pub(crate) use client::value_as_string;
 pub use logs::{download_log_file, list_log_files};
 pub use obs::{
     backup_file_locally, backup_file_locally_in, decode_base64_payload, download_obs_file,
-    save_local_file, upload_obs_file,
+    download_obs_file_bytes, save_local_file, upload_obs_file,
 };
 pub use query::{
     build_table_query_endpoint_and_body, build_work_query_bodies, download_full_biz, query_table,

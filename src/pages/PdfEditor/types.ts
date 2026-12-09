@@ -107,6 +107,7 @@ export interface InspectImageState {
   title: string;
   subtitle?: string;
   dataUrl?: string;
+  bytes?: Uint8Array;
   mimeType?: string;
   pixelWidth?: number;
   pixelHeight?: number;

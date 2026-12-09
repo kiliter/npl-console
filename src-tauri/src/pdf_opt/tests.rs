@@ -5,8 +5,8 @@ use base64::Engine as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 
-use crate::commands::run_optimize_pdf;
-use crate::models::{OptimizePdfRequest, OptimizePdfResponse};
+use crate::commands::{run_optimize_pdf, run_optimize_pdf_raw_frame};
+use crate::models::{OptimizePdfRawMeta, OptimizePdfRequest, OptimizePdfResponse};
 use crate::pdf_opt::font_subset::subset_truetype;
 use crate::pdf_opt::objects::{
     decode_stream, deflate, inflate, write_document, PdfDict, PdfDocumentModel, PdfRef, PdfStream,
@@ -741,6 +741,7 @@ fn stepwise_selection_and_command_graceful_fallback() {
         bytes_base64: STANDARD.encode(&enc_bytes),
         limit_bytes: Some(FILE_LIMIT),
         start_level: None,
+        omit_unoptimized_bytes: None,
     })
     .expect("command should not error on encrypted pdf");
     assert!(!enc_resp.optimized);
@@ -755,6 +756,7 @@ fn stepwise_selection_and_command_graceful_fallback() {
         bytes_base64: STANDARD.encode(bad),
         limit_bytes: Some(10),
         start_level: None,
+        omit_unoptimized_bytes: None,
     })
     .expect("command should degrade gracefully");
     assert!(!bad_resp.optimized);
@@ -788,6 +790,7 @@ fn stepwise_selection_and_command_graceful_fallback() {
         bytes_base64: STANDARD.encode(&big_pdf),
         limit_bytes: Some(tight_limit),
         start_level: Some(0),
+        omit_unoptimized_bytes: None,
     })
     .expect("optimize big pdf");
     assert!(resp.optimized);
@@ -825,6 +828,7 @@ fn stepwise_selection_and_command_graceful_fallback() {
         bytes_base64: STANDARD.encode(&already_compact),
         limit_bytes: Some(FILE_LIMIT),
         start_level: Some(0),
+        omit_unoptimized_bytes: None,
     })
     .expect("keep compact");
     assert!(!keep_resp.optimized);
@@ -834,6 +838,73 @@ fn stepwise_selection_and_command_graceful_fallback() {
         STANDARD.decode(&keep_resp.bytes_base64).expect("b64"),
         already_compact
     );
+
+    // 5. omit_unoptimized_bytes = true 时未压缩文档免回传 Base64
+    let omit_resp = run_optimize_pdf(&OptimizePdfRequest {
+        bytes_base64: STANDARD.encode(&already_compact),
+        limit_bytes: Some(FILE_LIMIT),
+        start_level: Some(0),
+        omit_unoptimized_bytes: Some(true),
+    })
+    .expect("omit unoptimized");
+    assert!(!omit_resp.optimized);
+    assert!(omit_resp.bytes_base64.is_empty());
+
+    // 6. 二进制 IPC 帧：命中压缩时返回 pageCount + 压缩字节；未压缩时返回 0 字节负载
+    let mut raw_req = Vec::with_capacity(8 + big_pdf.len());
+    raw_req.extend_from_slice(&(tight_limit as u32).to_be_bytes());
+    raw_req.extend_from_slice(&[0, 0, 0, 0]);
+    raw_req.extend_from_slice(&big_pdf);
+    let raw_out = run_optimize_pdf_raw_frame(&raw_req).expect("raw optimize big");
+    let hdr_len = u32::from_be_bytes([raw_out[0], raw_out[1], raw_out[2], raw_out[3]]) as usize;
+    let raw_meta: OptimizePdfRawMeta =
+        serde_json::from_slice(&raw_out[4..4 + hdr_len]).expect("decode raw meta");
+    let raw_payload = &raw_out[4 + hdr_len..];
+    assert!(raw_meta.optimized);
+    assert_eq!(raw_meta.level, 1);
+    assert_eq!(raw_meta.page_count, 1);
+    assert_eq!(raw_payload.len(), raw_meta.after_size);
+
+    let mut compact_req = Vec::with_capacity(8 + already_compact.len());
+    compact_req.extend_from_slice(&0u32.to_be_bytes());
+    compact_req.extend_from_slice(&[0, 0, 0, 0]);
+    compact_req.extend_from_slice(&already_compact);
+    let compact_out = run_optimize_pdf_raw_frame(&compact_req).expect("raw optimize compact");
+    let c_hdr_len =
+        u32::from_be_bytes([compact_out[0], compact_out[1], compact_out[2], compact_out[3]])
+            as usize;
+    let c_meta: OptimizePdfRawMeta =
+        serde_json::from_slice(&compact_out[4..4 + c_hdr_len]).expect("decode compact meta");
+    assert!(!c_meta.optimized);
+    assert_eq!(c_meta.page_count, 1);
+    assert_eq!(&compact_out[4 + c_hdr_len..].len(), &0usize);
+
+    // 7. 验证共享无损基线 + 单次解码缓存走到 L4 的结果与单档 optimize_once(L4) 完全一致
+    let lv4_once = optimize_once(&big_pdf, 4).expect("lv4 once");
+    let lv4_sync = optimize_pdf_sync(&big_pdf, 10, 0).expect("lv4 sync");
+    assert_eq!(lv4_sync.level, 4);
+    assert_eq!(lv4_sync.page_count, 1);
+    assert_eq!(lv4_sync.bytes, lv4_once.bytes);
+
+    // 8. 验证 InvokeBody::Raw 与 InvokeBody::Json 字节数组回退兼容
+    let sample_frame = vec![0u8, 31, 224, 0, 0, 0, 0, 0, b'%', b'P', b'D', b'F'];
+    let extracted_raw = crate::commands::extract_invoke_raw_bytes(
+        &tauri::ipc::InvokeBody::Raw(sample_frame.clone()),
+    )
+    .expect("extract InvokeBody::Raw");
+    assert_eq!(extracted_raw, sample_frame);
+
+    let json_arr = serde_json::Value::Array(
+        sample_frame
+            .iter()
+            .map(|&b| serde_json::Value::from(b))
+            .collect(),
+    );
+    let extracted_json = crate::commands::extract_invoke_raw_bytes(
+        &tauri::ipc::InvokeBody::Json(json_arr),
+    )
+    .expect("extract InvokeBody::Json array");
+    assert_eq!(extracted_json, sample_frame);
 }
 
 fn find_xobject_image<'a>(doc: &'a PdfDocumentModel, key: &str) -> Option<&'a PdfStream> {

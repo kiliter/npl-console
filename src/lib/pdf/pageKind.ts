@@ -245,6 +245,7 @@ export async function classifyPageKind(
 export async function analyzePdfDocument(
   bytes: Uint8Array,
 ): Promise<{ pageCount: number; pages: PdfAnalyzedPage[] }> {
+  await waitForPdfUiIdle();
   return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const pages: PdfAnalyzedPage[] = new Array(doc.numPages);
     const BATCH_SIZE = 2;
@@ -294,6 +295,7 @@ export async function analyzePdfDocument(
       await Promise.all(batch);
       if (end < doc.numPages) {
         await new Promise<void>((r) => setTimeout(r, 0));
+        await waitForPdfUiIdle();
       }
     }
 

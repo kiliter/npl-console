@@ -139,7 +139,9 @@ export class MessageNode {
   get searchableValueText(): string {
     const data = this.value;
     if (isXmlNodeData(data)) {
-      return data.__xmlKind === 'element' ? data.innerText : data.root.innerText;
+      if (data.__xmlKind === 'document') return '';
+      if (data.children.some((c) => c.__xmlKind === 'element')) return '';
+      return data.innerText;
     }
     if (this.isBranch) return '';
     return data === null || data === undefined ? String(data) : String(data);

@@ -4,24 +4,33 @@ import type {
   JsonRecord,
   PdfOptimizeSummary,
 } from '../../types/ipc';
+import type { PdfOverlayHighlight } from '../../components/Pdf';
 import {
-  downloadObsFile,
+  createAsyncSemaphore,
+  mapWithConcurrency,
+  yieldToMain,
+} from '../../lib/async';
+import {
+  compareCaseNoDesc,
+  downloadObsFileBytes,
   extractErrorMessage,
   formatByteSize,
   optimizePdfBytesSafely,
   queryWorkExtraPictures,
   queryWorkLinked,
   queryWorks,
-  readCertPhotoFile,
+  readCertPhotoFileBytes,
   resolvePicObsTarget,
   resolveWorkObsBucket,
 } from '../../lib/ipc';
 import {
+  SIGN_PAGE_SLOTS,
+  SIGN_PAGE_SLOT_NAMES,
   analyzePdfForCertPhoto,
-  base64ToBytes,
   composeEditedPdf,
-  computeMd5Hex,
   extractPageRegionsRawAndPreview,
+  fitImageIntoSlot,
+  isSignatureSlotImage,
   waitForPdfUiIdle,
   type CropRectNormalized,
   type ErasedRegion,
@@ -31,25 +40,22 @@ import {
 } from '../../lib/pdfEngine';
 import { rectArea, rectIntersectArea } from '../../lib/pdf/types';
 import {
-  compareCaseNoDesc,
-  fitImageIntoSlot,
-  isSignatureSlotImage,
-  isValidPatchImage,
-  SIGN_PAGE_SLOT_NAMES,
-  SIGN_PAGE_SLOTS,
-  yieldToMain,
-  type RepairItemCandidate,
-} from '../BatchRepair/batchHelpers';
-import {
   auditIdCardRgba,
   auditStatusMeta,
   decodeAndAuditImageBytes,
   dotVectors,
+  normalizeJpegOrientationBytes,
   type IdCardAuditResult,
   type IdCardAuditStatus,
 } from './idCardDefectAuditor';
 
 export { yieldToMain };
+
+/** 批量长队列超过该阈值（> 80 单）时，对正常跳过（status === 'ok'）且非当前选中的订单自动卸载内存大字节 */
+export const CERT_QUEUE_OFFLOAD_THRESHOLD = 80;
+
+/** 限制高并发网络流水线中主线程 RGBA 连通域像素稽核的并发上限，确保前台交互 60fps */
+const PIXEL_AUDIT_SEMAPHORE = createAsyncSemaphore(3);
 
 export interface CertMonthQuerySpec {
   startMonth: string; // YYYY-MM
@@ -154,16 +160,28 @@ export interface CertBatchOrderItem {
   isPdfOnlyReplace?: boolean;
   repairedPdfBytes?: Uint8Array;
   repairedPages?: PdfAnalyzedPage[];
-  /** 传给复用画布 BatchComparePane 的高亮热区项 */
-  overlayHighlightItems?: RepairItemCandidate[];
+  /** 传给通用单栏 PDF 画布 BatchComparePane 的高亮热区项 */
+  overlayHighlightItems?: PdfOverlayHighlight[];
+  /** 标记在 > 80 单长队列下该正常跳过单的内存字节是否已卸载（点选或关闭仅修异常时按需重读恢复） */
+  bytesOffloaded?: boolean;
   optimizeInfo?: PdfOptimizeSummary;
   error?: string;
   uploadedAt?: string;
 }
 
 const PIC_DOWNLOAD_CONCURRENCY = 2;
-export const CERT_ORDER_PIPELINE_CONCURRENCY = 2;
+const MIN_SIGN_SLOT_IMAGE_AREA_PT2 = 80;
+const HEADER_BAND_BOTTOM = 0.045;
 const PDF_SLOT_AUDIT_EXTRACT_OPTIONS = { scale: 2.0, jpegQuality: 0.85 } as const;
+
+function isValidSignSlotImage(img: PdfDetectedImage, page: PdfAnalyzedPage): boolean {
+  const area = rectArea(img.rect);
+  if (area <= 0) return false;
+  const pageAreaPt = Math.max(1, page.widthPt) * Math.max(1, page.heightPt);
+  if (area * pageAreaPt < MIN_SIGN_SLOT_IMAGE_AREA_PT2) return false;
+  if (img.rect.y + img.rect.height < HEADER_BAND_BOTTOM) return false;
+  return true;
+}
 
 export function certStatusMeta(status: CertOrderStatus): { label: string; color: string } {
   switch (status) {
@@ -184,25 +202,6 @@ export function certStatusMeta(status: CertOrderStatus): { label: string; color:
     case 'failed':
       return { label: '异常', color: 'error' };
   }
-}
-
-async function mapWithConcurrency<T, R>(
-  list: T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(list.length);
-  if (list.length === 0) return results;
-  let cursor = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), list.length);
-  const runners = Array.from({ length: workerCount }, async () => {
-    while (cursor < list.length) {
-      const idx = cursor++;
-      results[idx] = await worker(list[idx], idx);
-    }
-  });
-  await Promise.all(runners);
-  return results;
 }
 
 /** 匹配签字页图片所属的标准 4 格槽位，并判断是否独占该槽位 */
@@ -470,21 +469,9 @@ export async function evaluateAndSynthesizeCertOrder(
       ? `新身份证 · 格${selectedSlot.slotIndex + 1}`
       : '新身份证 · 已替换';
 
-  const highlightItem: RepairItemCandidate = {
+  const highlightItem: PdfOverlayHighlight = {
     id: `cert-patch-${baseOrder.orderNo}`,
     label: `P${selectedSlot.pageIndex + 1} · 爱知签字页 · ${slotTag}`,
-    description: `已用本地 ${baseOrder.fileName} 替换原身份证（${isPdfOnly ? '单侧仅改PDF · ' : ''}${defectDesc}）`,
-    fixable: true,
-    checked: true,
-    patchRole: 'signSlot',
-    sourceCaseNo: baseOrder.fileName,
-    sourceOpTime: target.opTime,
-    sourceWork: target.work,
-    sourcePage: selectedSlot.pageIndex + 1,
-    sourcePageKind: 'signature',
-    sourceRect: selectedSlot.eraseRect,
-    baseTargetPageIndex: selectedSlot.pageIndex,
-    baseTargetRect: fittedRect,
     targetPageIndex: selectedSlot.pageIndex,
     targetRect: fittedRect,
     slotIndex: selectedSlot.slotIndex,
@@ -492,16 +479,11 @@ export async function evaluateAndSynthesizeCertOrder(
     patchHoverText: isPdfOnly
       ? `【单侧替换·仅改PDF（WO_PIC_INFO无身份证）】已替换为本地 ${baseOrder.fileName} · 点击对比新旧身份证与缺陷框`
       : `已替换为本地 ${baseOrder.fileName}｜同步覆盖 OBS ${selectedPic.objectName} · 点击对比新旧身份证与缺陷框`,
-    pngBytes: new Uint8Array(0),
-    dataUrl: '',
-    md5: computeMd5Hex(localJpgBytes),
-    pixelWidth: newPixelW,
-    pixelHeight: newPixelH,
-    byteSize: localJpgBytes.length,
   };
 
   return {
     ...baseOrder,
+    bytesOffloaded: false,
     selectedPicKey: selectedPic?.key ?? null,
     selectedPdfSlotKey: selectedSlot.key,
     allowPartialReplace: effectiveAllowPartial,
@@ -548,21 +530,23 @@ export async function analyzeSingleCertOrder(
     label: rangeLabel,
   };
 
-  // 1. 并行执行：读取本地 <订单号>.jpg 硬件解码稽核 + 按 sysAccept 查询所选月份范围工单（消除首段串行等待）
+  // 1. 并行执行：二进制直通读取本地 <订单号>.jpg 硬件解码稽核 + 按 sysAccept 查询所选月份范围工单（不污染手动查询历史）
   const [decodedLocal, workRes] = await Promise.all([
-    readCertPhotoFile(folderPath, fileName).then(async (localFileRes) => {
-      const rawLocalBytes = base64ToBytes(localFileRes.bytesBase64);
-      return decodeAndAuditImageBytes(rawLocalBytes, {
-        mimeType: 'image/jpeg',
-        normalizeJpeg: true,
-      });
-    }),
+    readCertPhotoFileBytes(folderPath, fileName).then((rawLocalBytes) =>
+      PIXEL_AUDIT_SEMAPHORE.run(() =>
+        decodeAndAuditImageBytes(rawLocalBytes, {
+          mimeType: 'image/jpeg',
+          normalizeJpeg: true,
+        }),
+      ),
+    ),
     queryWorks({
       field: 'sysAccept',
       value: orderNo,
       startMonth: range.startMonth,
       endMonth: range.endMonth,
       rangeMode: range.rangeMode,
+      recordHistory: false,
     }),
   ]);
   const localJpgBytes = decodedLocal.normalizedJpegBytes;
@@ -644,7 +628,7 @@ export async function analyzeSingleCertOrder(
   })();
 
   const [pdfObs, { casePicRows, extraPicRes }] = await Promise.all([
-    downloadObsFile({
+    downloadObsFileBytes({
       bucketName: pdfBucket,
       objectName: pdfObject,
       ext8,
@@ -653,7 +637,7 @@ export async function analyzeSingleCertOrder(
     picsTask,
   ]);
 
-  const pdfBytes = base64ToBytes(pdfObs.bytesBase64);
+  const pdfBytes = pdfObs.bytes;
   await yieldToMain();
   const analyzedPdf = await analyzePdfForCertPhoto(pdfBytes);
   await yieldToMain();
@@ -702,19 +686,21 @@ export async function analyzeSingleCertOrder(
       }
 
       try {
-        const dl = await downloadObsFile({
+        const dl = await downloadObsFileBytes({
           bucketName,
           objectName,
           ext8: targetExt8,
           expectedKind: 'image',
         });
-        const imgBytes = base64ToBytes(dl.bytesBase64);
+        const imgBytes = dl.bytes;
         await yieldToMain();
-        const audited = await decodeAndAuditImageBytes(imgBytes, {
-          mimeType: dl.contentType || undefined,
-          referenceEmblemVec: localRefEmblemVec,
-          normalizeJpeg: false,
-        });
+        const audited = await PIXEL_AUDIT_SEMAPHORE.run(() =>
+          decodeAndAuditImageBytes(imgBytes, {
+            mimeType: dl.contentType || undefined,
+            referenceEmblemVec: localRefEmblemVec,
+            normalizeJpeg: false,
+          }),
+        );
         const audit = audited.audit;
         const sourceBonus = sourceKind === 'picture' ? 0.03 : 0;
         const abnormalBonus = audit.isAbnormal ? 0.08 : 0;
@@ -774,7 +760,7 @@ export async function analyzeSingleCertOrder(
 
   for (const page of signPages) {
     const slotImgs = page.images.filter(
-      (img) => isValidPatchImage(img, page) && isSignatureSlotImage(img.rect),
+      (img) => isValidSignSlotImage(img, page) && isSignatureSlotImage(img.rect),
     );
     if (slotImgs.length === 0) continue;
 
@@ -802,10 +788,12 @@ export async function analyzeSingleCertOrder(
       if (!slice || slice.rgba.length === 0) continue;
 
       try {
-        // 直接基于已光栅化的 RGBA 内存像素稽核，省去 PNG 编码与二次 Image 解码往返
-        const audit = auditIdCardRgba(slice.rgba, slice.width, slice.height, {
-          referenceEmblemVec: localRefEmblemVec,
-        });
+        // 直接基于已光栅化的 RGBA 内存像素稽核（受 PIXEL_AUDIT_SEMAPHORE 有界并发保护），省去 PNG 编码与二次 Image 解码往返
+        const audit = await PIXEL_AUDIT_SEMAPHORE.run(() =>
+          auditIdCardRgba(slice.rgba, slice.width, slice.height, {
+            referenceEmblemVec: localRefEmblemVec,
+          }),
+        );
         const crossSim =
           bestPic?.audit?.globalFingerVec && audit.globalFingerVec
             ? Math.max(0, dotVectors(bestPic.audit.globalFingerVec, audit.globalFingerVec))
@@ -901,7 +889,7 @@ export async function ensurePicCandidateBytesLoaded(
 ): Promise<CertPicCandidate> {
   if (cand.origBytes && cand.origBytes.length > 0) return cand;
   if (!cand.bucketName || !cand.objectName) return cand;
-  const dl = await downloadObsFile({
+  const dl = await downloadObsFileBytes({
     bucketName: cand.bucketName,
     objectName: cand.objectName,
     ext8: cand.ext8,
@@ -909,9 +897,137 @@ export async function ensurePicCandidateBytesLoaded(
   });
   return {
     ...cand,
-    origBytes: base64ToBytes(dl.bytesBase64),
+    origBytes: dl.bytes,
     contentType: dl.contentType || cand.contentType,
     byteSize: dl.size || cand.byteSize,
     loadError: undefined,
+  };
+}
+
+/**
+ * 批量长队列（> 80 单）内存回收：对正常跳过（status === 'ok'）的订单释放 PDF、本地 JPG 与缩略图等大字节缓冲区，
+ * 保留全部稽核结论与候选元数据。
+ */
+export function offloadNormalCertOrderBytes(order: CertBatchOrderItem): CertBatchOrderItem {
+  if (order.status !== 'ok' || order.bytesOffloaded) return order;
+  return {
+    ...order,
+    bytesOffloaded: true,
+    localJpgBytes: undefined,
+    repairedPdfBytes: undefined,
+    target: order.target ? { ...order.target, pdfBytes: undefined } : undefined,
+    picCandidates: order.picCandidates.map((p) =>
+      p.origBytes ? { ...p, origBytes: undefined } : p,
+    ),
+    pdfSlotCandidates: order.pdfSlotCandidates.map((s) =>
+      s.cropPngBytes ? { ...s, cropPngBytes: undefined } : s,
+    ),
+  };
+}
+
+/**
+ * 当用户点选已卸载内存的正常跳过单、打开其三图对比弹窗或关闭「仅修复异常身份证」触发全量重算时，
+ * 按需重读本地 JPG、远端单据 PDF 与选中槽位预览字节，无缝恢复预览与合成能力。
+ */
+export async function reloadOffloadedCertOrderBytes(
+  folderPath: string,
+  order: CertBatchOrderItem,
+): Promise<CertBatchOrderItem> {
+  if (
+    !order.bytesOffloaded &&
+    order.localJpgBytes &&
+    (!order.target || order.target.pdfBytes)
+  ) {
+    return order;
+  }
+
+  const [reloadedLocal, reloadedPdfBytes] = await Promise.all([
+    !order.localJpgBytes && folderPath && order.fileName
+      ? readCertPhotoFileBytes(folderPath, order.fileName).then((rawBytes) =>
+          order.localAudit
+            ? normalizeJpegOrientationBytes(rawBytes)
+            : PIXEL_AUDIT_SEMAPHORE.run(() =>
+                decodeAndAuditImageBytes(rawBytes, {
+                  mimeType: 'image/jpeg',
+                  normalizeJpeg: true,
+                }),
+              ),
+        )
+      : Promise.resolve(null),
+    order.target && !order.target.pdfBytes
+      ? downloadObsFileBytes({
+          bucketName: order.target.bucketName,
+          objectName: order.target.objectName,
+          ext8: order.target.ext8,
+          expectedKind: 'pdf',
+        }).then((res) => res.bytes)
+      : Promise.resolve(order.target?.pdfBytes),
+  ]);
+
+  let nextPicCandidates = order.picCandidates;
+  if (order.selectedPicKey) {
+    const picIdx = nextPicCandidates.findIndex((p) => p.key === order.selectedPicKey);
+    if (picIdx >= 0 && !nextPicCandidates[picIdx].origBytes) {
+      const loadedPic = await ensurePicCandidateBytesLoaded(nextPicCandidates[picIdx]).catch(
+        () => nextPicCandidates[picIdx],
+      );
+      nextPicCandidates = [...nextPicCandidates];
+      nextPicCandidates[picIdx] = loadedPic;
+    }
+  }
+
+  let nextPdfSlotCandidates = order.pdfSlotCandidates;
+  if (reloadedPdfBytes && nextPdfSlotCandidates.some((s) => !s.cropPngBytes)) {
+    const byPage = new Map<number, number[]>();
+    nextPdfSlotCandidates.forEach((slot, idx) => {
+      if (slot.cropPngBytes) return;
+      const list = byPage.get(slot.pageIndex) ?? [];
+      list.push(idx);
+      byPage.set(slot.pageIndex, list);
+    });
+    if (byPage.size > 0) {
+      const clonedSlots = [...nextPdfSlotCandidates];
+      for (const [pageIndex, slotIndices] of byPage.entries()) {
+        try {
+          await waitForPdfUiIdle();
+          const slices = await extractPageRegionsRawAndPreview(
+            reloadedPdfBytes,
+            pageIndex + 1,
+            slotIndices.map((idx) => clonedSlots[idx].eraseRect),
+            PDF_SLOT_AUDIT_EXTRACT_OPTIONS,
+          );
+          slotIndices.forEach((slotIdx, sliceIdx) => {
+            const previewBytes = slices[sliceIdx]?.previewJpegBytes;
+            if (previewBytes && previewBytes.length > 0) {
+              clonedSlots[slotIdx] = {
+                ...clonedSlots[slotIdx],
+                cropPngBytes: previewBytes,
+                cropMimeType: 'image/jpeg',
+              };
+            }
+          });
+        } catch {
+          // 缩略预览恢复失败不阻断单据主预览
+        }
+        await yieldToMain();
+      }
+      nextPdfSlotCandidates = clonedSlots;
+    }
+  }
+
+  return {
+    ...order,
+    bytesOffloaded: false,
+    localJpgBytes: reloadedLocal?.normalizedJpegBytes ?? order.localJpgBytes,
+    localPixelWidth: reloadedLocal?.pixelWidth ?? order.localPixelWidth,
+    localPixelHeight: reloadedLocal?.pixelHeight ?? order.localPixelHeight,
+    target: order.target
+      ? {
+          ...order.target,
+          pdfBytes: reloadedPdfBytes ?? order.target.pdfBytes,
+        }
+      : undefined,
+    picCandidates: nextPicCandidates,
+    pdfSlotCandidates: nextPdfSlotCandidates,
   };
 }

@@ -6,7 +6,7 @@ import type {
   PdfPageInfo,
   RenderResult,
 } from './types';
-import { applyWhiteBgRemoval, dataUrlToBytes } from './utils';
+import { applyWhiteBgRemoval, bytesToDataUrl, canvasToPngBytesAsync, dataUrlToBytes } from './utils';
 import { isPerfLogEnabled, perfLog } from '../perfLogger';
 
 // 配置 pdfjs-dist Worker（Vite 打包会将其解析为静态资源 URL）
@@ -342,16 +342,6 @@ function acquireCachedPdfEntry(bytes: Uint8Array): CachedPdfEntry {
 }
 
 /**
- * 获取缓存的 pdfjs-dist PDFDocumentProxy（LRU 缓存最近 10 份文档）。
- * @deprecated 优先使用 `withCachedPdfDocument` 以维护 `activeUsers` 引用计数，避免并发淘汰期间被销毁。
- */
-export async function getCachedPdfDocument(bytes: Uint8Array): Promise<pdfjsLib.PDFDocumentProxy> {
-  const entry = acquireCachedPdfEntry(bytes);
-  entry.lastUsed = Date.now();
-  return await entry.promise;
-}
-
-/**
  * 主动清空 PDF 文档代理与缩略图缓存并释放底层 Worker 资源。
  */
 export async function clearPdfDocumentCache(): Promise<void> {
@@ -416,6 +406,29 @@ export function cancelCanvasRenderTask(canvas: HTMLCanvasElement | null, reason 
 }
 
 /* ===================== 基础元信息、页面 Canvas 与缩略图渲染 ===================== */
+
+/**
+ * 极速读取 PDF 页数（0 次 `getPage`，阅后立即 `destroy` 不写入 10 槽位 `pdfDocumentCache`），
+ * 仅在后端未返回 `pageCount` 时作为前端完整性核验兜底。
+ */
+export async function readPdfPageCountFast(bytes: Uint8Array): Promise<number> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const loadingTask = pdfjsLib.getDocument({
+    data: copy,
+    cMapUrl: PDFJS_CMAP_URL,
+    cMapPacked: true,
+    standardFontDataUrl: PDFJS_STANDARD_FONT_URL,
+    wasmUrl: PDFJS_WASM_URL,
+    iccUrl: PDFJS_ICC_URL,
+  });
+  const doc = await loadingTask.promise;
+  try {
+    return doc.numPages;
+  } finally {
+    await doc.destroy().catch(() => {});
+  }
+}
 
 /**
  * 加载 PDF 元信息（页数与各页尺寸/旋转角度）。
@@ -695,13 +708,22 @@ export async function extractPageRegionsAsPng(
   bytes: Uint8Array,
   pageNumber: number,
   rects: CropRectNormalized[],
-  options?: { scale?: number; removeWhiteBg?: boolean; whiteThreshold?: number },
+  options?: {
+    scale?: number;
+    removeWhiteBg?: boolean;
+    whiteThreshold?: number;
+    /** 仅计算指纹/无需预览 dataUrl 时可传 false，省去大字符串 Base64 拼接 */
+    includeDataUrl?: boolean;
+  },
 ): Promise<ExtractedImageResult[]> {
   if (!rects || rects.length === 0) return [];
 
   const scale = options?.scale ?? 2.2;
   const removeWhiteBg = options?.removeWhiteBg ?? true;
   const whiteThreshold = options?.whiteThreshold ?? 232;
+  const includeDataUrl = options?.includeDataUrl ?? true;
+
+  await waitForPdfUiIdle();
 
   return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const safePage = Math.max(1, Math.min(pageNumber, doc.numPages));
@@ -750,10 +772,10 @@ export async function extractPageRegionsAsPng(
           cropCtx.putImageData(imgData, 0, 0);
         }
 
-        const dataUrl = cropCanvas.toDataURL('image/png');
+        const pngBytes = await canvasToPngBytesAsync(cropCanvas);
         results.push({
-          pngBytes: dataUrlToBytes(dataUrl),
-          dataUrl,
+          pngBytes,
+          dataUrl: includeDataUrl ? bytesToDataUrl(pngBytes, 'image/png') : '',
           width: sw,
           height: sh,
         });

@@ -15,11 +15,20 @@ use super::client::{
 };
 use super::logs::{base_name, list_log_center, log_app_label_and_base_url};
 use super::ENDPOINT_LOG_DOWNLOAD;
-use crate::db::{reject_symlink, Database};
+use crate::db::Database;
 use crate::models::{LogDownloadRequest, LogDownloadResponse};
 
 const MAX_LOG_RELOCATE: usize = 3;
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded;charset=UTF-8";
+
+async fn reject_symlink_async(path: &Path, message: &str) -> Result<(), String> {
+    if let Ok(meta) = tokio::fs::symlink_metadata(path).await {
+        if meta.file_type().is_symlink() {
+            return Err(message.to_string());
+        }
+    }
+    Ok(())
+}
 
 fn resolve_log_target_path(
     save_path: Option<&str>,
@@ -142,7 +151,7 @@ pub async fn download_log_file(
     let target_path =
         resolve_log_target_path(req.save_path.as_deref(), center_flag, instance, &file_name);
 
-    reject_symlink(&target_path, "目标日志路径不能是符号链接")?;
+    reject_symlink_async(&target_path, "目标日志路径不能是符号链接").await?;
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent)

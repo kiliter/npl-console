@@ -11,6 +11,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useAppStore } from '../../store/appStore';
+import { validateMonthRange } from '../../components/Query/MonthRangePicker';
 import { deleteQueryHistory, extractErrorMessage, queryWorks } from '../../lib/ipc';
 import { copyTextToClipboard } from '../../lib/platform';
 import type { JsonRecord, QueryHistoryEntry } from '../../types/ipc';
@@ -66,6 +67,14 @@ export const WorkQueryPage: React.FC = () => {
   const [subTab, setSubTab] = useState<WorkSubTab>('details');
   const [detailFilter, setDetailFilter] = useState<string>('');
   const [uploadModalOpen, setUploadModalOpen] = useState<boolean>(false);
+  // 当前选中工单生命周期内已访问的子 Tab 集合（切换工单即自动重置释放，同单切 Tab 零重载）
+  const [visitedByCase, setVisitedByCase] = useState<{
+    caseNo: string;
+    tabs: Set<WorkSubTab>;
+  }>(() => ({
+    caseNo: '',
+    tabs: new Set<WorkSubTab>(['details']),
+  }));
 
   const querySeqRef = useRef(0);
   const mountedRef = useRef(true);
@@ -73,7 +82,7 @@ export const WorkQueryPage: React.FC = () => {
 
   const getCachedCasePictures = useCallback(
     (targetCaseNo: string) => casePicturesCacheRef.current.get(targetCaseNo),
-    []
+    [],
   );
 
   const handleCacheCasePictures = useCallback((targetCaseNo: string, rows: JsonRecord[]) => {
@@ -94,17 +103,39 @@ export const WorkQueryPage: React.FC = () => {
     return works.find((w) => String(w.caseNo ?? '').trim() === selectedCaseNo) ?? works[0];
   }, [works, selectedCaseNo]);
 
+  const activeCaseNo = activeWork ? String(activeWork.caseNo ?? '').trim() : '';
+
+  useEffect(() => {
+    if (!activeCaseNo) return;
+    setVisitedByCase((prev) => {
+      if (prev.caseNo !== activeCaseNo) {
+        return { caseNo: activeCaseNo, tabs: new Set<WorkSubTab>([subTab]) };
+      }
+      if (prev.tabs.has(subTab)) return prev;
+      const next = new Set(prev.tabs);
+      next.add(subTab);
+      return { caseNo: activeCaseNo, tabs: next };
+    });
+  }, [activeCaseNo, subTab]);
+
+  const visitedTabs = useMemo<ReadonlySet<WorkSubTab>>(() => {
+    if (visitedByCase.caseNo === activeCaseNo) {
+      if (visitedByCase.tabs.has(subTab)) return visitedByCase.tabs;
+      const next = new Set(visitedByCase.tabs);
+      next.add(subTab);
+      return next;
+    }
+    return new Set<WorkSubTab>([subTab]);
+  }, [activeCaseNo, subTab, visitedByCase]);
+
   const executeQuery = useCallback(
-    async (
-      override?: {
-        field: QueryField;
-        value: string;
-        startMonth: string;
-        endMonth: string;
-        rangeMode: boolean;
-      },
-      forceRefresh = false
-    ) => {
+    async (override?: {
+      field: QueryField;
+      value: string;
+      startMonth: string;
+      endMonth: string;
+      rangeMode: boolean;
+    }) => {
       const qField = override?.field ?? field;
       const qVal = (override?.value ?? value).trim();
       const qStart = override?.startMonth ?? startMonth;
@@ -116,18 +147,26 @@ export const WorkQueryPage: React.FC = () => {
         return;
       }
 
+      const isCaseNo = qField === 'caseNo';
+      if (!isCaseNo) {
+        const rangeErr = validateMonthRange(qStart, qEnd, qRange);
+        if (rangeErr) {
+          showToast(rangeErr, true);
+          return;
+        }
+      }
+
       const seq = ++querySeqRef.current;
       setLoading(true);
       setHistoryOpen(false);
       try {
-        const isCaseNo = qField === 'caseNo';
         const res = await queryWorks({
           field: qField,
           value: qVal,
           startMonth: isCaseNo ? '' : qStart,
           endMonth: isCaseNo ? '' : qRange ? qEnd : qStart,
           rangeMode: isCaseNo ? false : qRange,
-          forceRefresh,
+          recordHistory: true,
         });
         if (!mountedRef.current || seq !== querySeqRef.current) return;
         void refreshLogs();
@@ -139,7 +178,7 @@ export const WorkQueryPage: React.FC = () => {
         if (res.works.length > 0) {
           setSelectedCaseNo(String(res.works[0].caseNo ?? '').trim());
           showToast(
-            `查询完成 · 共 ${res.works.length} 份工单${res.failures.length ? `（${res.failures.length} 个月份失败）` : ''}`
+            `查询完成 · 共 ${res.works.length} 份工单${res.failures.length ? `（${res.failures.length} 个月份失败）` : ''}`,
           );
         } else {
           setSelectedCaseNo('');
@@ -154,15 +193,12 @@ export const WorkQueryPage: React.FC = () => {
         }
       }
     },
-    [endMonth, field, rangeMode, refreshLogs, refreshQueryHistory, showToast, startMonth, value]
+    [endMonth, field, rangeMode, refreshLogs, refreshQueryHistory, showToast, startMonth, value],
   );
 
-  const handleRunQuery = useCallback(
-    (forceRefresh = false) => {
-      void executeQuery(undefined, forceRefresh);
-    },
-    [executeQuery]
-  );
+  const handleRunQuery = useCallback(() => {
+    void executeQuery(undefined);
+  }, [executeQuery]);
 
   useEffect(() => {
     if (!workQueryPreset) return;
@@ -212,7 +248,7 @@ export const WorkQueryPage: React.FC = () => {
         rangeMode: entry.rangeMode,
       });
     },
-    [executeQuery]
+    [executeQuery],
   );
 
   const handleDeleteHistory = useCallback(
@@ -222,7 +258,7 @@ export const WorkQueryPage: React.FC = () => {
         .then(() => refreshQueryHistory())
         .catch((err) => showToast(`删除历史失败：${extractErrorMessage(err)}`, true));
     },
-    [refreshQueryHistory, showToast]
+    [refreshQueryHistory, showToast],
   );
 
   const handleQuickRange = useCallback((months: number) => {
@@ -244,7 +280,7 @@ export const WorkQueryPage: React.FC = () => {
         return [...prev, caseNo];
       });
     },
-    [showToast]
+    [showToast],
   );
 
   const handleClearPicked = useCallback(() => setPickedCases([]), []);
@@ -271,10 +307,35 @@ export const WorkQueryPage: React.FC = () => {
         .then(() => showToast(`已复制${label}：${text.slice(0, 42)}`))
         .catch(() => showToast('复制失败', true));
     },
-    [showToast]
+    [showToast],
   );
 
-  const activeCaseNo = activeWork ? String(activeWork.caseNo ?? '').trim() : '';
+  const handleQuickQueryFromDetail = useCallback(
+    (qField: QueryField, qVal: string) => {
+      setField(qField);
+      setValue(qVal);
+      if (qField === 'caseNo') {
+        void executeQuery({ field: qField, value: qVal, startMonth, endMonth, rangeMode: false });
+      } else {
+        const range = getRecentMonthsRange(3);
+        setRangeMode(true);
+        setStartMonth(range.startMonth);
+        setEndMonth(range.endMonth);
+        void executeQuery({
+          field: qField,
+          value: qVal,
+          startMonth: range.startMonth,
+          endMonth: range.endMonth,
+          rangeMode: true,
+        });
+      }
+    },
+    [endMonth, executeQuery, startMonth],
+  );
+
+  const handleCloseUploadModal = useCallback(() => setUploadModalOpen(false), []);
+  const handleOpenUploadModal = useCallback(() => setUploadModalOpen(true), []);
+
   const targetBucket = activeWork
     ? settings.bucket.trim() ||
       (activeWork.regionCode ? `receipt${String(activeWork.regionCode)}` : '—')
@@ -376,73 +437,82 @@ export const WorkQueryPage: React.FC = () => {
               </div>
             </div>
           </div>
-        ) : subTab === 'details' ? (
-          <WorkOrderDetailTab
-            activeWork={activeWork}
-            activeCaseNo={activeCaseNo}
-            targetBucket={targetBucket}
-            detailFilter={detailFilter}
-            onDetailFilterChange={setDetailFilter}
-            onCopyField={copyField}
-            onQuickQuery={(qField, qVal) => {
-              setField(qField);
-              setValue(qVal);
-              if (qField === 'caseNo') {
-                void executeQuery({ field: qField, value: qVal, startMonth, endMonth, rangeMode: false });
-              } else {
-                const range = getRecentMonthsRange(3);
-                setRangeMode(true);
-                setStartMonth(range.startMonth);
-                setEndMonth(range.endMonth);
-                void executeQuery({
-                  field: qField,
-                  value: qVal,
-                  startMonth: range.startMonth,
-                  endMonth: range.endMonth,
-                  rangeMode: true,
-                });
-              }
-            }}
-            onSendToTableQuery={sendToTableQuery}
-          />
-        ) : subTab === 'pdf' ? (
-          <div className="sec-fill">
-            <WorkPdfPanel
-              key={`pdf-${activeCaseNo}`}
-              work={activeWork}
-              uploadModalOpen={uploadModalOpen}
-              onCloseUploadModal={() => setUploadModalOpen(false)}
-              onOpenUploadModal={() => setUploadModalOpen(true)}
-            />
-          </div>
-        ) : subTab === 'message' ? (
-          <div className="sec-fill">
-            <WorkMessagePanel key={`msg-${activeCaseNo}`} work={activeWork} />
-          </div>
-        ) : subTab === 'sign' ? (
-          <div className="sec-fill">
-            <WorkGalleryPanel key={`sign-${activeCaseNo}`} work={activeWork} category="sign" />
-          </div>
-        ) : subTab === 'picture' ? (
-          <div className="sec-fill">
-            <WorkGalleryPanel
-              key={`picture-${activeCaseNo}`}
-              work={activeWork}
-              category="picture"
-              getCachedCasePictures={getCachedCasePictures}
-              onCacheCasePictures={handleCacheCasePictures}
-            />
-          </div>
         ) : (
-          <div className="sec-fill">
-            <WorkGalleryPanel
-              key={`extra-picture-${activeCaseNo}`}
-              work={activeWork}
-              category="extraPicture"
-              getCachedCasePictures={getCachedCasePictures}
-              onCacheCasePictures={handleCacheCasePictures}
-            />
-          </div>
+          <React.Fragment key={activeCaseNo}>
+            {visitedTabs.has('details') && (
+              <div
+                className="sec-fill"
+                style={subTab === 'details' ? undefined : { display: 'none' }}
+              >
+                <WorkOrderDetailTab
+                  activeWork={activeWork}
+                  activeCaseNo={activeCaseNo}
+                  targetBucket={targetBucket}
+                  detailFilter={detailFilter}
+                  onDetailFilterChange={setDetailFilter}
+                  onCopyField={copyField}
+                  onQuickQuery={handleQuickQueryFromDetail}
+                  onSendToTableQuery={sendToTableQuery}
+                />
+              </div>
+            )}
+            {visitedTabs.has('pdf') && (
+              <div
+                className="sec-fill"
+                style={subTab === 'pdf' ? undefined : { display: 'none' }}
+              >
+                <WorkPdfPanel
+                  work={activeWork}
+                  isActiveTab={subTab === 'pdf'}
+                  uploadModalOpen={uploadModalOpen}
+                  onCloseUploadModal={handleCloseUploadModal}
+                  onOpenUploadModal={handleOpenUploadModal}
+                />
+              </div>
+            )}
+            {visitedTabs.has('message') && (
+              <div
+                className="sec-fill"
+                style={subTab === 'message' ? undefined : { display: 'none' }}
+              >
+                <WorkMessagePanel work={activeWork} />
+              </div>
+            )}
+            {visitedTabs.has('sign') && (
+              <div
+                className="sec-fill"
+                style={subTab === 'sign' ? undefined : { display: 'none' }}
+              >
+                <WorkGalleryPanel work={activeWork} category="sign" />
+              </div>
+            )}
+            {visitedTabs.has('picture') && (
+              <div
+                className="sec-fill"
+                style={subTab === 'picture' ? undefined : { display: 'none' }}
+              >
+                <WorkGalleryPanel
+                  work={activeWork}
+                  category="picture"
+                  getCachedCasePictures={getCachedCasePictures}
+                  onCacheCasePictures={handleCacheCasePictures}
+                />
+              </div>
+            )}
+            {visitedTabs.has('extraPicture') && (
+              <div
+                className="sec-fill"
+                style={subTab === 'extraPicture' ? undefined : { display: 'none' }}
+              >
+                <WorkGalleryPanel
+                  work={activeWork}
+                  category="extraPicture"
+                  getCachedCasePictures={getCachedCasePictures}
+                  onCacheCasePictures={handleCacheCasePictures}
+                />
+              </div>
+            )}
+          </React.Fragment>
         )}
       </section>
     </div>

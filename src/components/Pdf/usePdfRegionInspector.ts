@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { extractErrorMessage, formatByteSize } from '../../lib/ipc';
 import { copyTextToClipboard, sanitizeFileName } from '../../lib/platform';
-import { extractRegionAsPng, type CropRectNormalized } from '../../lib/pdfEngine';
+import { bytesToBase64, extractRegionAsPng, type CropRectNormalized } from '../../lib/pdfEngine';
 
 export interface PdfRegionActionPayload {
   bytes: Uint8Array;
@@ -53,7 +53,16 @@ export function usePdfRegionInspector(showToast: (msg: string, isError?: boolean
 
   const closeInspect = useCallback(() => {
     inspectSeqRef.current += 1;
-    setInspectState((prev) => ({ ...prev, open: false }));
+    // 关闭检视器瞬间清空数 MB 高清图像字节与 DataURL，彻底杜绝后台常驻滞留
+    setInspectState({
+      open: false,
+      loading: false,
+      error: null,
+      title: '',
+      subtitle: '',
+      dataUrl: undefined,
+      bytes: undefined,
+    });
   }, []);
 
   const inspectRegion = useCallback((payload: PdfRegionActionPayload) => {
@@ -78,13 +87,14 @@ export function usePdfRegionInspector(showToast: (msg: string, isError?: boolean
     void extractRegionAsPng(payload.bytes, payload.pageIndex + 1, payload.rect, {
       scale: 2.6,
       removeWhiteBg: false,
+      includeDataUrl: false,
     })
       .then((extracted) => {
         if (!mountedRef.current || seq !== inspectSeqRef.current) return;
         setInspectState((prev) => ({
           ...prev,
           loading: false,
-          dataUrl: extracted.dataUrl,
+          dataUrl: undefined,
           bytes: extracted.pngBytes,
           pixelWidth: extracted.width,
           pixelHeight: extracted.height,
@@ -105,9 +115,10 @@ export function usePdfRegionInspector(showToast: (msg: string, isError?: boolean
       void extractRegionAsPng(payload.bytes, payload.pageIndex + 1, payload.rect, {
         scale: 2.6,
         removeWhiteBg: false,
+        includeDataUrl: false,
       })
         .then(async (extracted) => {
-          await copyTextToClipboard(extracted.dataUrl.replace(/^data:[^;]+;base64,/, ''));
+          await copyTextToClipboard(bytesToBase64(extracted.pngBytes));
           showToast(
             `已复制图片 Base64（${extracted.width}×${extracted.height} · ${formatByteSize(extracted.pngBytes.length)}）`,
           );

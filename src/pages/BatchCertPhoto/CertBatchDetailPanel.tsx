@@ -21,19 +21,19 @@ import {
   Search,
 } from 'lucide-react';
 import {
+  BatchComparePane,
   computeWheelZoomNext,
   PdfImageInspectModal,
   PdfOptimizeBadges,
   PdfZoomControl,
+  useBatchSyncScroll,
   usePdfRegionInspector,
+  type PdfOverlayHighlight,
 } from '../../components/Pdf';
 import { AppDataTable } from '../../components/Table/AppDataTable';
 import type { PdfAnalyzedPage } from '../../lib/pdfEngine';
 import { copyTextToClipboard } from '../../lib/platform';
 import type { CertBatchRunItemRecord, CertBatchRunSummary } from '../../types/ipc';
-import { BatchComparePane } from '../BatchRepair/BatchComparePane';
-import type { RepairItemCandidate } from '../BatchRepair/batchHelpers';
-import { useBatchSyncScroll } from '../BatchRepair/useBatchSyncScroll';
 import { certStatusMeta, type CertBatchOrderItem } from './certBatchHelpers';
 import { auditStatusMeta, type IdCardAuditStatus } from './idCardDefectAuditor';
 
@@ -56,7 +56,13 @@ interface CertBatchDetailPanelProps {
 }
 
 const EMPTY_NUMBER_SET: ReadonlySet<number> = new Set<number>();
-const EMPTY_PATCHED_LIST: RepairItemCandidate[] = [];
+const EMPTY_PATCHED_LIST: readonly PdfOverlayHighlight[] = [];
+const HISTORY_TABLE_SCROLL = { x: 1020 } as const;
+const HISTORY_TABLE_PAGINATION = {
+  defaultPageSize: 50,
+  showSizeChanger: true,
+  pageSizeOptions: [20, 50, 100],
+};
 
 const HISTORY_ITEM_COLUMNS: ColumnsType<CertBatchRunItemRecord> = [
   {
@@ -197,8 +203,8 @@ const CertBatchHistoryRunView: React.FC<{ run: CertBatchRunSummary }> = React.me
         rowKey={(r, idx) => `${r.orderNo}-${idx}`}
         columns={HISTORY_ITEM_COLUMNS}
         dataSource={run.items}
-        scroll={{ x: 'max-content' }}
-        pagination={{ defaultPageSize: 50, showSizeChanger: true, pageSizeOptions: [20, 50, 100] }}
+        scroll={HISTORY_TABLE_SCROLL}
+        pagination={HISTORY_TABLE_PAGINATION}
       />
     </Card>
   </div>
@@ -603,6 +609,19 @@ export const CertBatchDetailPanel: React.FC<CertBatchDetailPanelProps> = React.m
                 onCopyImageBase64={copyRegionBase64}
               />
             </div>
+          </div>
+        ) : selectedOrder.bytesOffloaded ? (
+          <div
+            className="batch-main"
+            style={{ justifyContent: 'center', alignItems: 'center', gap: 12 }}
+          >
+            <Spin size="large" />
+            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink)' }}>
+              长队列已自动释放该正常跳过单的内存缓存，正在按需恢复签字页预览…
+            </div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {selectedOrder.summary}
+            </Typography.Text>
           </div>
         ) : selectedOrder.status === 'running' || selectedOrder.status === 'pending' ? (
           <div

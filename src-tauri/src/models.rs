@@ -196,8 +196,9 @@ pub struct WorkQueryRequest {
     pub end_month: String,
     #[serde(default)]
     pub range_mode: bool,
+    /// 是否将该次查询记录进手工查询历史（默认 `None`/`true` 记录；批量自动修复流水线传 `false` 隔离）。
     #[serde(default)]
-    pub force_refresh: Option<bool>,
+    pub record_history: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +249,14 @@ pub struct ObsDownloadRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ObsDownloadResponse {
     pub bytes_base64: String,
+    pub size: usize,
+    pub detected_type: String,
+    pub content_type: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObsDownloadRawMeta {
     pub size: usize,
     pub detected_type: String,
     pub content_type: String,
@@ -342,6 +351,8 @@ pub struct ApiLogEntry {
     pub state: String,
     pub duration_ms: i64,
     pub response_body: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_omitted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -423,6 +434,23 @@ pub struct OptimizePdfRequest {
     pub limit_bytes: Option<usize>,
     #[serde(default)]
     pub start_level: Option<u8>,
+    #[serde(default)]
+    pub omit_unoptimized_bytes: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizePdfRawMeta {
+    pub level: u8,
+    pub label: String,
+    pub before_size: usize,
+    pub after_size: usize,
+    pub fonts_subset: usize,
+    pub objects_merged: usize,
+    pub lossy: bool,
+    pub fits: bool,
+    pub optimized: bool,
+    pub page_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

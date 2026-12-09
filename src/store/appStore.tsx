@@ -34,13 +34,18 @@ import {
   selectEnvironment,
 } from '../lib/ipc';
 import {
+  APP_THEMES,
+  inferEnvRiskLevel as inferEnvRiskFromText,
+  type EnvRiskLevel,
+} from '../constants/theme';
+import {
   InspectorAndToastProvider,
   useInspectorActions,
   useToastActions,
   type ToastState,
 } from './inspectorStore';
 
-export type { ToastState };
+export type { ToastState, EnvRiskLevel };
 export {
   useInspectorActions,
   useInspectorOpen,
@@ -48,8 +53,6 @@ export {
   useToastActions,
   useToastState,
 } from './inspectorStore';
-
-export type EnvRiskLevel = 'prod' | 'gray' | 'test';
 
 export interface EditorSeedPair {
   oldCaseNo: string;
@@ -141,33 +144,59 @@ export interface AppStoreContextValue {
   setRepairDirty: (dirty: boolean) => void;
 }
 
-const VALID_THEMES: ThemeId[] = ['crystal-aurora', 'glacier-mint', 'swiss-archival'];
+export interface AppConfigContextValue {
+  isDesktop: boolean;
+  settings: ConnectionSettings;
+  currentEnv: EnvironmentConfig;
+  envLevel: EnvRiskLevel;
+  theme: ThemeId;
+  keyStatus: KeyStatus;
+  reloadBootstrap: () => Promise<void>;
+  refreshLogs: () => Promise<void>;
+  clearLogs: () => Promise<void>;
+  refreshReuploadHistory: () => Promise<void>;
+  refreshBatchRuns: () => Promise<void>;
+  refreshCertBatchRuns: () => Promise<void>;
+  refreshQueryHistory: () => Promise<void>;
+  updateKeyStatus: (next: KeyStatus) => void;
+  saveConnectionSettings: (next: ConnectionSettings) => Promise<ConnectionSettings>;
+  switchEnvironment: (index: number) => Promise<ConnectionSettings>;
+  showToast: (msg: string, isError?: boolean) => void;
+  dismissToast: () => void;
+  setNav: (id: NavId) => void;
+  setTheme: (t: ThemeId) => Promise<void>;
+  setRailCollapsed: (v: boolean) => void;
+  toggleRail: () => void;
+  setInspectorOpen: (v: boolean) => void;
+  toggleInspector: () => void;
+  openSettings: () => void;
+  closeSettings: () => void;
+  openCmdPalette: () => void;
+  closeCmdPalette: () => void;
+  sendToEditor: (oldCaseNo: string, newCaseNo: string) => void;
+  clearEditorSeedPair: () => void;
+  sendToReupload: (preset: ReuploadPreset) => void;
+  clearReuploadPreset: () => void;
+  sendToWorkQuery: (
+    field: 'caseNo' | 'phoneNo' | 'sysAccept',
+    value: string,
+    autoRun?: boolean,
+  ) => void;
+  clearWorkQueryPreset: () => void;
+  sendToTableQuery: (preset: TableQueryPreset) => void;
+  clearTableQueryPreset: () => void;
+  setRepairDirty: (dirty: boolean) => void;
+}
+
+const VALID_THEMES: ThemeId[] = APP_THEMES.map((t) => t.id);
 
 export function inferEnvRiskLevel(env: EnvironmentConfig | undefined): EnvRiskLevel {
-  const text = `${env?.name ?? ''} ${env?.baseUrl ?? ''}`.toLowerCase();
-  if (
-    text.includes('测试') ||
-    text.includes('test') ||
-    text.includes('dev') ||
-    text.includes('联调') ||
-    text.includes('sit') ||
-    text.includes('uat')
-  ) {
-    return 'test';
-  }
-  if (
-    text.includes('灰度') ||
-    text.includes('gray') ||
-    text.includes('grey') ||
-    text.includes('预发') ||
-    text.includes('stage')
-  ) {
-    return 'gray';
-  }
-  return 'prod';
+  return inferEnvRiskFromText(`${env?.name ?? ''} ${env?.baseUrl ?? ''}`);
 }
 
 const AppStoreContext = createContext<AppStoreContextValue | null>(null);
+const AppConfigContext = createContext<AppConfigContextValue | null>(null);
+const ActiveNavContext = createContext<NavId>('work');
 
 const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { showToast, dismissToast } = useToastActions();
@@ -534,7 +563,92 @@ const AppStoreInnerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     ],
   );
 
-  return <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>;
+  const configValue = useMemo<AppConfigContextValue>(
+    () => ({
+      isDesktop,
+      settings,
+      currentEnv,
+      envLevel,
+      theme,
+      keyStatus: bootstrap.keyStatus,
+      reloadBootstrap,
+      refreshLogs,
+      clearLogs,
+      refreshReuploadHistory,
+      refreshBatchRuns,
+      refreshCertBatchRuns,
+      refreshQueryHistory,
+      updateKeyStatus,
+      saveConnectionSettings,
+      switchEnvironment,
+      showToast,
+      dismissToast,
+      setNav,
+      setTheme,
+      setRailCollapsed,
+      toggleRail,
+      setInspectorOpen,
+      toggleInspector,
+      openSettings,
+      closeSettings,
+      openCmdPalette,
+      closeCmdPalette,
+      sendToEditor,
+      clearEditorSeedPair,
+      sendToReupload,
+      clearReuploadPreset,
+      sendToWorkQuery,
+      clearWorkQueryPreset,
+      sendToTableQuery,
+      clearTableQueryPreset,
+      setRepairDirty,
+    }),
+    [
+      isDesktop,
+      settings,
+      currentEnv,
+      envLevel,
+      theme,
+      bootstrap.keyStatus,
+      reloadBootstrap,
+      refreshLogs,
+      clearLogs,
+      refreshReuploadHistory,
+      refreshBatchRuns,
+      refreshCertBatchRuns,
+      refreshQueryHistory,
+      updateKeyStatus,
+      saveConnectionSettings,
+      switchEnvironment,
+      showToast,
+      dismissToast,
+      setNav,
+      setTheme,
+      toggleRail,
+      setInspectorOpen,
+      toggleInspector,
+      openSettings,
+      closeSettings,
+      openCmdPalette,
+      closeCmdPalette,
+      sendToEditor,
+      clearEditorSeedPair,
+      sendToReupload,
+      clearReuploadPreset,
+      sendToWorkQuery,
+      clearWorkQueryPreset,
+      sendToTableQuery,
+      clearTableQueryPreset,
+    ],
+  );
+
+  return (
+    <ActiveNavContext.Provider value={nav}>
+      <AppConfigContext.Provider value={configValue}>
+        <AppStoreContext.Provider value={value}>{children}</AppStoreContext.Provider>
+      </AppConfigContext.Provider>
+    </ActiveNavContext.Provider>
+  );
 };
 
 export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => (
@@ -542,6 +656,22 @@ export const AppStoreProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     <AppStoreInnerProvider>{children}</AppStoreInnerProvider>
   </InspectorAndToastProvider>
 );
+
+export function useActiveNav(): NavId {
+  return useContext(ActiveNavContext);
+}
+
+/**
+ * 仅订阅低频全局连接配置与稳定动作回调（不随 nav / queryHistory / repairDirty / settingsOpen / cmdPaletteOpen 波动），
+ * 供重型 PDF / 报文 / 画廊与 Keep-Alive 保活子模块使用，彻底隔绝高频 UI 状态广播触发的隐藏树重渲染。
+ */
+export function useAppConfig(): AppConfigContextValue {
+  const ctx = useContext(AppConfigContext);
+  if (!ctx) {
+    throw new Error('useAppConfig 必须在 AppStoreProvider 内部使用');
+  }
+  return ctx;
+}
 
 export function useAppStore(): AppStoreContextValue {
   const ctx = useContext(AppStoreContext);

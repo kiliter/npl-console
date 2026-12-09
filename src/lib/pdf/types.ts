@@ -92,18 +92,6 @@ export type PdfPageOperation =
   | { type: 'duplicate'; pageIndex: number }
   | { type: 'delete'; pageIndex: number };
 
-export interface PdfEditSnapshot {
-  overlays: PlacedOverlay[];
-  pageOps: PdfPageOperation[];
-  erasedRegions?: ErasedRegion[];
-}
-
-export interface PdfEditHistoryState {
-  past: PdfEditSnapshot[];
-  present: PdfEditSnapshot;
-  future: PdfEditSnapshot[];
-}
-
 export interface AutoFillSuggestion {
   id: string;
   label: string;
@@ -245,3 +233,96 @@ export const SIGN_SLOT_LABELS = [
   '证件图片（左下）',
   '证件图片（右下）',
 ] as const;
+
+/** 爱知签字页 4 格证件/现场照标准归一化槽位（供自动补齐、编辑器与批量修复统一复用） */
+export const SIGN_PAGE_SLOTS: readonly CropRectNormalized[] = REPAIR_TEMPLATES.signSlots;
+
+export const SIGN_PAGE_SLOT_NAMES = [
+  '左上槽位（格1）',
+  '右上槽位（格2）',
+  '左下槽位（格3）',
+  '右下槽位（格4）',
+] as const;
+
+/** 签字页扩页时仅清空的中间 4 格图片展示区（保留原单页眉、业务文字与底部签字区） */
+export const SIGN_SLOT_ERASE_REGION: CropRectNormalized = {
+  x: 0.08,
+  y: 0.168,
+  width: 0.9,
+  height: 0.622,
+};
+
+/** 判断归一化图片矩形是否位于爱知签字页中间 4 格证件/现场照区域（排除顶部条码/Logo 与底部客户手写签名） */
+export function isSignatureSlotImage(rect: CropRectNormalized): boolean {
+  const cy = rect.y + rect.height * 0.5;
+  if (cy < 0.14 || cy > 0.785) return false;
+  if (rect.y >= 0.71) return false;
+  for (const slot of SIGN_PAGE_SLOTS) {
+    const inter = rectIntersectArea(rect, slot);
+    const minA = Math.min(rectArea(rect), rectArea(slot));
+    if (minA > 0 && inter / minA >= 0.25) return true;
+  }
+  return cy >= 0.15 && cy <= 0.77;
+}
+
+/** 将具有给定像素宽高的图片等比内接放置到目标归一化槽位框内并居中 */
+export function fitImageIntoSlot(
+  slot: CropRectNormalized,
+  imgPixelW: number,
+  imgPixelH: number,
+  pageWidthPt: number,
+  pageHeightPt: number,
+  paddingRatio = 0.03,
+): CropRectNormalized {
+  const safePageW = Math.max(1, pageWidthPt);
+  const safePageH = Math.max(1, pageHeightPt);
+  const padX = slot.width * paddingRatio;
+  const padY = slot.height * paddingRatio;
+  const boxX = slot.x + padX;
+  const boxY = slot.y + padY;
+  const boxW = Math.max(0.04, slot.width - padX * 2);
+  const boxH = Math.max(0.04, slot.height - padY * 2);
+
+  const boxWidthPt = boxW * safePageW;
+  const boxHeightPt = boxH * safePageH;
+  const imgAspect =
+    imgPixelW > 0 && imgPixelH > 0 ? imgPixelW / imgPixelH : boxWidthPt / boxHeightPt;
+  const boxAspect = boxWidthPt / Math.max(1, boxHeightPt);
+
+  let finalWidthPt = boxWidthPt;
+  let finalHeightPt = boxHeightPt;
+  if (imgAspect > boxAspect) {
+    finalWidthPt = boxWidthPt;
+    finalHeightPt = boxWidthPt / imgAspect;
+  } else {
+    finalHeightPt = boxHeightPt;
+    finalWidthPt = boxHeightPt * imgAspect;
+  }
+
+  const finalW = finalWidthPt / safePageW;
+  const finalH = finalHeightPt / safePageH;
+  return clampRectNormalized({
+    x: boxX + (boxW - finalW) * 0.5,
+    y: boxY + (boxH - finalH) * 0.5,
+    width: finalW,
+    height: finalH,
+  });
+}
+
+/** 按物理 pt 尺寸比例将来源页上的归一化矩形等位映射到目标页 */
+export function mapSameSpotRect(
+  sourceRect: CropRectNormalized,
+  fromPage: Pick<PdfAnalyzedPage, 'widthPt' | 'heightPt'>,
+  toPage: Pick<PdfAnalyzedPage, 'widthPt' | 'heightPt'>,
+): CropRectNormalized {
+  const fromW = Math.max(1, fromPage.widthPt);
+  const fromH = Math.max(1, fromPage.heightPt);
+  const toW = Math.max(1, toPage.widthPt);
+  const toH = Math.max(1, toPage.heightPt);
+  return clampRectNormalized({
+    x: (sourceRect.x * fromW) / toW,
+    y: (sourceRect.y * fromH) / toH,
+    width: (sourceRect.width * fromW) / toW,
+    height: (sourceRect.height * fromH) / toH,
+  });
+}

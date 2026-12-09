@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import { Button, Space, Tag, Tooltip } from 'antd';
 import {
   Copy,
@@ -60,6 +60,78 @@ export interface EditorTargetPageItemProps {
   onPageRendered: () => void;
 }
 
+const EVICT_DISTANCE = 5;
+
+function areEditorTargetPageItemPropsEqual(
+  prev: EditorTargetPageItemProps,
+  next: EditorTargetPageItemProps,
+): boolean {
+  if (
+    prev.pdfBytes !== next.pdfBytes ||
+    prev.docToken !== next.docToken ||
+    prev.page !== next.page ||
+    prev.totalPages !== next.totalPages ||
+    prev.zoomScale !== next.zoomScale ||
+    prev.isPadded !== next.isPadded ||
+    prev.pageOverlays !== next.pageOverlays ||
+    prev.pageErasedRegions !== next.pageErasedRegions ||
+    prev.assetMap !== next.assetMap ||
+    prev.scrollRootRef !== next.scrollRootRef ||
+    prev.setWrapperRef !== next.setWrapperRef ||
+    prev.setPaperRef !== next.setPaperRef ||
+    prev.onRotatePage !== next.onRotatePage ||
+    prev.onDuplicatePage !== next.onDuplicatePage ||
+    prev.onSelectOverlay !== next.onSelectOverlay ||
+    prev.onSelectTargetNativeImg !== next.onSelectTargetNativeImg ||
+    prev.onStartOverlayDrag !== next.onStartOverlayDrag ||
+    prev.onInspectOverlay !== next.onInspectOverlay ||
+    prev.onFlipOverlayHorizontal !== next.onFlipOverlayHorizontal ||
+    prev.onDuplicateOverlay !== next.onDuplicateOverlay ||
+    prev.onToggleOverlayWhiteBg !== next.onToggleOverlayWhiteBg ||
+    prev.onDeleteOverlay !== next.onDeleteOverlay ||
+    prev.onInspectTargetImage !== next.onInspectTargetImage ||
+    prev.onCopyTargetImageBase64 !== next.onCopyTargetImageBase64 ||
+    prev.onExtractTargetImageToShared !== next.onExtractTargetImageToShared ||
+    prev.onDeleteTargetImage !== next.onDeleteTargetImage ||
+    prev.onRestoreErasedRegion !== next.onRestoreErasedRegion ||
+    prev.onRestorePageErasedRegions !== next.onRestorePageErasedRegions ||
+    prev.onPageRendered !== next.onPageRendered
+  ) {
+    return false;
+  }
+
+  if (prev.selectedOverlayId !== next.selectedOverlayId) {
+    const prevOnPage =
+      prev.selectedOverlayId !== null &&
+      prev.pageOverlays.some((ov) => ov.id === prev.selectedOverlayId);
+    const nextOnPage =
+      next.selectedOverlayId !== null &&
+      next.pageOverlays.some((ov) => ov.id === next.selectedOverlayId);
+    if (prevOnPage || nextOnPage) return false;
+  }
+
+  const prevNativeId =
+    prev.selectedTargetNativeImg?.pageIndex === prev.page.pageIndex
+      ? prev.selectedTargetNativeImg.image.id
+      : null;
+  const nextNativeId =
+    next.selectedTargetNativeImg?.pageIndex === next.page.pageIndex
+      ? next.selectedTargetNativeImg.image.id
+      : null;
+  if (prevNativeId !== nextNativeId) return false;
+
+  const pageNum = next.page.pageIndex + 1;
+  const prevIsActive = prev.activePage === pageNum;
+  const nextIsActive = next.activePage === pageNum;
+  if (prevIsActive !== nextIsActive) return false;
+
+  const prevInKeep = Math.abs(prev.activePage - pageNum) <= EVICT_DISTANCE;
+  const nextInKeep = Math.abs(next.activePage - pageNum) <= EVICT_DISTANCE;
+  if (prevInKeep !== nextInKeep) return false;
+
+  return true;
+}
+
 export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.memo(
   ({
     pdfBytes,
@@ -99,6 +171,14 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
       selectedTargetNativeImg?.pageIndex === page.pageIndex
         ? selectedTargetNativeImg.image.id
         : null;
+
+    const handleSelectNativeImg = useCallback(
+      (img: PdfDetectedImage | null) => {
+        if (img) onSelectOverlay(null);
+        onSelectTargetNativeImg(img ? { pageIndex: page.pageIndex, image: img } : null);
+      },
+      [onSelectOverlay, onSelectTargetNativeImg, page.pageIndex],
+    );
 
     const kindMeta = PDF_PAGE_KIND_META[page.kind];
     const expectedW = Math.max(140, Math.round(page.widthPt * zoomScale));
@@ -203,6 +283,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
           gap: 6,
           minWidth: '100%',
           width: 'max-content',
+          contain: 'layout style',
         }}
       >
         {/* 页面类型标头 */}
@@ -301,10 +382,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
             images={page.images}
             pageErasedRegions={pageErasedRegions}
             selectedNativeImgId={selectedNativeImgId}
-            onSelectNativeImg={(img) => {
-              if (img) onSelectOverlay(null);
-              onSelectTargetNativeImg(img ? { pageIndex: page.pageIndex, image: img } : null);
-            }}
+            onSelectNativeImg={handleSelectNativeImg}
             onInspectTargetImage={onInspectTargetImage}
             onCopyTargetImageBase64={onCopyTargetImageBase64}
             onExtractTargetImageToShared={onExtractTargetImageToShared}
@@ -455,6 +533,7 @@ export const EditorTargetPageItem: React.FC<EditorTargetPageItemProps> = React.m
       </div>
     );
   },
+  areEditorTargetPageItemPropsEqual,
 );
 
 EditorTargetPageItem.displayName = 'EditorTargetPageItem';

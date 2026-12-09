@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ConnectionSettings } from '../../types/ipc';
 import {
-  downloadObsFile,
+  downloadObsFileBytes,
   extractErrorMessage,
   formatByteSize,
   queryWorks,
@@ -10,14 +10,132 @@ import {
 import {
   alignSignaturePages,
   analyzePdfDocument,
-  base64ToBytes,
   composeEditedPdf,
-  loadPdfMeta,
+  type CropRectNormalized,
   type PdfAnalyzedPage,
+  type PdfDocumentMeta,
   type PdfPageOperation,
 } from '../../lib/pdfEngine';
-import { formatSignatureAlignTagText } from './editorHelpers';
+import { clamp, formatSignatureAlignTagText, rotateRect90Cw } from './editorHelpers';
 import type { LoadedPdfDoc, SignatureAlignInfo } from './types';
+
+function deriveMetaFromAnalyzed(pages: PdfAnalyzedPage[]): PdfDocumentMeta {
+  return {
+    pageCount: pages.length,
+    pages: pages.map((p, idx) => ({
+      pageNumber: idx + 1,
+      width: p.widthPt,
+      height: p.heightPt,
+      rotation: 0,
+    })),
+  };
+}
+
+function rotateCropRect(rect: CropRectNormalized, deltaDegrees: 90 | -90 | 180): CropRectNormalized {
+  if (deltaDegrees === 90) {
+    return rotateRect90Cw(rect);
+  }
+  if (deltaDegrees === 180) {
+    return {
+      x: clamp(1 - rect.x - rect.width, 0, 1),
+      y: clamp(1 - rect.y - rect.height, 0, 1),
+      width: rect.width,
+      height: rect.height,
+    };
+  }
+  // -90°（逆时针 90° = 连续 3 次顺时针 90°）
+  return {
+    x: clamp(rect.y, 0, 1),
+    y: clamp(1 - rect.x - rect.width, 0, 1),
+    width: rect.height,
+    height: rect.width,
+  };
+}
+
+/**
+ * 基于已分析页面列表原地派生应用 `pageOps`（旋转/复制/删除）后的页面元数据，
+ * 彻底消除合成预览后二次调用 `analyzePdfDocument(composed)` 的整本光栅化开销。
+ */
+function applyPageOpsToAnalyzedPages(
+  sourcePages: PdfAnalyzedPage[],
+  ops: PdfPageOperation[],
+): PdfAnalyzedPage[] {
+  const working = sourcePages.map((p) => ({
+    ...p,
+    images: p.images.map((img) => ({ ...img, rect: { ...img.rect } })),
+  }));
+
+  for (const op of ops) {
+    const count = working.length;
+    if (op.pageIndex < 0 || op.pageIndex >= count) continue;
+
+    if (op.type === 'rotate') {
+      const target = working[op.pageIndex];
+      const swapAxes = op.deltaDegrees === 90 || op.deltaDegrees === -90;
+      working[op.pageIndex] = {
+        ...target,
+        widthPt: swapAxes ? target.heightPt : target.widthPt,
+        heightPt: swapAxes ? target.widthPt : target.heightPt,
+        images: target.images.map((img) => ({
+          ...img,
+          rect: rotateCropRect(img.rect, op.deltaDegrees),
+        })),
+      };
+    } else if (op.type === 'duplicate') {
+      const target = working[op.pageIndex];
+      const cloned: PdfAnalyzedPage = {
+        ...target,
+        images: target.images.map((img) => ({ ...img, rect: { ...img.rect } })),
+      };
+      working.splice(op.pageIndex + 1, 0, cloned);
+    } else if (op.type === 'delete' && count > 1) {
+      working.splice(op.pageIndex, 1);
+    }
+  }
+
+  return working.map((page, nextPageIdx) => ({
+    ...page,
+    pageIndex: nextPageIdx,
+    images: page.images.map((img, objIdx) => ({
+      ...img,
+      pageIndex: nextPageIdx,
+      id: img.id
+        ? img.id.replace(/^p\d+-/, `p${nextPageIdx}-`)
+        : `p${nextPageIdx}-img-${objIdx}`,
+    })),
+  }));
+}
+
+/**
+ * 同步根据 `pageOps`（复制/删除页）追踪自动补齐签字页角标 `paddedPageIndices` 的最新页码位置，
+ * 避免在前序页执行「复制本页」或「删除页」后“补”字角标发生页码错位。
+ */
+function applyPageOpsToPaddedIndices(
+  basePaddedIndices: readonly number[] | undefined,
+  totalBasePages: number,
+  ops: readonly PdfPageOperation[],
+): number[] {
+  if (!basePaddedIndices || basePaddedIndices.length === 0) return [];
+  if (ops.length === 0) return [...basePaddedIndices];
+  const baseSet = new Set(basePaddedIndices);
+  const flags: boolean[] = Array.from({ length: totalBasePages }, (_, idx) => baseSet.has(idx));
+
+  for (const op of ops) {
+    const count = flags.length;
+    if (op.pageIndex < 0 || op.pageIndex >= count) continue;
+    if (op.type === 'duplicate') {
+      flags.splice(op.pageIndex + 1, 0, false);
+    } else if (op.type === 'delete' && count > 1) {
+      flags.splice(op.pageIndex, 1);
+    }
+  }
+
+  const out: number[] = [];
+  for (let i = 0; i < flags.length; i += 1) {
+    if (flags[i]) out.push(i);
+  }
+  return out;
+}
 
 export interface UseEditorDocumentsOptions {
   settings: ConnectionSettings;
@@ -114,7 +232,7 @@ export function useEditorDocuments({
                   ...prev,
                   bytes: aligned.oldBytes,
                   analyzedPages: aligned.oldPages,
-                  meta: { ...prev.meta, pageCount: aligned.oldPages.length },
+                  meta: deriveMetaFromAnalyzed(aligned.oldPages),
                   docToken: nextToken,
                   alignedAddedPages: (prev.alignedAddedPages ?? 0) + res.addedPages,
                   paddedPageIndices: paddedIndices,
@@ -129,7 +247,7 @@ export function useEditorDocuments({
                   ...prev,
                   bytes: aligned.newBytes,
                   analyzedPages: aligned.newPages,
-                  meta: { ...prev.meta, pageCount: aligned.newPages.length },
+                  meta: deriveMetaFromAnalyzed(aligned.newPages),
                   docToken: nextToken,
                   alignedAddedPages: (prev.alignedAddedPages ?? 0) + res.addedPages,
                   paddedPageIndices: paddedIndices,
@@ -190,6 +308,7 @@ export function useEditorDocuments({
           startMonth: '',
           endMonth: '',
           rangeMode: false,
+          recordHistory: false,
         });
         if (!mountedRef.current || seq !== seqRef.current) return;
         const work = res.works[0];
@@ -200,11 +319,17 @@ export function useEditorDocuments({
         const ext8 = String(work.ext8 ?? '0').trim() || '0';
         const regionCode = String(work.regionCode ?? '').trim();
 
-        const obs = await downloadObsFile({ bucketName, objectName, ext8, expectedKind: 'pdf' });
+        const obs = await downloadObsFileBytes({
+          bucketName,
+          objectName,
+          ext8,
+          expectedKind: 'pdf',
+        });
         if (!mountedRef.current || seq !== seqRef.current) return;
-        const bytes = base64ToBytes(obs.bytesBase64);
-        const [meta, analyzed] = await Promise.all([loadPdfMeta(bytes), analyzePdfDocument(bytes)]);
+        // 单次调用 analyzePdfDocument（不与 loadPdfMeta 并发抢占引用计数，确保每页 page.cleanup() 100% 生效）
+        const analyzed = await analyzePdfDocument(obs.bytes);
         if (!mountedRef.current || seq !== seqRef.current) return;
+        const meta = deriveMetaFromAnalyzed(analyzed.pages);
         const loaded: LoadedPdfDoc = {
           caseNo: String(work.caseNo ?? caseNo),
           bucketName,
@@ -212,8 +337,8 @@ export function useEditorDocuments({
           ext8,
           regionCode,
           sourceKind: 'obs',
-          bytes,
-          originalBytes: bytes,
+          bytes: obs.bytes,
+          originalBytes: obs.bytes,
           meta,
           analyzedPages: analyzed.pages,
           docToken: ++docTokenCounterRef.current,
@@ -222,7 +347,7 @@ export function useEditorDocuments({
         applyLoadedDoc(side, loaded);
         const totalImgs = analyzed.pages.reduce((sum, p) => sum + p.images.length, 0);
         showToast(
-          `已加载${side === 'old' ? '老单' : '新单'} ${loaded.caseNo}（${meta.pageCount} 页 · ${totalImgs} 张内嵌图 · ${formatByteSize(bytes.length)}）`,
+          `已加载${side === 'old' ? '老单' : '新单'} ${loaded.caseNo}（${meta.pageCount} 页 · ${totalImgs} 张内嵌图 · ${formatByteSize(obs.bytes.length)}）`,
         );
         void refreshLogs();
       } catch (err) {
@@ -266,8 +391,9 @@ export function useEditorDocuments({
       try {
         const bytes = new Uint8Array(await file.arrayBuffer());
         if (!mountedRef.current || seq !== seqRef.current) return;
-        const [meta, analyzed] = await Promise.all([loadPdfMeta(bytes), analyzePdfDocument(bytes)]);
+        const analyzed = await analyzePdfDocument(bytes);
         if (!mountedRef.current || seq !== seqRef.current) return;
+        const meta = deriveMetaFromAnalyzed(analyzed.pages);
         const baseName = file.name.replace(/\.pdf$/i, '');
         const loaded: LoadedPdfDoc = {
           caseNo: baseName,
@@ -297,7 +423,7 @@ export function useEditorDocuments({
     [settings.bucket, applyLoadedDoc, showToast],
   );
 
-  // 应用 pageOps 生成目标预览字节与页面列表
+  // 应用 pageOps 生成目标预览字节并原地派生页面列表（零二次 analyzePdfDocument）
   useEffect(() => {
     let cancelled = false;
     if (!newDoc) {
@@ -317,12 +443,12 @@ export function useEditorDocuments({
           return;
         }
         const composed = await composeEditedPdf(newDoc.bytes, [], pageOps);
-        const analyzed = await analyzePdfDocument(composed);
+        const transformedPages = applyPageOpsToAnalyzedPages(newDoc.analyzedPages, pageOps);
         if (!cancelled) {
           setWorkingTargetBytes(composed);
-          setWorkingTargetPages(analyzed.pages);
+          setWorkingTargetPages(transformedPages);
           setWorkingTargetToken(++docTokenCounterRef.current);
-          setNewPage((prev) => Math.min(prev, Math.max(1, analyzed.pageCount)));
+          setNewPage((prev) => Math.min(prev, Math.max(1, transformedPages.length)));
         }
       } catch (err) {
         if (!cancelled) {
@@ -353,6 +479,18 @@ export function useEditorDocuments({
     [handleImportLocalPdf],
   );
 
+  const workingPaddedPageIndices = useMemo(
+    () =>
+      newDoc
+        ? applyPageOpsToPaddedIndices(
+            newDoc.paddedPageIndices,
+            newDoc.analyzedPages.length,
+            pageOps,
+          )
+        : [],
+    [newDoc, pageOps],
+  );
+
   return {
     oldCaseInput,
     setOldCaseInput,
@@ -366,6 +504,7 @@ export function useEditorDocuments({
     workingTargetBytes,
     workingTargetPages,
     workingTargetToken,
+    workingPaddedPageIndices,
     loadOldDoc,
     loadNewDoc,
     importOldLocalPdf,

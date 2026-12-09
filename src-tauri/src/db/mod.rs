@@ -9,8 +9,19 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::models::{MigrationReport, DEFAULT_THEME};
+
+static AUTH_REVISION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn bump_auth_revision() {
+    AUTH_REVISION.fetch_add(1, Ordering::Release);
+}
+
+pub(crate) fn current_auth_revision() -> u64 {
+    AUTH_REVISION.load(Ordering::Acquire)
+}
 
 pub(crate) const MAX_QUERY_HISTORY: i64 = 50;
 pub(crate) const MAX_API_LOGS: i64 = 500;
@@ -116,6 +127,7 @@ impl Database {
 
         db.init_schema()?;
         db.migration = db.migrate_legacy_files(parent)?;
+        bump_auth_revision();
         Ok(db)
     }
 
@@ -327,13 +339,13 @@ pub(crate) fn reject_symlink(path: &Path, message: &str) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn set_permissions(path: &Path, mode: u32) -> Result<(), String> {
+pub(crate) fn set_permissions(path: &Path, mode: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let perms = fs::Permissions::from_mode(mode);
     fs::set_permissions(path, perms).map_err(|e| format!("设置文件权限失败：{e}"))
 }
 
 #[cfg(not(unix))]
-fn set_permissions(_path: &Path, _mode: u32) -> Result<(), String> {
+pub(crate) fn set_permissions(_path: &Path, _mode: u32) -> Result<(), String> {
     Ok(())
 }

@@ -27,7 +27,7 @@ fn work_query_bodies_match_dart_contracts() {
         start_month: "".to_string(),
         end_month: "".to_string(),
         range_mode: false,
-        force_refresh: None,
+        record_history: None,
     })
     .unwrap();
     assert_eq!(by_case, vec![json!({ "caseNo": "CASE20260901" })]);
@@ -38,7 +38,7 @@ fn work_query_bodies_match_dart_contracts() {
         start_month: "2025-11".to_string(),
         end_month: "2026-01".to_string(),
         range_mode: true,
-        force_refresh: None,
+        record_history: None,
     })
     .unwrap();
     assert_eq!(
@@ -56,7 +56,7 @@ fn work_query_bodies_match_dart_contracts() {
         start_month: "2026-03".to_string(),
         end_month: "2026-01".to_string(),
         range_mode: true,
-        force_refresh: None,
+        record_history: None,
     })
     .is_err());
 
@@ -66,7 +66,7 @@ fn work_query_bodies_match_dart_contracts() {
         start_month: "2025-01".to_string(),
         end_month: "2026-01".to_string(),
         range_mode: true,
-        force_refresh: None,
+        record_history: None,
     })
     .is_err());
 
@@ -79,7 +79,7 @@ fn work_query_bodies_match_dart_contracts() {
                 start_month: bad_month.to_string(),
                 end_month: bad_month.to_string(),
                 range_mode: false,
-                force_refresh: None,
+                record_history: None,
             })
             .is_err(),
             "should reject malformed month {bad_month}"
@@ -555,6 +555,148 @@ async fn sign_pic_reupload_302_and_log_chunk_409_relocate_end_to_end() {
     assert_eq!(dl.size, 12);
     assert_eq!(dl.file_name, "npl.log.1");
     assert_eq!(fs::read_to_string(&log_out).unwrap(), "hello world!");
+
+    server.await.unwrap();
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn query_works_record_history_isolation_and_auth_cache_invalidation() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+        return;
+    };
+    let addr = listener.local_addr().unwrap();
+    if tokio::net::TcpStream::connect(addr).await.is_err() {
+        return;
+    }
+    let _ = listener.accept().await;
+
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = r#"[{"caseNo":"CASE_E2E_1"}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let tmp = std::env::temp_dir().join(format!(
+        "npl_api_hist_iso_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    fs::create_dir_all(&tmp).unwrap();
+    let db = Arc::new(Mutex::new(Database::open_at(tmp.join("test.db")).unwrap()));
+
+    let fixture_jks = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("sample.jks");
+    let key_mat =
+        crate::jks::import_key_bytes(&fs::read(fixture_jks).unwrap(), "fixture-password", "", "")
+            .unwrap();
+
+    {
+        let guard = db.lock().unwrap();
+        guard.save_signing_key(&key_mat).unwrap();
+        guard
+            .save_settings(&ConnectionSettings {
+                environments: vec![
+                    EnvironmentConfig {
+                        id: None,
+                        name: "环境A".to_string(),
+                        base_url: format!("http://{addr}/env_a"),
+                        web_base_url: String::new(),
+                    },
+                    EnvironmentConfig {
+                        id: None,
+                        name: "环境B".to_string(),
+                        base_url: format!("http://{addr}/env_b"),
+                        web_base_url: String::new(),
+                    },
+                ],
+                active: 0,
+                bucket: String::new(),
+                login_no: "ops01".to_string(),
+                channel: "NPL_MAINT".to_string(),
+                theme: "crystal-aurora".to_string(),
+                github_proxy: String::new(),
+            })
+            .unwrap();
+    }
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .danger_accept_invalid_certs(true)
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // 1) 手工查询（record_history = None -> 默认 true）应写入 query_history
+    let r1 = query_works(
+        &db,
+        &client,
+        &WorkQueryRequest {
+            field: "caseNo".to_string(),
+            value: "MANUAL_001".to_string(),
+            start_month: String::new(),
+            end_month: String::new(),
+            range_mode: false,
+            record_history: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.works.len(), 1);
+    assert_eq!(db.lock().unwrap().list_query_history(10).unwrap().len(), 1);
+
+    // 2) 批量查询（record_history = Some(false)）绝不污染手工查询历史
+    let _ = query_works(
+        &db,
+        &client,
+        &WorkQueryRequest {
+            field: "sysAccept".to_string(),
+            value: "BATCH_999".to_string(),
+            start_month: "2026-11".to_string(),
+            end_month: "2026-11".to_string(),
+            range_mode: false,
+            record_history: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    let hist = db.lock().unwrap().list_query_history(10).unwrap();
+    assert_eq!(hist.len(), 1);
+    assert_eq!(hist[0].value, "MANUAL_001");
+
+    // 3) 切换环境后鉴权上下文缓存自动失效，后续请求日志立即使用“环境B”与 /env_b
+    db.lock().unwrap().select_environment(1).unwrap();
+    let _ = query_works(
+        &db,
+        &client,
+        &WorkQueryRequest {
+            field: "caseNo".to_string(),
+            value: "BATCH_AFTER_SWITCH".to_string(),
+            start_month: String::new(),
+            end_month: String::new(),
+            range_mode: false,
+            record_history: Some(false),
+        },
+    )
+    .await
+    .unwrap();
+    let summaries = db.lock().unwrap().list_api_log_summaries(10).unwrap();
+    assert_eq!(summaries[0].env_name, "环境B");
+    assert!(summaries[0].url.contains("/env_b/"));
+    assert!(summaries[0].body_omitted);
 
     server.await.unwrap();
     let _ = fs::remove_dir_all(&tmp);

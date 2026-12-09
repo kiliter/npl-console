@@ -2,20 +2,22 @@ import React, { useMemo } from 'react';
 import { Badge, Button, Dropdown, Segmented, Space, Tag, Tooltip, type MenuProps } from 'antd';
 import { Check, ChevronDown, Copy, Globe, KeyRound, Menu, Search, Settings } from 'lucide-react';
 import { inferEnvRiskLevel, useToastActions } from '../../store/appStore';
+import { APP_THEMES, getEnvRiskTagColor, type EnvRiskLevel } from '../../constants/theme';
 import { copyTextToClipboard, modShortcut } from '../../lib/ipc';
 import { useContextMenu } from '../ContextMenu';
 import type { ConnectionSettings, EnvironmentConfig, KeyStatus, ThemeId } from '../../types/ipc';
 
-const LIGHT_THEMES: Array<{ id: ThemeId; short: string; color: string; title: string }> = [
-  { id: 'crystal-aurora', short: '极光', color: '#2563eb', title: '晶透极光白（默认）' },
-  { id: 'glacier-mint', short: '青釉', color: '#0d9488', title: '冰川青釉' },
-  { id: 'swiss-archival', short: '朱印', color: '#c8372d', title: '瑞士朱印' },
-];
+const SHORT_THEME_LABELS: Record<ThemeId, string> = {
+  'crystal-aurora': '极光',
+  'glacier-mint': '青釉',
+  'swiss-archival': '朱印',
+};
 
-function envRiskMeta(level: 'prod' | 'gray' | 'test') {
-  if (level === 'test') return { color: 'success' as const, text: '测试安全' };
-  if (level === 'gray') return { color: 'warning' as const, text: '灰度验证' };
-  return { color: 'error' as const, text: '写操作警示' };
+function envRiskMeta(level: EnvRiskLevel) {
+  const color = getEnvRiskTagColor(level);
+  if (level === 'test') return { color, text: '测试安全' };
+  if (level === 'gray') return { color, text: '灰度验证' };
+  return { color, text: '写操作警示' };
 }
 
 interface AppTopbarProps {
@@ -106,13 +108,13 @@ export const AppTopbar: React.FC<AppTopbarProps> = React.memo(
 
     const themeOptions = useMemo(
       () =>
-        LIGHT_THEMES.map((item) => ({
+        APP_THEMES.map((item) => ({
           value: item.id,
           label: (
-            <Tooltip title={item.title} placement="bottom">
+            <Tooltip title={`${item.name} — ${item.desc}`} placement="bottom">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <span style={{ width: 7, height: 7, borderRadius: '50%', background: item.color, display: 'inline-block' }} />
-                <span style={{ fontSize: 11.5, fontWeight: 600 }}>{item.short}</span>
+                <span style={{ width: 7, height: 7, borderRadius: '50%', background: item.swatch, display: 'inline-block' }} />
+                <span style={{ fontSize: 11.5, fontWeight: 600 }}>{SHORT_THEME_LABELS[item.id]}</span>
               </span>
             </Tooltip>
           ),

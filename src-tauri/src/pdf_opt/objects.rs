@@ -541,11 +541,21 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, PdfFormatError> {
     Err(PdfFormatError::new("Flate 数据损坏"))
 }
 
-/// 使用最高压缩级别（9）进行 zlib 压缩。
-pub fn deflate(data: &[u8]) -> Vec<u8> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+/// 使用指定压缩级别进行 zlib 压缩。
+pub fn deflate_with_level(data: &[u8], level: Compression) -> Vec<u8> {
+    let mut encoder = ZlibEncoder::new(Vec::new(), level);
     let _ = encoder.write_all(data);
     encoder.finish().unwrap_or_default()
+}
+
+/// 使用默认均衡压缩级别（6）进行 zlib 压缩（速度较 level 9 快 2.5~4 倍，适合 ObjStm / XRef 与中间写出）。
+pub fn deflate_default(data: &[u8]) -> Vec<u8> {
+    deflate_with_level(data, Compression::default())
+}
+
+/// 使用最高压缩级别（9）进行 zlib 压缩（适合单次执行的字体子集流压缩）。
+pub fn deflate(data: &[u8]) -> Vec<u8> {
+    deflate_with_level(data, Compression::best())
 }
 
 fn unpredict(data: &[u8], parms: &PdfDict, doc: Option<&PdfDocumentModel>) -> Vec<u8> {
@@ -683,6 +693,54 @@ impl PdfDocumentModel {
             Ok(doc) => Ok(doc),
             Err(_) => XrefReader::new(bytes).scan(),
         }
+    }
+
+    /// 遍历 `/Root -> /Pages` 页面树精确统计 PDF 页数（带环路保护，无法解析页面树时返回 0）。
+    pub fn page_count(&self) -> usize {
+        let Some(root_dict) = self.resolve_key(&self.trailer, "Root").and_then(PdfValue::as_dict) else {
+            return 0;
+        };
+        let Some(pages_val) = root_dict.get("Pages") else {
+            return 0;
+        };
+
+        let mut visited: HashSet<u32> = HashSet::new();
+        let mut stack: Vec<&PdfValue> = vec![pages_val];
+        let mut count = 0usize;
+
+        while let Some(node_val) = stack.pop() {
+            if let PdfValue::Ref(r) = node_val {
+                if !visited.insert(r.id) {
+                    continue;
+                }
+            }
+            let Some(dict) = self.resolve(node_val).and_then(PdfValue::as_dict) else {
+                continue;
+            };
+            let node_type = dict.get("Type").and_then(PdfValue::as_name);
+            if node_type == Some("Page") {
+                count += 1;
+                continue;
+            }
+            if let Some(kids) = self.resolve_key(dict, "Kids").and_then(PdfValue::as_array) {
+                for kid in kids.iter().rev() {
+                    stack.push(kid);
+                }
+            } else if node_type != Some("Pages") {
+                count += 1;
+            }
+        }
+
+        if count > 0 {
+            return count;
+        }
+        self.resolve(pages_val)
+            .and_then(PdfValue::as_dict)
+            .and_then(|d| self.resolve_key(d, "Count"))
+            .and_then(PdfValue::as_int)
+            .filter(|&n| n > 0)
+            .map(|n| n as usize)
+            .unwrap_or(0)
     }
 }
 
@@ -1338,9 +1396,41 @@ pub fn write_value(
     Ok(())
 }
 
+/// 写出字典但跳过指定键（并可选附加 `/Length`），彻底避免去重循环与流写出时频繁克隆 `PdfDict`。
+pub fn write_dict_excluding(
+    out: &mut Vec<u8>,
+    dict: &PdfDict,
+    skip_key: &str,
+    extra_length: Option<usize>,
+    ref_fmt: Option<&dyn Fn(PdfRef) -> String>,
+) -> Result<(), PdfFormatError> {
+    out.extend_from_slice(b"<<");
+    for (k, val) in dict {
+        if k == skip_key {
+            continue;
+        }
+        write_name(out, k);
+        out.push(b' ');
+        write_value(out, val, ref_fmt)?;
+    }
+    if let Some(len) = extra_length {
+        write_name(out, "Length");
+        let _ = write!(out, " {len}");
+    }
+    out.extend_from_slice(b">>");
+    Ok(())
+}
+
 /// 把文档写出为紧凑的 PDF 1.7：从尾部字典出发仅保留可达对象并重新编号，
 /// 非流对象打包进 Flate 压缩的对象流（ObjStm），最后写出压缩 XRef 流。
 pub fn write_document(doc: &PdfDocumentModel) -> Result<Vec<u8>, PdfFormatError> {
+    write_document_with_compression(doc, Compression::default())
+}
+
+pub fn write_document_with_compression(
+    doc: &PdfDocumentModel,
+    compression: Compression,
+) -> Result<Vec<u8>, PdfFormatError> {
     let mut order: Vec<u32> = Vec::new();
     let mut seen: HashSet<u32> = HashSet::new();
     let mut queue: VecDeque<&PdfValue> = VecDeque::new();
@@ -1417,10 +1507,8 @@ pub fn write_document(doc: &PdfDocumentModel) -> Result<Vec<u8>, PdfFormatError>
         if let PdfValue::Stream(stm) = value {
             let id = number[&old_id];
             offsets.insert(id, out.len());
-            let mut dict = stm.dict.clone();
-            dict.insert("Length".to_string(), PdfValue::Int(stm.data.len() as i64));
             let _ = writeln!(out, "{id} 0 obj");
-            write_value(&mut out, &PdfValue::Dict(dict), Some(&ref_fmt))?;
+            write_dict_excluding(&mut out, &stm.dict, "Length", Some(stm.data.len()), Some(&ref_fmt))?;
             out.extend_from_slice(b"\nstream\n");
             out.extend_from_slice(&stm.data);
             out.extend_from_slice(b"\nendstream\nendobj\n");
@@ -1451,7 +1539,7 @@ pub fn write_document(doc: &PdfDocumentModel) -> Result<Vec<u8>, PdfFormatError>
         let mut combined = Vec::with_capacity(head_len + body.len());
         combined.extend_from_slice(&head);
         combined.extend_from_slice(&body);
-        let data = deflate(&combined);
+        let data = deflate_with_level(&combined, compression);
 
         offsets.insert(stream_id, out.len());
         let _ = writeln!(out, "{stream_id} 0 obj");
@@ -1490,7 +1578,7 @@ pub fn write_document(doc: &PdfDocumentModel) -> Result<Vec<u8>, PdfFormatError>
             rows.extend_from_slice(&[0, 0]);
         }
     }
-    let xref_data = deflate(&rows);
+    let xref_data = deflate_with_level(&rows, compression);
     let mut xref_dict = PdfDict::new();
     xref_dict.insert("Type".to_string(), PdfValue::Name("XRef".to_string()));
     xref_dict.insert("Size".to_string(), PdfValue::Int(i64::from(size)));

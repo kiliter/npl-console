@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { OBS_CONFIRM_PHRASE } from '../../components/Modals/ObsWriteGuard';
 import {
   backupFileLocally,
   extractErrorMessage,
@@ -13,7 +14,7 @@ import {
 import { sanitizeFileName } from '../../lib/platform';
 import {
   bytesToBase64,
-  composeEditedPdfBase64,
+  composeEditedPdf,
   computeSha256Hex,
   type ErasedRegion,
   type PdfPageOperation,
@@ -33,7 +34,7 @@ export interface UseEditorExportUploadOptions {
 }
 
 interface PreparedUploadArtifact {
-  bytesBase64: string;
+  bytes: Uint8Array;
   size: number;
   summary: PdfOptimizeSummary;
 }
@@ -90,17 +91,17 @@ export function useEditorExportUpload({
     setPreparedUpload(null);
     setPrepareError(null);
     try {
-      const { base64, bytes } = await composeEditedPdfBase64(
+      const bytes = await composeEditedPdf(
         newDoc.bytes,
         overlays,
         pageOps,
         erasedRegions,
       );
       if (!mountedRef.current || seq !== prepareSeqRef.current) return;
-      const optimized = await optimizePdfBytesSafely(bytes, { rawBase64: base64 });
+      const optimized = await optimizePdfBytesSafely(bytes);
       if (!mountedRef.current || seq !== prepareSeqRef.current) return;
       setPreparedUpload({
-        bytesBase64: optimized.bytesBase64,
+        bytes: optimized.bytes,
         size: optimized.bytes.length,
         summary: optimized.summary,
       });
@@ -133,13 +134,13 @@ export function useEditorExportUpload({
     }
     setExporting(true);
     try {
-      const { base64, bytes } = await composeEditedPdfBase64(
+      const bytes = await composeEditedPdf(
         newDoc.bytes,
         overlays,
         pageOps,
         erasedRegions,
       );
-      const optimized = await optimizePdfBytesSafely(bytes, { rawBase64: base64 });
+      const optimized = await optimizePdfBytesSafely(bytes);
       const safeName = sanitizeFileName(`${newDoc.caseNo}_repaired.pdf`, 'repaired.pdf');
       const savedPath = await saveBytesWithDialog(
         safeName,
@@ -222,8 +223,8 @@ export function useEditorExportUpload({
       setUploadError('请先完成目标核对与原件备份确认');
       return;
     }
-    if (uploadPhrase.trim() !== '覆盖上传') {
-      setUploadError('请手动输入确认口令「覆盖上传」');
+    if (uploadPhrase.trim() !== OBS_CONFIRM_PHRASE) {
+      setUploadError(`请手动输入确认口令「${OBS_CONFIRM_PHRASE}」`);
       return;
     }
     setUploadingObs(true);
@@ -232,18 +233,16 @@ export function useEditorExportUpload({
       let bytesBase64: string;
       let finalSize: number;
       if (preparedUpload) {
-        bytesBase64 = preparedUpload.bytesBase64;
+        bytesBase64 = bytesToBase64(preparedUpload.bytes);
         finalSize = preparedUpload.size;
       } else {
-        const composed = await composeEditedPdfBase64(
+        const composed = await composeEditedPdf(
           newDoc.bytes,
           overlays,
           pageOps,
           erasedRegions,
         );
-        const optimized = await optimizePdfBytesSafely(composed.bytes, {
-          rawBase64: composed.base64,
-        });
+        const optimized = await optimizePdfBytesSafely(composed);
         bytesBase64 = optimized.bytesBase64;
         finalSize = optimized.bytes.length;
       }

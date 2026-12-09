@@ -4,7 +4,10 @@ import {
   loadSavedBatchConcurrency,
   saveBatchConcurrency,
 } from '../../components/Batch/BatchConcurrencyControl';
-import { getRecentMonthsRange } from '../../components/Query/MonthRangePicker';
+import {
+  getRecentMonthsRange,
+  validateMonthRange,
+} from '../../components/Query/MonthRangePicker';
 import type { CertBatchRunSummary, CertPhotoFileEntry } from '../../types/ipc';
 import {
   extractErrorMessage,
@@ -14,12 +17,16 @@ import {
   scanCertPhotoFolder,
 } from '../../lib/ipc';
 import { sanitizeFileName } from '../../lib/platform';
+import { mapWithConcurrency } from '../../lib/async';
 import { bytesToBase64 } from '../../lib/pdfEngine';
 import { useAppStore } from '../../store/appStore';
 import {
+  CERT_QUEUE_OFFLOAD_THRESHOLD,
   analyzeSingleCertOrder,
   ensurePicCandidateBytesLoaded,
   evaluateAndSynthesizeCertOrder,
+  offloadNormalCertOrderBytes,
+  reloadOffloadedCertOrderBytes,
   yieldToMain,
   type CertBatchOrderItem,
   type CertMonthQuerySpec,
@@ -69,10 +76,16 @@ export const BatchCertPhotoPage: React.FC = () => {
 
   const stopAnalyzeRef = useRef(false);
   const analyzeSeqRef = useRef(0);
+  const toggleAbnormalSeqRef = useRef(0);
   const rebuildSeqMapRef = useRef<Map<string, number>>(new Map());
+  const reloadingSetRef = useRef<Set<string>>(new Set());
   const mountedRef = useRef(true);
   const ordersRef = useRef(orders);
   ordersRef.current = orders;
+  const selectedOrderNoRef = useRef(selectedOrderNo);
+  selectedOrderNoRef.current = selectedOrderNo;
+  const compareOrderNoRef = useRef(compareOrderNo);
+  compareOrderNoRef.current = compareOrderNo;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -80,6 +93,7 @@ export const BatchCertPhotoPage: React.FC = () => {
       mountedRef.current = false;
       stopAnalyzeRef.current = true;
       analyzeSeqRef.current += 1;
+      toggleAbnormalSeqRef.current += 1;
       rebuildSeqMapRef.current.clear();
     };
   }, []);
@@ -116,6 +130,103 @@ export const BatchCertPhotoPage: React.FC = () => {
     [orders, compareOrderNo],
   );
 
+  // 长队列（> 80 单）对称内存管理：
+  // 1) 当用户点选或打开三图对比弹窗命中已释放内存的 ok 正常单时，按需无感重读恢复预览字节；
+  // 2) 当用户切走点选其他订单时，对不再处于选中/对比态的 ok 正常单自动重新卸载大字节，确保浏览全队列后内存依然恒定有界。
+  useEffect(() => {
+    const activeOrderNo = selectedOrder?.orderNo ?? null;
+    const activeCompareNo = compareModalOrder?.orderNo ?? null;
+
+    if (
+      orders.length > CERT_QUEUE_OFFLOAD_THRESHOLD &&
+      onlyAbnormal &&
+      !togglingAbnormal
+    ) {
+      const hasStaleHydratedOk = orders.some(
+        (o) =>
+          o.status === 'ok' &&
+          !o.bytesOffloaded &&
+          o.orderNo !== activeOrderNo &&
+          o.orderNo !== activeCompareNo &&
+          !reloadingSetRef.current.has(o.orderNo) &&
+          Boolean(o.target?.pdfBytes || o.localJpgBytes),
+      );
+      if (hasStaleHydratedOk) {
+        setOrders((prev) => {
+          if (prev.length <= CERT_QUEUE_OFFLOAD_THRESHOLD) return prev;
+          let changed = false;
+          const next = prev.map((o) => {
+            if (
+              o.status === 'ok' &&
+              !o.bytesOffloaded &&
+              o.orderNo !== selectedOrderNoRef.current &&
+              o.orderNo !== compareOrderNoRef.current &&
+              !reloadingSetRef.current.has(o.orderNo) &&
+              Boolean(o.target?.pdfBytes || o.localJpgBytes)
+            ) {
+              changed = true;
+              return offloadNormalCertOrderBytes(o);
+            }
+            return o;
+          });
+          return changed ? next : prev;
+        });
+      }
+    }
+
+    if (!folderPath) return;
+    const targetsToReload: CertBatchOrderItem[] = [];
+    if (selectedOrder?.bytesOffloaded) {
+      targetsToReload.push(selectedOrder);
+    }
+    if (
+      compareModalOrder?.bytesOffloaded &&
+      compareModalOrder.orderNo !== selectedOrder?.orderNo
+    ) {
+      targetsToReload.push(compareModalOrder);
+    }
+    if (targetsToReload.length === 0) return;
+
+    const batchSeqAtStart = analyzeSeqRef.current;
+    for (const targetOrder of targetsToReload) {
+      if (reloadingSetRef.current.has(targetOrder.orderNo)) continue;
+      reloadingSetRef.current.add(targetOrder.orderNo);
+      void reloadOffloadedCertOrderBytes(folderPath, targetOrder)
+        .then((reloaded) => {
+          if (!mountedRef.current || batchSeqAtStart !== analyzeSeqRef.current) return;
+          setOrders((prev) =>
+            prev.map((o) => {
+              if (o.orderNo !== targetOrder.orderNo || !o.bytesOffloaded) return o;
+              const stillActive =
+                o.orderNo === selectedOrderNoRef.current ||
+                o.orderNo === compareOrderNoRef.current;
+              return !stillActive &&
+                prev.length > CERT_QUEUE_OFFLOAD_THRESHOLD &&
+                o.status === 'ok'
+                ? offloadNormalCertOrderBytes(reloaded)
+                : reloaded;
+            }),
+          );
+        })
+        .catch((err) => {
+          if (mountedRef.current) {
+            showToast(`按需恢复订单 ${targetOrder.orderNo} 预览失败：${extractErrorMessage(err)}`, true);
+          }
+        })
+        .finally(() => {
+          reloadingSetRef.current.delete(targetOrder.orderNo);
+        });
+    }
+  }, [
+    folderPath,
+    orders,
+    onlyAbnormal,
+    togglingAbnormal,
+    selectedOrder,
+    compareModalOrder,
+    showToast,
+  ]);
+
   const uploadableOrders = useMemo(
     () =>
       orders.filter(
@@ -134,6 +245,8 @@ export const BatchCertPhotoPage: React.FC = () => {
       try {
         const res = await scanCertPhotoFolder(dirPath);
         if (!mountedRef.current) return;
+        analyzeSeqRef.current += 1;
+        toggleAbnormalSeqRef.current += 1;
         setFolderPath(res.dirPath);
         setScannedFiles(res.files);
         setIgnoredCount(res.ignoredCount);
@@ -199,18 +312,11 @@ export const BatchCertPhotoPage: React.FC = () => {
   const handleStartAnalyze = useCallback(async () => {
     if (running || scannedFiles.length === 0 || !folderPath) return;
 
-    // 校验跨月范围合法性（与工单核查后端 12 个月规则一致）
-    if (rangeMode) {
-      if (endMonth < startMonth) {
-        showToast('结束月份不能早于起始月份', true);
-        return;
-      }
-      const [sy, sm] = startMonth.split('-').map(Number);
-      const [ey, em] = endMonth.split('-').map(Number);
-      if (ey * 12 + em - (sy * 12 + sm) >= 12) {
-        showToast('跨月范围最多支持 12 个月（含起止月份）', true);
-        return;
-      }
+    // 统一复用 MonthRangePicker 跨月范围校验（与后端 12 个月规则严格对齐）
+    const monthErr = validateMonthRange(startMonth, endMonth, rangeMode);
+    if (monthErr) {
+      showToast(monthErr, true);
+      return;
     }
 
     const monthQuery: CertMonthQuerySpec = {
@@ -220,6 +326,7 @@ export const BatchCertPhotoPage: React.FC = () => {
     };
 
     const batchSeq = ++analyzeSeqRef.current;
+    toggleAbnormalSeqRef.current += 1;
     setSideTab('queue');
     setSelectedHistoryRun(null);
     setStatusFilter('all');
@@ -228,6 +335,7 @@ export const BatchCertPhotoPage: React.FC = () => {
 
     const safeConcurrency = clampBatchConcurrency(concurrency);
     const workerCount = Math.min(safeConcurrency, scannedFiles.length);
+    const shouldAutoOffload = scannedFiles.length > CERT_QUEUE_OFFLOAD_THRESHOLD;
     setOrders(
       scannedFiles.map((entry, idx) => ({
         orderNo: entry.orderNo,
@@ -296,7 +404,13 @@ export const BatchCertPhotoPage: React.FC = () => {
             if (result.isPdfOnlyReplace) pdfOnlyRepaired += 1;
           }
           if (result.status === 'ok') skippedNormal += 1;
-          nextOrderState = result;
+          nextOrderState =
+            shouldAutoOffload &&
+            result.status === 'ok' &&
+            result.orderNo !== selectedOrderNoRef.current &&
+            result.orderNo !== compareOrderNoRef.current
+              ? offloadNormalCertOrderBytes(result)
+              : result;
         } catch (err) {
           if (!mountedRef.current || batchSeq !== analyzeSeqRef.current) return;
           failedMsg = extractErrorMessage(err);
@@ -366,55 +480,94 @@ export const BatchCertPhotoPage: React.FC = () => {
     stopAnalyzeRef.current = true;
   }, []);
 
-  /** 动态切换「仅修复异常身份证」开关：直接利用已缓存的数据即时重算或按需合成，零网络重复拉取 */
+  /** 动态切换「仅修复异常身份证」开关：利用已缓存的数据即时重算；若 > 80 单长队列已卸载 ok 单字节则按需有界并发重读合成，并带严格序列号防竞态覆盖 */
   const handleToggleOnlyAbnormal = useCallback(
     async (nextOnlyAbnormal: boolean) => {
       setOnlyAbnormal(nextOnlyAbnormal);
+      const toggleSeq = ++toggleAbnormalSeqRef.current;
+      const batchSeq = analyzeSeqRef.current;
       const snapshot = ordersRef.current;
       const hasAnalyzed = snapshot.some(
-        (o) => o.target?.pdfBytes && (o.status === 'repaired' || o.status === 'ok'),
+        (o) =>
+          (o.target?.pdfBytes || o.bytesOffloaded) &&
+          (o.status === 'repaired' || o.status === 'ok'),
       );
-      if (!hasAnalyzed || running) return;
+      if (!hasAnalyzed || running) {
+        setTogglingAbnormal(false);
+        return;
+      }
 
+      const isStale = () =>
+        !mountedRef.current ||
+        toggleSeq !== toggleAbnormalSeqRef.current ||
+        batchSeq !== analyzeSeqRef.current;
+
+      const shouldAutoOffload = snapshot.length > CERT_QUEUE_OFFLOAD_THRESHOLD;
       setTogglingAbnormal(true);
       try {
-        const updatedList: CertBatchOrderItem[] = [];
-        for (const item of snapshot) {
+        const evaluatedMap = new Map<string, CertBatchOrderItem>();
+        await mapWithConcurrency(snapshot, 3, async (item) => {
+          if (isStale()) return;
           if (
             item.status !== 'uploaded' &&
-            item.target?.pdfBytes &&
-            item.localJpgBytes &&
-            (item.status === 'repaired' || item.status === 'ok')
+            (item.status === 'repaired' || item.status === 'ok') &&
+            ((item.target?.pdfBytes && item.localJpgBytes) || item.bytesOffloaded)
           ) {
-            const reevaluated = await evaluateAndSynthesizeCertOrder(item, {
+            const hydrated =
+              !nextOnlyAbnormal && item.bytesOffloaded && folderPath
+                ? await reloadOffloadedCertOrderBytes(folderPath, item)
+                : item;
+            if (isStale()) return;
+            if (!hydrated.target?.pdfBytes || !hydrated.localJpgBytes) {
+              evaluatedMap.set(item.orderNo, hydrated);
+              return;
+            }
+            const reevaluated = await evaluateAndSynthesizeCertOrder(hydrated, {
               onlyAbnormal: nextOnlyAbnormal,
-              selectedPicKey: item.selectedPicKey,
-              selectedPdfSlotKey: item.selectedPdfSlotKey,
-              allowPartialReplace: item.allowPartialReplace,
+              selectedPicKey: hydrated.selectedPicKey,
+              selectedPdfSlotKey: hydrated.selectedPdfSlotKey,
+              allowPartialReplace: hydrated.allowPartialReplace,
             });
-            updatedList.push(reevaluated);
+            if (isStale()) return;
+            const finalItem =
+              nextOnlyAbnormal &&
+              shouldAutoOffload &&
+              reevaluated.status === 'ok' &&
+              reevaluated.orderNo !== selectedOrderNoRef.current &&
+              reevaluated.orderNo !== compareOrderNoRef.current
+                ? offloadNormalCertOrderBytes(reevaluated)
+                : reevaluated;
+            evaluatedMap.set(item.orderNo, finalItem);
             await yieldToMain();
-          } else {
-            updatedList.push(item);
           }
-        }
-        if (!mountedRef.current) return;
-        setOrders(updatedList);
-        const readyCnt = updatedList.filter((o) => o.status === 'repaired').length;
+        });
+        if (isStale()) return;
+
+        let readyCnt = 0;
+        setOrders((prev) => {
+          const merged = prev.map((cur) => {
+            if (cur.status === 'uploaded') return cur;
+            return evaluatedMap.get(cur.orderNo) ?? cur;
+          });
+          readyCnt = merged.filter((o) => o.status === 'repaired').length;
+          return merged;
+        });
         showToast(
           nextOnlyAbnormal
             ? `已开启「仅修复异常身份证」：当前待覆盖 ${readyCnt} 笔`
             : `已切换为全量替换模式：当前待覆盖 ${readyCnt} 笔`,
         );
       } catch (err) {
-        if (mountedRef.current) {
+        if (!isStale()) {
           showToast(`重算替换件失败：${extractErrorMessage(err)}`, true);
         }
       } finally {
-        if (mountedRef.current) setTogglingAbnormal(false);
+        if (mountedRef.current && toggleSeq === toggleAbnormalSeqRef.current) {
+          setTogglingAbnormal(false);
+        }
       }
     },
-    [running, showToast],
+    [folderPath, running, showToast],
   );
 
   const handleChangeTargets = useCallback(
@@ -426,19 +579,28 @@ export const BatchCertPhotoPage: React.FC = () => {
         allowPartialReplace: boolean;
       },
     ) => {
-      if (rebuilding || order.status === 'uploaded' || !order.target?.pdfBytes) return;
+      if (
+        rebuilding ||
+        order.status === 'uploaded' ||
+        (!order.target?.pdfBytes && !order.bytesOffloaded)
+      ) {
+        return;
+      }
       const nextSeq = (rebuildSeqMapRef.current.get(order.orderNo) ?? 0) + 1;
       rebuildSeqMapRef.current.set(order.orderNo, nextSeq);
       setRebuilding(true);
       try {
-        let workingOrder = order;
+        let workingOrder =
+          order.bytesOffloaded && folderPath
+            ? await reloadOffloadedCertOrderBytes(folderPath, order)
+            : order;
         if (next.selectedPicKey) {
-          const idx = order.picCandidates.findIndex((p) => p.key === next.selectedPicKey);
-          if (idx >= 0 && !order.picCandidates[idx].origBytes) {
-            const loadedPic = await ensurePicCandidateBytesLoaded(order.picCandidates[idx]);
-            const nextCands = [...order.picCandidates];
+          const idx = workingOrder.picCandidates.findIndex((p) => p.key === next.selectedPicKey);
+          if (idx >= 0 && !workingOrder.picCandidates[idx].origBytes) {
+            const loadedPic = await ensurePicCandidateBytesLoaded(workingOrder.picCandidates[idx]);
+            const nextCands = [...workingOrder.picCandidates];
             nextCands[idx] = loadedPic;
-            workingOrder = { ...order, picCandidates: nextCands };
+            workingOrder = { ...workingOrder, picCandidates: nextCands };
           }
         }
 
@@ -473,7 +635,7 @@ export const BatchCertPhotoPage: React.FC = () => {
         }
       }
     },
-    [onlyAbnormal, rebuilding, showToast],
+    [folderPath, onlyAbnormal, rebuilding, showToast],
   );
 
   const handleExportSingleRepaired = useCallback(

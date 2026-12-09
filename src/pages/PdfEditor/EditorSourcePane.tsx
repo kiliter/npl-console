@@ -87,9 +87,23 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
     const paperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
     const [cropDraft, setCropDraft] = useState<CropDraftState | null>(null);
     const cropDraftRef = useRef<CropDraftState | null>(null);
+    const cropMoveRafRef = useRef<number | null>(null);
+    const pendingCropPtrRef = useRef<{
+      pageIndex: number;
+      clientX: number;
+      clientY: number;
+    } | null>(null);
     const assetsLenRef = useRef(assets.length);
     assetsLenRef.current = assets.length;
     const { showContextMenu } = useContextMenu();
+
+    useEffect(() => {
+      return () => {
+        if (cropMoveRafRef.current !== null) {
+          cancelAnimationFrame(cropMoveRafRef.current);
+        }
+      };
+    }, []);
 
     useEffect(() => {
       const el = oldColBodyRef.current;
@@ -149,20 +163,23 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
       else paperRefs.current.delete(pageIndex);
     }, []);
 
-    const getNormPoint = (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
-      const container = paperRefs.current.get(pageIndex);
-      if (!container) return null;
-      const rect = container.getBoundingClientRect();
-      return {
-        x: clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0, 1),
-        y: clamp((e.clientY - rect.top) / Math.max(1, rect.height), 0, 1),
-      };
-    };
+    const getNormPointFromCoords = useCallback(
+      (pageIndex: number, clientX: number, clientY: number) => {
+        const container = paperRefs.current.get(pageIndex);
+        if (!container) return null;
+        const rect = container.getBoundingClientRect();
+        return {
+          x: clamp((clientX - rect.left) / Math.max(1, rect.width), 0, 1),
+          y: clamp((clientY - rect.top) / Math.max(1, rect.height), 0, 1),
+        };
+      },
+      [],
+    );
 
     const handlePointerDown = useCallback(
       (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
         if (!manualCropMode || !oldDoc || extracting || e.button !== 0) return;
-        const pt = getNormPoint(pageIndex, e);
+        const pt = getNormPointFromCoords(pageIndex, e.clientX, e.clientY);
         if (!pt) return;
         try {
           e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -170,29 +187,55 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
           // ignore if capture unsupported
         }
         onClearSelection();
-        const next: CropDraftState = { pageIndex, startX: pt.x, startY: pt.y, currX: pt.x, currY: pt.y };
+        const next: CropDraftState = {
+          pageIndex,
+          startX: pt.x,
+          startY: pt.y,
+          currX: pt.x,
+          currY: pt.y,
+        };
         cropDraftRef.current = next;
         setCropDraft(next);
       },
-      [manualCropMode, oldDoc, extracting, onClearSelection],
+      [manualCropMode, oldDoc, extracting, getNormPointFromCoords, onClearSelection],
     );
 
     const handlePointerMove = useCallback(
       (pageIndex: number, e: React.PointerEvent<HTMLDivElement>) => {
         const prev = cropDraftRef.current;
         if (!prev || prev.pageIndex !== pageIndex) return;
-        const pt = getNormPoint(pageIndex, e);
-        if (!pt) return;
-        const next: CropDraftState = { ...prev, currX: pt.x, currY: pt.y };
-        cropDraftRef.current = next;
-        setCropDraft(next);
+        pendingCropPtrRef.current = { pageIndex, clientX: e.clientX, clientY: e.clientY };
+        if (cropMoveRafRef.current !== null) return;
+        cropMoveRafRef.current = requestAnimationFrame(() => {
+          cropMoveRafRef.current = null;
+          const pending = pendingCropPtrRef.current;
+          const cur = cropDraftRef.current;
+          if (!pending || !cur || cur.pageIndex !== pending.pageIndex) return;
+          const pt = getNormPointFromCoords(pending.pageIndex, pending.clientX, pending.clientY);
+          if (!pt) return;
+          const next: CropDraftState = { ...cur, currX: pt.x, currY: pt.y };
+          cropDraftRef.current = next;
+          setCropDraft(next);
+        });
       },
-      [],
+      [getNormPointFromCoords],
     );
 
     const handlePointerUp = useCallback(
       (pageIndex: number) => {
-        const draft = cropDraftRef.current;
+        if (cropMoveRafRef.current !== null) {
+          cancelAnimationFrame(cropMoveRafRef.current);
+          cropMoveRafRef.current = null;
+        }
+        const pending = pendingCropPtrRef.current;
+        pendingCropPtrRef.current = null;
+        let draft = cropDraftRef.current;
+        if (draft && pending && draft.pageIndex === pending.pageIndex) {
+          const pt = getNormPointFromCoords(pending.pageIndex, pending.clientX, pending.clientY);
+          if (pt) {
+            draft = { ...draft, currX: pt.x, currY: pt.y };
+          }
+        }
         cropDraftRef.current = null;
         setCropDraft(null);
         if (!draft || draft.pageIndex !== pageIndex || !oldDoc) {
@@ -211,7 +254,43 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
           { removeWhiteBg: false, autoInsert: true },
         );
       },
-      [oldDoc, onExtractSingleImage],
+      [getNormPointFromCoords, oldDoc, onExtractSingleImage],
+    );
+
+    const handleThumbSelectPage = useCallback(
+      (pageIdx: number) => onSelectPage(pageIdx + 1),
+      [onSelectPage],
+    );
+
+    const handleThumbContextMenu = useCallback(
+      (pageIdx: number, e: React.MouseEvent) => {
+        if (!oldDoc) return;
+        showContextMenu(e, [
+          {
+            type: 'header',
+            label: `来源老单 · 第 ${pageIdx + 1} 页 (${pageImageCounts[pageIdx] ?? 0} 图)`,
+          },
+          {
+            key: 'jump',
+            label: `跳转到第 ${pageIdx + 1} 页`,
+            onClick: () => onSelectPage(pageIdx + 1),
+          },
+          {
+            key: 'crop',
+            label: manualCropMode ? '退出手动框选模式' : '开启手动框选区域',
+            icon: <Crop size={13} />,
+            onClick: onToggleManualCrop,
+          },
+          { type: 'divider' },
+          {
+            key: 'copy-case',
+            label: `复制老单据号 (${oldDoc.caseNo})`,
+            icon: <Copy size={13} />,
+            onClick: () => onCopyCaseNo(oldDoc.caseNo),
+          },
+        ]);
+      },
+      [manualCropMode, oldDoc, onCopyCaseNo, onSelectPage, onToggleManualCrop, pageImageCounts, showContextMenu],
     );
 
     // 兜底监听 window pointerup / pointercancel，防止拖出纸张边界松手后选框永久卡死
@@ -364,34 +443,9 @@ export const EditorSourcePane: React.FC<EditorSourcePaneProps> = React.memo(
             badgeCounts={pageImageCounts}
             badgeColor="#2563eb"
             paddedPageIndices={oldDoc.paddedPageIndices}
-            onSelectPage={(pageIdx) => onSelectPage(pageIdx + 1)}
-            onPageContextMenu={(pageIdx, e) =>
-              showContextMenu(e, [
-                {
-                  type: 'header',
-                  label: `来源老单 · 第 ${pageIdx + 1} 页 (${pageImageCounts[pageIdx] ?? 0} 图)`,
-                },
-                {
-                  key: 'jump',
-                  label: `跳转到第 ${pageIdx + 1} 页`,
-                  onClick: () => onSelectPage(pageIdx + 1),
-                },
-                {
-                  key: 'crop',
-                  label: manualCropMode ? '退出手动框选模式' : '开启手动框选区域',
-                  icon: <Crop size={13} />,
-                  onClick: onToggleManualCrop,
-                },
-                { type: 'divider' },
-                {
-                  key: 'copy-case',
-                  label: `复制老单据号 (${oldDoc.caseNo})`,
-                  icon: <Copy size={13} />,
-                  onClick: () => onCopyCaseNo(oldDoc.caseNo),
-                },
-              ])
-            }
-            onScroll={(ratio) => onThumbScroll(ratio)}
+            onSelectPage={handleThumbSelectPage}
+            onPageContextMenu={handleThumbContextMenu}
+            onScroll={onThumbScroll}
           />
         )}
 

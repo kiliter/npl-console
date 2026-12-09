@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
 import { AppDataTable } from '../../components/Table/AppDataTable';
+import { getEnvRiskTagColor } from '../../constants/theme';
 import type { ReuploadHistoryEntry } from '../../types/ipc';
 import { formatByteSize } from '../../lib/ipc';
 import { copyTextToClipboard } from '../../lib/platform';
@@ -34,6 +35,14 @@ import {
   type SignPicModalInitialValues,
 } from './SignPicReuploadModal';
 import { ReuploadDetailDrawer } from './ReuploadDetailDrawer';
+
+const REUPLOAD_TABLE_SCROLL = { x: 1220 } as const;
+const REUPLOAD_TABLE_PAGINATION = {
+  defaultPageSize: 15,
+  showSizeChanger: true,
+  pageSizeOptions: [15, 30, 50, 100],
+  showTotal: (total: number) => `共 ${total} 条补传记录`,
+};
 
 export const ReuploadPage: React.FC = () => {
   const {
@@ -116,10 +125,105 @@ export const ReuploadPage: React.FC = () => {
   );
 
   const handleCloseDrawer = useCallback(() => setDrawerEntry(null), []);
+  const handleCloseModal = useCallback(() => setModalOpen(false), []);
+  const handleModalSuccess = useCallback((res: { record?: ReuploadHistoryEntry | null }) => {
+    if (res.record) setDrawerEntry(res.record);
+  }, []);
+  const handleRowClick = useCallback((record: ReuploadHistoryEntry) => {
+    setDrawerEntry(record);
+  }, []);
 
   const okCount = useMemo(() => reuploadHistory.filter((r) => r.success).length, [reuploadHistory]);
   const failCount = reuploadHistory.length - okCount;
-  const envTagColor = envLevel === 'prod' ? 'error' : envLevel === 'gray' ? 'warning' : 'success';
+  const envTagColor = getEnvRiskTagColor(envLevel);
+
+  const handleRowContextMenu = useCallback(
+    (record: ReuploadHistoryEntry, _idx: number, e: React.MouseEvent<HTMLElement>) => {
+      showContextMenu(e, [
+        {
+          type: 'header',
+          label: `补传记录 #${record.id} · ${record.success ? '成功' : '失败'}`,
+        },
+        {
+          key: 'view',
+          label: '查看请求与响应详情',
+          icon: <Eye size={13} />,
+          onClick: () => setDrawerEntry(record),
+        },
+        {
+          key: 'retry',
+          label: '复用参数重新发起补传',
+          icon: <RotateCcw size={13} />,
+          onClick: () =>
+            openNewSignModal({
+              crmId: record.crmId,
+              region: record.region,
+              picSeq: record.picSeq,
+              custType: record.custType || '3',
+              signType: record.signType || '1',
+            }),
+        },
+        { type: 'divider' },
+        record.crmId
+          ? {
+              key: 'copy-crm',
+              label: `复制 crmId (${record.crmId})`,
+              icon: <Copy size={13} />,
+              onClick: () => copyText(record.crmId, 'crmId'),
+            }
+          : null,
+        record.picSeq
+          ? {
+              key: 'copy-seq',
+              label: `复制 picSeq (${record.picSeq})`,
+              icon: <Copy size={13} />,
+              onClick: () => copyText(record.picSeq, 'picSeq'),
+            }
+          : null,
+        record.picMD5
+          ? {
+              key: 'copy-md5',
+              label: '复制 32 位 picMD5',
+              icon: <Copy size={13} />,
+              onClick: () => copyText(record.picMD5, 'picMD5'),
+            }
+          : null,
+        record.requestUrl
+          ? {
+              key: 'copy-url',
+              label: '复制请求 URL',
+              icon: <Copy size={13} />,
+              onClick: () => copyText(record.requestUrl, '请求 URL'),
+            }
+          : null,
+        record.responseDetail || record.message
+          ? {
+              key: 'copy-res',
+              label: '复制响应详情',
+              icon: <Code2 size={13} />,
+              onClick: () =>
+                copyText(record.responseDetail || record.message, '响应详情'),
+            }
+          : null,
+        { type: 'divider' },
+        record.crmId
+          ? {
+              key: 'go-work',
+              label: '在「工单核查」按受理流水查询',
+              icon: <Search size={13} />,
+              onClick: () => sendToWorkQuery('sysAccept', record.crmId, true),
+            }
+          : null,
+        {
+          key: 'refresh',
+          label: '刷新 SQLite 补传流水',
+          icon: <RefreshCw size={13} />,
+          onClick: () => void handleRefresh(),
+        },
+      ]);
+    },
+    [copyText, handleRefresh, openNewSignModal, sendToWorkQuery, showContextMenu],
+  );
 
   const columns: ColumnsType<ReuploadHistoryEntry> = useMemo(
     () => [
@@ -307,9 +411,9 @@ export const ReuploadPage: React.FC = () => {
   );
 
   return (
-    <div className="full-scroll">
-      <div className="full-container">
-        <Card className="v4-card" size="small" styles={{ body: { padding: '10px 14px' } }}>
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '14px 20px' }}>
+      <div style={{ maxWidth: 1480, width: '100%', flex: 1, minHeight: 0, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <Card className="v4-card" size="small" style={{ flexShrink: 0 }} styles={{ body: { padding: '10px 14px' } }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <Space size={10} wrap>
               <div className="tc-ico" style={{ width: 32, height: 32, borderRadius: 8 }}>
@@ -334,6 +438,8 @@ export const ReuploadPage: React.FC = () => {
 
         <Card
           className="v4-card"
+          style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+          styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } }}
           title={
             <Space size={8} wrap>
               <FileCode2 size={16} style={{ color: 'var(--accent)' }} />
@@ -366,107 +472,21 @@ export const ReuploadPage: React.FC = () => {
           }
         >
           <AppDataTable<ReuploadHistoryEntry>
+            flexFill
+            minBodyHeight={160}
             rowKey="id"
             selectedRowKey={drawerEntry?.id ?? null}
             columns={columns}
             dataSource={filteredHistory}
-            scroll={{ x: 'max-content' }}
-            pagination={{
-              defaultPageSize: 15,
-              showSizeChanger: true,
-              pageSizeOptions: [15, 30, 50, 100],
-              showTotal: (total) => `共 ${total} 条补传记录`,
-            }}
+            scroll={REUPLOAD_TABLE_SCROLL}
+            pagination={REUPLOAD_TABLE_PAGINATION}
             emptyText={
               reuploadHistory.length === 0
                 ? '暂无补传记录，点击上方「甩单签字图片补传」发起首次推送'
                 : '当前筛选条件下没有匹配的补传记录'
             }
-            onRowClick={(record) => setDrawerEntry(record)}
-            onRowContextMenu={(record, _idx, e) => {
-              showContextMenu(e, [
-                {
-                  type: 'header',
-                  label: `补传记录 #${record.id} · ${record.success ? '成功' : '失败'}`,
-                },
-                {
-                  key: 'view',
-                  label: '查看请求与响应详情',
-                  icon: <Eye size={13} />,
-                  onClick: () => setDrawerEntry(record),
-                },
-                {
-                  key: 'retry',
-                  label: '复用参数重新发起补传',
-                  icon: <RotateCcw size={13} />,
-                  onClick: () =>
-                    openNewSignModal({
-                      crmId: record.crmId,
-                      region: record.region,
-                      picSeq: record.picSeq,
-                      custType: record.custType || '3',
-                      signType: record.signType || '1',
-                    }),
-                },
-                { type: 'divider' },
-                record.crmId
-                  ? {
-                      key: 'copy-crm',
-                      label: `复制 crmId (${record.crmId})`,
-                      icon: <Copy size={13} />,
-                      onClick: () => copyText(record.crmId, 'crmId'),
-                    }
-                  : null,
-                record.picSeq
-                  ? {
-                      key: 'copy-seq',
-                      label: `复制 picSeq (${record.picSeq})`,
-                      icon: <Copy size={13} />,
-                      onClick: () => copyText(record.picSeq, 'picSeq'),
-                    }
-                  : null,
-                record.picMD5
-                  ? {
-                      key: 'copy-md5',
-                      label: '复制 32 位 picMD5',
-                      icon: <Copy size={13} />,
-                      onClick: () => copyText(record.picMD5, 'picMD5'),
-                    }
-                  : null,
-                record.requestUrl
-                  ? {
-                      key: 'copy-url',
-                      label: '复制请求 URL',
-                      icon: <Copy size={13} />,
-                      onClick: () => copyText(record.requestUrl, '请求 URL'),
-                    }
-                  : null,
-                record.responseDetail || record.message
-                  ? {
-                      key: 'copy-res',
-                      label: '复制响应详情',
-                      icon: <Code2 size={13} />,
-                      onClick: () =>
-                        copyText(record.responseDetail || record.message, '响应详情'),
-                    }
-                  : null,
-                { type: 'divider' },
-                record.crmId
-                  ? {
-                      key: 'go-work',
-                      label: '在「工单核查」按受理流水查询',
-                      icon: <Search size={13} />,
-                      onClick: () => sendToWorkQuery('sysAccept', record.crmId, true),
-                    }
-                  : null,
-                {
-                  key: 'refresh',
-                  label: '刷新 SQLite 补传流水',
-                  icon: <RefreshCw size={13} />,
-                  onClick: () => void handleRefresh(),
-                },
-              ]);
-            }}
+            onRowClick={handleRowClick}
+            onRowContextMenu={handleRowContextMenu}
           />
         </Card>
       </div>
@@ -481,10 +501,8 @@ export const ReuploadPage: React.FC = () => {
       <SignPicReuploadModal
         open={modalOpen}
         initialValues={modalInitial}
-        onClose={() => setModalOpen(false)}
-        onSuccess={(res) => {
-          if (res.record) setDrawerEntry(res.record);
-        }}
+        onClose={handleCloseModal}
+        onSuccess={handleModalSuccess}
       />
     </div>
   );

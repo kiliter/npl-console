@@ -18,7 +18,8 @@ use super::{BackupFileResponse, ENDPOINT_OBS_DOWNLOAD, ENDPOINT_OBS_UPLOAD};
 use crate::crypto::detect_file_type;
 use crate::db::Database;
 use crate::models::{
-    ObsDownloadRequest, ObsDownloadResponse, ObsUploadRequest, ObsUploadResponse,
+    ObsDownloadRawMeta, ObsDownloadRequest, ObsDownloadResponse, ObsUploadRequest,
+    ObsUploadResponse,
 };
 
 /// 解码 Base64（兼容 `data:...;base64,` 前缀与换行空白）；无空白时零额外字符串拷贝。
@@ -48,12 +49,12 @@ pub fn decode_base64_payload(input: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("Base64 解码失败：{e}"))
 }
 
-/// OBS 文件读取（POST `/test/un_look`，`application/x-www-form-urlencoded;charset=UTF-8`）。
-pub async fn download_obs_file(
+/// OBS 文件原始二进制读取（POST `/test/un_look`，零 Base64 编码开销，直接返回字节与魔数检测元数据）。
+pub async fn download_obs_file_bytes(
     db: &Arc<Mutex<Database>>,
     client: &reqwest::Client,
     req: &ObsDownloadRequest,
-) -> Result<ObsDownloadResponse, String> {
+) -> Result<(Vec<u8>, ObsDownloadRawMeta), String> {
     let bucket = req.bucket_name.trim();
     let object = req.object_name.trim();
     if bucket.is_empty() || object.is_empty() {
@@ -148,32 +149,40 @@ pub async fn download_obs_file(
                 Some(status),
                 ok,
                 duration_ms,
-                log_response,
+                log_response.clone(),
             )
             .await;
             if !ok {
+                let brief: String = log_response
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(160)
+                    .collect();
+                if brief.is_empty() {
+                    return Err(format!(
+                        "HTTP {status}：{ENDPOINT_OBS_DOWNLOAD}，请查看接口记录"
+                    ));
+                }
                 return Err(format!(
-                    "HTTP {status}：{ENDPOINT_OBS_DOWNLOAD}，请查看接口记录"
+                    "HTTP {status}：{ENDPOINT_OBS_DOWNLOAD}（{brief}），请查看接口记录"
                 ));
             }
             if bytes.is_empty() {
                 return Err("OBS 返回空文件".to_string());
             }
-            let expected_owned = expected_kind.to_string();
-            let (bytes_base64, size, detected) = tokio::task::spawn_blocking(move || {
-                let detected = detect_file_type(&bytes, &expected_owned)?;
-                let size = bytes.len();
-                let b64 = STANDARD.encode(&bytes);
-                Ok::<(String, usize, &'static str), String>((b64, size, detected))
-            })
-            .await
-            .map_err(|e| format!("编码 OBS 文件线程异常：{e}"))??;
-            Ok(ObsDownloadResponse {
-                bytes_base64,
-                size,
-                detected_type: detected.to_string(),
-                content_type: resp_ct,
-            })
+            let detected = detect_file_type(&bytes, expected_kind)?;
+            let raw_vec = bytes.to_vec();
+            let size = raw_vec.len();
+            Ok((
+                raw_vec,
+                ObsDownloadRawMeta {
+                    size,
+                    detected_type: detected.to_string(),
+                    content_type: resp_ct,
+                },
+            ))
         }
         Err(err) => {
             let duration_ms = started.elapsed().as_millis() as i64;
@@ -193,6 +202,24 @@ pub async fn download_obs_file(
             Err(err_msg)
         }
     }
+}
+
+/// OBS 文件读取（POST `/test/un_look`，JSON Base64 兼容接口）。
+pub async fn download_obs_file(
+    db: &Arc<Mutex<Database>>,
+    client: &reqwest::Client,
+    req: &ObsDownloadRequest,
+) -> Result<ObsDownloadResponse, String> {
+    let (raw_vec, meta) = download_obs_file_bytes(db, client, req).await?;
+    let bytes_base64 = tokio::task::spawn_blocking(move || STANDARD.encode(&raw_vec))
+        .await
+        .map_err(|e| format!("编码 OBS 文件线程异常：{e}"))?;
+    Ok(ObsDownloadResponse {
+        bytes_base64,
+        size: meta.size,
+        detected_type: meta.detected_type,
+        content_type: meta.content_type,
+    })
 }
 
 /// OBS 文件覆盖上传（POST `/test/look`，`multipart/form-data`）。

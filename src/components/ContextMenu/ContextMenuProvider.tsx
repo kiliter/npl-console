@@ -36,6 +36,7 @@ import {
   modShortcut,
 } from '../../lib/ipc';
 import { ContextMenuPanel, normalizeMenuItems } from './ContextMenuPanel';
+import { APP_THEMES } from '../../constants/theme';
 import type {
   ContextMenuController,
   ContextMenuInput,
@@ -51,11 +52,10 @@ interface MenuState {
 
 const ContextMenuContext = createContext<ContextMenuController | null>(null);
 
-const THEME_OPTIONS: Array<{ id: ThemeId; label: string }> = [
-  { id: 'crystal-aurora', label: '晶透极光白' },
-  { id: 'glacier-mint', label: '冰川青釉' },
-  { id: 'swiss-archival', label: '瑞士朱印' },
-];
+const THEME_OPTIONS = APP_THEMES.map((t) => ({
+  id: t.id,
+  label: t.name.split(' · ')[1] ?? t.name,
+}));
 
 function setNativeInputValue(
   el: HTMLInputElement | HTMLTextAreaElement,

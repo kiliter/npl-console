@@ -1,8 +1,8 @@
 import {
   REPAIR_TEMPLATES,
   SIGN_SLOT_LABELS,
-  clampRectNormalized,
   isRectInsideRegion,
+  mapSameSpotRect,
   rectArea,
   rectIntersectArea,
   type AutoFillSuggestion,
@@ -54,23 +54,6 @@ export function computeTextSimilarity(a: string, b: string): number {
 
 function imagesInRegion(page: PdfAnalyzedPage, region: CropRectNormalized): PdfDetectedImage[] {
   return page.images.filter((img) => isRectInsideRegion(img.rect, region));
-}
-
-function mapSameSpotRect(
-  sourceRect: CropRectNormalized,
-  fromPage: PdfAnalyzedPage,
-  toPage: PdfAnalyzedPage,
-): CropRectNormalized {
-  const fromW = Math.max(1, fromPage.widthPt);
-  const fromH = Math.max(1, fromPage.heightPt);
-  const toW = Math.max(1, toPage.widthPt);
-  const toH = Math.max(1, toPage.heightPt);
-  return clampRectNormalized({
-    x: (sourceRect.x * fromW) / toW,
-    y: (sourceRect.y * fromH) / toH,
-    width: (sourceRect.width * fromW) / toW,
-    height: (sourceRect.height * fromH) / toH,
-  });
 }
 
 function rankMatchingSourcePages(

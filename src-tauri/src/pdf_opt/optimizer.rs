@@ -7,8 +7,8 @@ use md5::{Digest, Md5};
 
 use crate::pdf_opt::font_subset::subset_truetype;
 use crate::pdf_opt::objects::{
-    decode_stream, deflate, write_document, write_value, PdfDict, PdfDocumentModel, PdfRef,
-    PdfStream, PdfValue,
+    decode_stream, deflate, write_dict_excluding, write_document, write_value, PdfDict,
+    PdfDocumentModel, PdfRef, PdfStream, PdfValue,
 };
 
 /// 上传接口只接受 2 MiB 以内的请求（超过返回 HTTP 413）；为 multipart 表头预留 8 KiB。
@@ -31,6 +31,7 @@ pub struct OptimizeResult {
     pub before: usize,
     pub fonts_subset: usize,
     pub objects_merged: usize,
+    pub page_count: usize,
 }
 
 impl OptimizeResult {
@@ -50,29 +51,100 @@ impl OptimizeResult {
     }
 }
 
+struct LosslessBaseline {
+    doc: PdfDocumentModel,
+    fonts_subset: usize,
+    objects_merged: usize,
+    page_count: usize,
+}
+
+fn build_lossless_baseline(bytes: &[u8]) -> Option<LosslessBaseline> {
+    let mut doc = PdfDocumentModel::parse(bytes).ok()?;
+    if doc.encrypted() {
+        return None;
+    }
+    let page_count = doc.page_count();
+    let merged = dedupe(&mut doc);
+    let fonts = subset_fonts(&mut doc);
+    // 字体精简后各字体生成的 CIDToGIDMap 流可能完全一致，再执行一次去重。
+    let merged_again = if fonts > 0 { dedupe(&mut doc) } else { 0 };
+    Some(LosslessBaseline {
+        doc,
+        fonts_subset: fonts,
+        objects_merged: merged + merged_again,
+        page_count,
+    })
+}
+
 /// 按档位依次尝试压缩，返回第一份不超过 `limit` 的结果；
 /// 若所有档位都超过 `limit`，则返回体积最小的一份；文件无法解析或已加密时返回 `None`。
+///
+/// 性能优化：
+/// 1. 单次完成 PDF 解析、对象分区去重与 TrueType 字体子集化，构建共享无损基线；
+/// 2. 命中 `limit` 时立即早返，零多余数 MB `Vec<u8>` 克隆；
+/// 3. 进入 L1~L4 有损档位时复用候选图像单次解码像素缓存与原地对象替换，彻底消除 4~5 倍重复 Flate/JPEG 解码与全树克隆。
 pub fn optimize_pdf_sync(
     bytes: &[u8],
     limit: usize,
     start_level: u8,
 ) -> Option<OptimizeResult> {
+    let max_levels = OPTIMIZE_LEVELS.len() as u8;
+    if start_level >= max_levels {
+        return None;
+    }
+
+    let baseline = build_lossless_baseline(bytes)?;
+    let before = bytes.len();
+    let fonts_subset = baseline.fonts_subset;
+    let objects_merged = baseline.objects_merged;
+    let page_count = baseline.page_count;
+    let mut working_doc = baseline.doc;
     let mut best: Option<OptimizeResult> = None;
-    for level in start_level..(OPTIMIZE_LEVELS.len() as u8) {
-        let Some(result) = optimize_once(bytes, level) else {
-            return best;
+
+    if start_level == 0 {
+        let out = write_document(&working_doc).ok()?;
+        let res = OptimizeResult {
+            bytes: out,
+            level: 0,
+            before,
+            fonts_subset,
+            objects_merged,
+            page_count,
         };
-        let fits = result.bytes.len() <= limit;
-        if best
-            .as_ref()
-            .is_none_or(|b| result.bytes.len() < b.bytes.len())
-        {
-            best = Some(result.clone());
+        if res.bytes.len() <= limit {
+            return Some(res);
         }
-        if fits {
-            return Some(result);
+        best = Some(res);
+    }
+
+    let first_lossy = start_level.max(1);
+    if first_lossy < max_levels {
+        let mut image_cache = collect_recompressible_images(&working_doc);
+        for level in first_lossy..max_levels {
+            apply_cached_image_recompression(&mut working_doc, &mut image_cache, level);
+            let Ok(out) = write_document(&working_doc) else {
+                return best;
+            };
+            let res = OptimizeResult {
+                bytes: out,
+                level,
+                before,
+                fonts_subset,
+                objects_merged,
+                page_count,
+            };
+            if res.bytes.len() <= limit {
+                return Some(res);
+            }
+            if best
+                .as_ref()
+                .is_none_or(|b| res.bytes.len() < b.bytes.len())
+            {
+                best = Some(res);
+            }
         }
     }
+
     best
 }
 
@@ -81,24 +153,19 @@ pub fn optimize_once(bytes: &[u8], level: u8) -> Option<OptimizeResult> {
     if usize::from(level) >= OPTIMIZE_LEVELS.len() {
         return None;
     }
-    let mut doc = PdfDocumentModel::parse(bytes).ok()?;
-    if doc.encrypted() {
-        return None;
-    }
-    let merged = dedupe(&mut doc);
-    let fonts = subset_fonts(&mut doc);
-    // 字体精简后各字体生成的 CIDToGIDMap 流可能完全一致，再执行一次去重。
-    let merged_again = if fonts > 0 { dedupe(&mut doc) } else { 0 };
+    let mut baseline = build_lossless_baseline(bytes)?;
     if level > 0 {
-        recompress_images(&mut doc, level);
+        let mut image_cache = collect_recompressible_images(&baseline.doc);
+        apply_cached_image_recompression(&mut baseline.doc, &mut image_cache, level);
     }
-    let out = write_document(&doc).ok()?;
+    let out = write_document(&baseline.doc).ok()?;
     Some(OptimizeResult {
         bytes: out,
         level,
         before: bytes.len(),
-        fonts_subset: fonts,
-        objects_merged: merged + merged_again,
+        fonts_subset: baseline.fonts_subset,
+        objects_merged: baseline.objects_merged,
+        page_count: baseline.page_count,
     })
 }
 
@@ -176,38 +243,39 @@ fn dedupe(doc: &mut PdfDocumentModel) -> usize {
         }
     }
 
-    let signature = |id: u32, ref_fmt: &dyn Fn(PdfRef) -> String| -> SigKey {
-        if !mergeable[&id] {
-            return SigKey::Unique(id);
-        }
-        let mut buf = Vec::new();
-        let val = &doc.objects[&id];
-        match val {
-            PdfValue::Stream(stm) => {
-                let mut dict = stm.dict.clone();
-                dict.shift_remove("Length");
-                if write_value(&mut buf, &PdfValue::Dict(dict), Some(ref_fmt)).is_err() {
-                    return SigKey::Unique(id);
-                }
-                buf.push(b'S');
-                if let Some(h) = data_hash.get(&id) {
-                    buf.extend_from_slice(h);
-                }
-            }
-            other => {
-                if write_value(&mut buf, other, Some(ref_fmt)).is_err() {
-                    return SigKey::Unique(id);
-                }
-            }
-        }
-        SigKey::Hash(md5_digest(&buf))
-    };
-
     let classify = |ref_fmt: &dyn Fn(PdfRef) -> String| -> (HashMap<u32, usize>, usize) {
         let mut groups: HashMap<SigKey, usize> = HashMap::with_capacity(ids.len());
         let mut cls: HashMap<u32, usize> = HashMap::with_capacity(ids.len());
+        let mut buf: Vec<u8> = Vec::with_capacity(256);
         for &id in &ids {
-            let key = signature(id, ref_fmt);
+            let key = if !mergeable[&id] {
+                SigKey::Unique(id)
+            } else {
+                buf.clear();
+                let val = &doc.objects[&id];
+                match val {
+                    PdfValue::Stream(stm) => {
+                        if write_dict_excluding(&mut buf, &stm.dict, "Length", None, Some(ref_fmt))
+                            .is_err()
+                        {
+                            SigKey::Unique(id)
+                        } else {
+                            buf.push(b'S');
+                            if let Some(h) = data_hash.get(&id) {
+                                buf.extend_from_slice(h);
+                            }
+                            SigKey::Hash(md5_digest(&buf))
+                        }
+                    }
+                    other => {
+                        if write_value(&mut buf, other, Some(ref_fmt)).is_err() {
+                            SigKey::Unique(id)
+                        } else {
+                            SigKey::Hash(md5_digest(&buf))
+                        }
+                    }
+                }
+            };
             let next_group = groups.len();
             let group_id = *groups.entry(key).or_insert(next_group);
             cls.insert(id, group_id);
@@ -463,15 +531,86 @@ fn image_filter_kind(doc: &PdfDocumentModel, dict: &PdfDict) -> ImageFilterKind 
     }
 }
 
-fn recompress_images(doc: &mut PdfDocumentModel, level: u8) {
-    let max_side: u32 = match level {
-        2 => 2000,
-        3 => 1500,
-        4 => 1100,
-        _ => u32::MAX,
-    };
-    let quality: u8 = if level == 1 { 92 } else { 88 };
+enum DecodedPixels {
+    Gray(GrayImage),
+    Rgb(RgbImage),
+    Failed,
+}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CandidateFilterKind {
+    Dct,
+    FlateOrNone,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppliedImageState {
+    Original,
+    Recompressed { resize_limit: Option<u32>, quality: u8 },
+}
+
+struct CachedCandidateImage {
+    id: u32,
+    orig_stream: PdfStream,
+    width: u32,
+    height: u32,
+    channels: usize,
+    has_mask: bool,
+    filter_kind: CandidateFilterKind,
+    decoded: Option<DecodedPixels>,
+    applied_state: AppliedImageState,
+}
+
+impl CachedCandidateImage {
+    fn ensure_decoded(&mut self, doc: &PdfDocumentModel) -> Option<&DecodedPixels> {
+        if self.decoded.is_none() {
+            let parsed = match self.filter_kind {
+                CandidateFilterKind::Dct => {
+                    match image::load_from_memory_with_format(&self.orig_stream.data, ImageFormat::Jpeg) {
+                        Ok(img) => {
+                            if self.channels == 1 {
+                                DecodedPixels::Gray(img.to_luma8())
+                            } else {
+                                DecodedPixels::Rgb(img.to_rgb8())
+                            }
+                        }
+                        Err(_) => DecodedPixels::Failed,
+                    }
+                }
+                CandidateFilterKind::FlateOrNone => match decode_stream(&self.orig_stream, Some(doc)) {
+                    Some(raw) => {
+                        let expected = (self.width as usize)
+                            .checked_mul(self.height as usize)
+                            .and_then(|px| px.checked_mul(self.channels));
+                        match expected {
+                            Some(exp) if raw.len() >= exp => {
+                                let slice = raw[..exp].to_vec();
+                                if self.channels == 1 {
+                                    GrayImage::from_raw(self.width, self.height, slice)
+                                        .map(DecodedPixels::Gray)
+                                        .unwrap_or(DecodedPixels::Failed)
+                                } else {
+                                    RgbImage::from_raw(self.width, self.height, slice)
+                                        .map(DecodedPixels::Rgb)
+                                        .unwrap_or(DecodedPixels::Failed)
+                                }
+                            }
+                            _ => DecodedPixels::Failed,
+                        }
+                    }
+                    None => DecodedPixels::Failed,
+                },
+            };
+            self.decoded = Some(parsed);
+        }
+        match self.decoded.as_ref() {
+            Some(DecodedPixels::Failed) | None => None,
+            Some(valid) => Some(valid),
+        }
+    }
+}
+
+fn collect_recompressible_images(doc: &PdfDocumentModel) -> Vec<CachedCandidateImage> {
     // 被当作 SMask 的透明通道图片必须保持无损。
     let mut masks: HashSet<u32> = HashSet::new();
     for val in doc.objects.values() {
@@ -482,116 +621,201 @@ fn recompress_images(doc: &mut PdfDocumentModel, level: u8) {
         }
     }
 
-    let ids: Vec<u32> = doc.objects.keys().copied().collect();
-    for id in ids {
+    let mut candidates = Vec::new();
+    for (&id, val) in &doc.objects {
         if masks.contains(&id) {
             continue;
         }
-        let replacement = {
-            let Some(PdfValue::Stream(stm)) = doc.objects.get(&id) else {
-                continue;
-            };
-            let dict = &stm.dict;
-            if dict.get("Subtype").and_then(PdfValue::as_name) != Some("Image") {
-                continue;
-            }
-            if dict.get("ImageMask").and_then(PdfValue::as_bool) == Some(true)
-                || dict
-                    .get("Decode")
-                    .is_some_and(|v| !matches!(v, PdfValue::Null))
-                || dict
-                    .get("Mask")
-                    .is_some_and(|v| !matches!(v, PdfValue::Null))
-            {
-                continue;
-            }
-            let (Some(w_i64), Some(h_i64)) = (
-                doc.resolve_key(dict, "Width").and_then(PdfValue::as_int),
-                doc.resolve_key(dict, "Height").and_then(PdfValue::as_int),
-            ) else {
-                continue;
-            };
-            if w_i64 <= 0
-                || h_i64 <= 0
-                || w_i64 > 65_535
-                || h_i64 > 65_535
-                || w_i64.saturating_mul(h_i64) < 10_000
-            {
-                continue;
-            }
-            let width = w_i64 as u32;
-            let height = h_i64 as u32;
-            if doc
-                .resolve_key(dict, "BitsPerComponent")
-                .and_then(PdfValue::as_int)
-                != Some(8)
-            {
-                continue;
-            }
-            let Some(channels) = color_components(doc, dict.get("ColorSpace")) else {
-                continue;
-            };
-            let has_mask = dict
-                .get("SMask")
-                .is_some_and(|v| !matches!(v, PdfValue::Null));
-            let needs_resize = !has_mask && (width > max_side || height > max_side);
-            let filter_kind = image_filter_kind(doc, dict);
+        let PdfValue::Stream(stm) = val else {
+            continue;
+        };
+        let dict = &stm.dict;
+        if dict.get("Subtype").and_then(PdfValue::as_name) != Some("Image") {
+            continue;
+        }
+        if dict.get("ImageMask").and_then(PdfValue::as_bool) == Some(true)
+            || dict
+                .get("Decode")
+                .is_some_and(|v| !matches!(v, PdfValue::Null))
+            || dict
+                .get("Mask")
+                .is_some_and(|v| !matches!(v, PdfValue::Null))
+        {
+            continue;
+        }
+        let (Some(w_i64), Some(h_i64)) = (
+            doc.resolve_key(dict, "Width").and_then(PdfValue::as_int),
+            doc.resolve_key(dict, "Height").and_then(PdfValue::as_int),
+        ) else {
+            continue;
+        };
+        if w_i64 <= 0
+            || h_i64 <= 0
+            || w_i64 > 65_535
+            || h_i64 > 65_535
+            || w_i64.saturating_mul(h_i64) < 10_000
+        {
+            continue;
+        }
+        if doc
+            .resolve_key(dict, "BitsPerComponent")
+            .and_then(PdfValue::as_int)
+            != Some(8)
+        {
+            continue;
+        }
+        let Some(channels) = color_components(doc, dict.get("ColorSpace")) else {
+            continue;
+        };
+        let filter_kind = match image_filter_kind(doc, dict) {
+            ImageFilterKind::Dct => CandidateFilterKind::Dct,
+            ImageFilterKind::Flate | ImageFilterKind::None => CandidateFilterKind::FlateOrNone,
+            ImageFilterKind::Other => continue,
+        };
+        let has_mask = dict
+            .get("SMask")
+            .is_some_and(|v| !matches!(v, PdfValue::Null));
 
-            let encoded = match filter_kind {
-                ImageFilterKind::Dct => {
-                    if !needs_resize {
-                        continue; // 原有 JPEG 仅在需要降分辨率时重编码
-                    }
-                    reencode_jpeg_bytes(&stm.data, channels, max_side, quality)
-                }
-                ImageFilterKind::Flate | ImageFilterKind::None => {
-                    let Some(raw) = decode_stream(stm, Some(doc)) else {
-                        continue;
-                    };
-                    reencode_raw_pixels(
-                        &raw,
-                        width,
-                        height,
-                        channels,
-                        if needs_resize { Some(max_side) } else { None },
-                        quality,
-                    )
-                }
-                ImageFilterKind::Other => None,
-            };
+        candidates.push(CachedCandidateImage {
+            id,
+            orig_stream: stm.clone(),
+            width: w_i64 as u32,
+            height: h_i64 as u32,
+            channels,
+            has_mask,
+            filter_kind,
+            decoded: None,
+            applied_state: AppliedImageState::Original,
+        });
+    }
+    candidates
+}
 
-            let Some((jpeg_bytes, new_w, new_h)) = encoded else {
-                continue;
+fn encode_cached_pixels(
+    decoded: &DecodedPixels,
+    max_side: Option<u32>,
+    quality: u8,
+) -> Option<(Vec<u8>, u32, u32)> {
+    match decoded {
+        DecodedPixels::Gray(gray) => {
+            let (tw, th) = match max_side {
+                Some(limit) => scaled_dimensions(gray.width(), gray.height(), limit),
+                None => (gray.width(), gray.height()),
             };
-            if jpeg_bytes.len() >= stm.data.len() && !needs_resize {
-                continue;
+            if tw == gray.width() && th == gray.height() {
+                let jpg = encode_jpeg_pixels(gray.as_raw(), tw, th, 1, quality)?;
+                Some((jpg, tw, th))
+            } else {
+                let resized = imageops::resize(gray, tw, th, FilterType::Triangle);
+                let jpg = encode_jpeg_pixels(resized.as_raw(), resized.width(), resized.height(), 1, quality)?;
+                Some((jpg, resized.width(), resized.height()))
             }
-            let mut next = dict.clone();
-            next.shift_remove("DecodeParms");
-            next.insert(
-                "Filter".to_string(),
-                PdfValue::Name("DCTDecode".to_string()),
-            );
-            next.insert("Width".to_string(), PdfValue::Int(i64::from(new_w)));
-            next.insert("Height".to_string(), PdfValue::Int(i64::from(new_h)));
-            next.insert("BitsPerComponent".to_string(), PdfValue::Int(8));
-            next.insert(
-                "ColorSpace".to_string(),
-                PdfValue::Name(if channels == 1 {
-                    "DeviceGray".to_string()
-                } else {
-                    "DeviceRGB".to_string()
-                }),
-            );
-            Some(PdfValue::Stream(PdfStream {
-                dict: next,
-                data: jpeg_bytes,
-            }))
+        }
+        DecodedPixels::Rgb(rgb) => {
+            let (tw, th) = match max_side {
+                Some(limit) => scaled_dimensions(rgb.width(), rgb.height(), limit),
+                None => (rgb.width(), rgb.height()),
+            };
+            if tw == rgb.width() && th == rgb.height() {
+                let jpg = encode_jpeg_pixels(rgb.as_raw(), tw, th, 3, quality)?;
+                Some((jpg, tw, th))
+            } else {
+                let resized = imageops::resize(rgb, tw, th, FilterType::Triangle);
+                let jpg = encode_jpeg_pixels(resized.as_raw(), resized.width(), resized.height(), 3, quality)?;
+                Some((jpg, resized.width(), resized.height()))
+            }
+        }
+        DecodedPixels::Failed => None,
+    }
+}
+
+fn apply_cached_image_recompression(
+    doc: &mut PdfDocumentModel,
+    candidates: &mut [CachedCandidateImage],
+    level: u8,
+) {
+    let max_side: u32 = match level {
+        2 => 2000,
+        3 => 1500,
+        4 => 1100,
+        _ => u32::MAX,
+    };
+    let quality: u8 = if level == 1 { 92 } else { 88 };
+
+    for cand in candidates.iter_mut() {
+        let needs_resize = !cand.has_mask && (cand.width > max_side || cand.height > max_side);
+        if cand.filter_kind == CandidateFilterKind::Dct && !needs_resize {
+            // 原有 JPEG 不需要降分辨率时保持原始流（若已在 doc 中则零克隆跳过）
+            if cand.applied_state != AppliedImageState::Original {
+                doc.objects
+                    .insert(cand.id, PdfValue::Stream(cand.orig_stream.clone()));
+                cand.applied_state = AppliedImageState::Original;
+            }
+            continue;
+        }
+
+        let resize_limit = if needs_resize { Some(max_side) } else { None };
+        let desired_state = AppliedImageState::Recompressed {
+            resize_limit,
+            quality,
+        };
+        // 若上一档位已以完全相同的 (resize_limit, quality) 编码写入（如无需缩放的小图在 L2/L3/L4），直接复用免重编
+        if cand.applied_state == desired_state {
+            continue;
+        }
+
+        let Some(decoded) = cand.ensure_decoded(doc) else {
+            if cand.applied_state != AppliedImageState::Original {
+                doc.objects
+                    .insert(cand.id, PdfValue::Stream(cand.orig_stream.clone()));
+                cand.applied_state = AppliedImageState::Original;
+            }
+            continue;
+        };
+        let Some((jpeg_bytes, new_w, new_h)) = encode_cached_pixels(decoded, resize_limit, quality)
+        else {
+            if cand.applied_state != AppliedImageState::Original {
+                doc.objects
+                    .insert(cand.id, PdfValue::Stream(cand.orig_stream.clone()));
+                cand.applied_state = AppliedImageState::Original;
+            }
+            continue;
         };
 
-        if let Some(new_stream) = replacement {
-            doc.objects.insert(id, new_stream);
+        if jpeg_bytes.len() >= cand.orig_stream.data.len() && !needs_resize {
+            if cand.applied_state != AppliedImageState::Original {
+                doc.objects
+                    .insert(cand.id, PdfValue::Stream(cand.orig_stream.clone()));
+                cand.applied_state = AppliedImageState::Original;
+            }
+            continue;
         }
+
+        let mut next = cand.orig_stream.dict.clone();
+        next.shift_remove("DecodeParms");
+        next.insert(
+            "Filter".to_string(),
+            PdfValue::Name("DCTDecode".to_string()),
+        );
+        next.insert("Width".to_string(), PdfValue::Int(i64::from(new_w)));
+        next.insert("Height".to_string(), PdfValue::Int(i64::from(new_h)));
+        next.insert("BitsPerComponent".to_string(), PdfValue::Int(8));
+        next.insert(
+            "ColorSpace".to_string(),
+            PdfValue::Name(if cand.channels == 1 {
+                "DeviceGray".to_string()
+            } else {
+                "DeviceRGB".to_string()
+            }),
+        );
+        doc.objects.insert(
+            cand.id,
+            PdfValue::Stream(PdfStream {
+                dict: next,
+                data: jpeg_bytes,
+            }),
+        );
+        cand.applied_state = desired_state;
     }
 }
 
@@ -622,71 +846,4 @@ fn encode_jpeg_pixels(
     let mut encoder = JpegEncoder::new_with_quality(&mut out, quality);
     encoder.encode(pixels, width, height, color_type).ok()?;
     Some(out)
-}
-
-fn reencode_jpeg_bytes(
-    data: &[u8],
-    channels: usize,
-    max_side: u32,
-    quality: u8,
-) -> Option<(Vec<u8>, u32, u32)> {
-    let decoded = image::load_from_memory_with_format(data, ImageFormat::Jpeg).ok()?;
-    let (new_w, new_h) = scaled_dimensions(decoded.width(), decoded.height(), max_side);
-    if channels == 1 {
-        let gray = decoded.to_luma8();
-        let resized = if new_w != gray.width() || new_h != gray.height() {
-            imageops::resize(&gray, new_w, new_h, FilterType::Triangle)
-        } else {
-            gray
-        };
-        let jpeg = encode_jpeg_pixels(resized.as_raw(), resized.width(), resized.height(), 1, quality)?;
-        Some((jpeg, resized.width(), resized.height()))
-    } else {
-        let rgb = decoded.to_rgb8();
-        let resized = if new_w != rgb.width() || new_h != rgb.height() {
-            imageops::resize(&rgb, new_w, new_h, FilterType::Triangle)
-        } else {
-            rgb
-        };
-        let jpeg = encode_jpeg_pixels(resized.as_raw(), resized.width(), resized.height(), 3, quality)?;
-        Some((jpeg, resized.width(), resized.height()))
-    }
-}
-
-fn reencode_raw_pixels(
-    raw: &[u8],
-    width: u32,
-    height: u32,
-    channels: usize,
-    max_side: Option<u32>,
-    quality: u8,
-) -> Option<(Vec<u8>, u32, u32)> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(channels)?;
-    if raw.len() < expected {
-        return None;
-    }
-    let slice = &raw[..expected];
-    let (target_w, target_h) = match max_side {
-        Some(limit) => scaled_dimensions(width, height, limit),
-        None => (width, height),
-    };
-
-    if target_w == width && target_h == height {
-        let jpeg = encode_jpeg_pixels(slice, width, height, channels, quality)?;
-        return Some((jpeg, width, height));
-    }
-
-    if channels == 1 {
-        let gray = GrayImage::from_raw(width, height, slice.to_vec())?;
-        let resized = imageops::resize(&gray, target_w, target_h, FilterType::Triangle);
-        let jpeg = encode_jpeg_pixels(resized.as_raw(), resized.width(), resized.height(), 1, quality)?;
-        Some((jpeg, resized.width(), resized.height()))
-    } else {
-        let rgb = RgbImage::from_raw(width, height, slice.to_vec())?;
-        let resized = imageops::resize(&rgb, target_w, target_h, FilterType::Triangle);
-        let jpeg = encode_jpeg_pixels(resized.as_raw(), resized.width(), resized.height(), 3, quality)?;
-        Some((jpeg, resized.width(), resized.height()))
-    }
 }

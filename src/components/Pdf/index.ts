@@ -10,9 +10,7 @@ export {
 } from './PdfThumbnailRail';
 export {
   computeFitPageScale,
-  computeFitWidthScale,
   useContainerSize,
-  useContainerWidth,
 } from './usePdfFitWidth';
 export {
   clampPdfZoom,
@@ -29,3 +27,22 @@ export {
   type PdfRegionActionPayload,
   type PdfRegionInspectState,
 } from './usePdfRegionInspector';
+export {
+  BatchComparePane,
+  PdfSingleColumnPane,
+  type BatchPdfImageActionPayload,
+  type PdfOverlayHighlight,
+  type PdfSingleColumnPaneProps,
+} from './PdfSingleColumnPane';
+export {
+  BatchComparePageItem,
+  PdfSingleColumnPageItem,
+  type PdfSingleColumnPageItemProps,
+} from './PdfSingleColumnPageItem';
+export {
+  findPdfPageIndexByAnchor,
+  useBatchSyncScroll,
+  usePdfSyncScroll,
+  type PdfPageOffsetEntry,
+  type UsePdfSyncScrollArgs,
+} from './usePdfSyncScroll';

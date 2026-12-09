@@ -1580,6 +1580,30 @@ async function drawBytesToCanvas(
 }
 
 /**
+ * 轻量级本地 JPG EXIF Orientation 摆正（用于按需恢复已稽核过的卸载订单字节）：
+ * - 99%+ 正常正向 JPG（EXIF Orientation <= 1）仅扫描头部数十字节后 0 拷贝直返，0 画布分配、0 像素稽核；
+ * - 仅当存在旋转/镜像 EXIF 或非 JPEG 格式时才解码并异步重编为正向 JPEG。
+ */
+export async function normalizeJpegOrientationBytes(
+  bytes: Uint8Array,
+): Promise<{ normalizedJpegBytes: Uint8Array; pixelWidth?: number; pixelHeight?: number }> {
+  const mime = detectImageMime(bytes);
+  const isJpeg = mime === 'image/jpeg';
+  const exifOrient = isJpeg ? readJpegExifOrientation(bytes) : 0;
+  if (isJpeg && exifOrient <= 1) {
+    return { normalizedJpegBytes: bytes };
+  }
+  const { canvas, w, h } = await drawBytesToCanvas(bytes, mime);
+  try {
+    const normalizedJpegBytes = await encodeCanvasJpegAsync(canvas, 0.94);
+    return { normalizedJpegBytes, pixelWidth: w, pixelHeight: h };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
+/**
  * 在浏览器离屏画布中单次硬件解码图像字节、完成四级漏斗稽核，并在需要时摆正 EXIF Orientation。
  * 遵循显存回收铁律：finally 块中强制将临时 Canvas 尺寸归零释放位图显存。
  */

@@ -10,6 +10,8 @@ import {
 import type { EditorHistoryState, EditorOverlay, SelectedTargetNativeImg } from './types';
 
 export interface UseOverlayDragAndKeysOptions {
+  /** 当前页面是否处于 Keep-Alive 激活可见态（隐藏态必须释放全局快捷键与拖拽监听） */
+  isActive: boolean;
   hasNewDoc: boolean;
   modalOpen: boolean;
   history: EditorHistoryState;
@@ -22,14 +24,16 @@ export interface UseOverlayDragAndKeysOptions {
   clearSourceSelection: () => void;
   onDeleteOverlay: (id: string) => void;
   onDeleteTargetImage: (pageIndex: number, image: PdfDetectedImage) => void;
+  onFlowUpdate?: () => void;
   newPaperRefs: React.MutableRefObject<Map<number, HTMLDivElement>>;
   showToast: (text: string, isError?: boolean) => void;
 }
 
 /**
- * 管理目标页补入叠加层的拖拽移动/缩放、单页旋转/复制、撤销/重做及 PC 全局快捷键。
+ * 管理目标页补入叠加层的拖拽移动/缩放（rAF 合帧节流）、单页旋转/复制、撤销/重做及 PC 全局快捷键。
  */
 export function useOverlayDragAndKeys({
+  isActive,
   hasNewDoc,
   modalOpen,
   history,
@@ -42,14 +46,18 @@ export function useOverlayDragAndKeys({
   clearSourceSelection,
   onDeleteOverlay,
   onDeleteTargetImage,
+  onFlowUpdate,
   newPaperRefs,
   showToast,
 }: UseOverlayDragAndKeysOptions) {
   const [liveOverlays, setLiveOverlays] = useState<EditorOverlay[] | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
   const liveOverlaysRef = useRef<EditorOverlay[] | null>(null);
   const historyRef = useRef<EditorHistoryState>(history);
   historyRef.current = history;
   const dragMovedRef = useRef<boolean>(false);
+  const dragMoveRafRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
   const dragStateRef = useRef<{
     mode: 'move' | 'resize';
     overlayId: string;
@@ -62,8 +70,29 @@ export function useOverlayDragAndKeys({
 
   const displayedOverlays = liveOverlays ?? history.present.overlays;
 
+  const cancelActiveDrag = useCallback(() => {
+    if (dragMoveRafRef.current !== null) {
+      cancelAnimationFrame(dragMoveRafRef.current);
+      dragMoveRafRef.current = null;
+    }
+    pendingPointerRef.current = null;
+    dragStateRef.current = null;
+    dragMovedRef.current = false;
+    liveOverlaysRef.current = null;
+    setLiveOverlays(null);
+    setIsDragging(false);
+  }, []);
+
+  // Keep-Alive 切走隐藏时立即中止任何残留拖拽态
+  useEffect(() => {
+    if (!isActive) {
+      cancelActiveDrag();
+    }
+  }, [isActive, cancelActiveDrag]);
+
   const startOverlayDrag = useCallback(
     (e: React.PointerEvent, overlay: EditorOverlay, mode: 'move' | 'resize') => {
+      if (!isActive) return;
       e.stopPropagation();
       e.preventDefault();
       const container = newPaperRefs.current.get(overlay.pageIndex);
@@ -73,7 +102,9 @@ export function useOverlayDragAndKeys({
       setActiveAssetId(overlay.assetId);
       liveOverlaysRef.current = history.present.overlays;
       dragMovedRef.current = false;
+      pendingPointerRef.current = null;
       setLiveOverlays(history.present.overlays);
+      setIsDragging(true);
       dragStateRef.current = {
         mode,
         overlayId: overlay.id,
@@ -84,22 +115,25 @@ export function useOverlayDragAndKeys({
         containerHeight: Math.max(1, rect.height),
       };
     },
-    [history.present.overlays, newPaperRefs, setSelectedOverlayId, setActiveAssetId],
+    [isActive, history.present.overlays, newPaperRefs, setSelectedOverlayId, setActiveAssetId],
   );
 
+  // 仅在真正进入拖拽态且页面处于激活态时挂载 window pointer 监听，并用 rAF 合帧更新
   useEffect(() => {
-    const onMove = (e: PointerEvent) => {
+    if (!isActive || !isDragging) return;
+
+    const applyPointerPosition = (clientX: number, clientY: number) => {
       const drag = dragStateRef.current;
       if (!drag) return;
-      const deltaPxX = e.clientX - drag.startClientX;
-      const deltaPxY = e.clientY - drag.startClientY;
+      const deltaPxX = clientX - drag.startClientX;
+      const deltaPxY = clientY - drag.startClientY;
       if (!dragMovedRef.current && Math.abs(deltaPxX) < 1 && Math.abs(deltaPxY) < 1) {
         return;
       }
       dragMovedRef.current = true;
       const dx = deltaPxX / drag.containerWidth;
       const dy = deltaPxY / drag.containerHeight;
-      const baseList = liveOverlaysRef.current ?? history.present.overlays;
+      const baseList = liveOverlaysRef.current ?? historyRef.current.present.overlays;
       const nextList = baseList.map((item) => {
         if (item.id !== drag.overlayId) return item;
         if (drag.mode === 'move') {
@@ -117,16 +151,38 @@ export function useOverlayDragAndKeys({
       });
       liveOverlaysRef.current = nextList;
       setLiveOverlays(nextList);
+      onFlowUpdate?.();
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (!dragStateRef.current) return;
+      pendingPointerRef.current = { clientX: e.clientX, clientY: e.clientY };
+      if (dragMoveRafRef.current !== null) return;
+      dragMoveRafRef.current = requestAnimationFrame(() => {
+        dragMoveRafRef.current = null;
+        const pt = pendingPointerRef.current;
+        if (pt) applyPointerPosition(pt.clientX, pt.clientY);
+      });
     };
 
     const onUp = () => {
       if (!dragStateRef.current) return;
+      if (dragMoveRafRef.current !== null) {
+        cancelAnimationFrame(dragMoveRafRef.current);
+        dragMoveRafRef.current = null;
+      }
+      const pt = pendingPointerRef.current;
+      pendingPointerRef.current = null;
+      if (pt) {
+        applyPointerPosition(pt.clientX, pt.clientY);
+      }
       const moved = dragMovedRef.current;
       const finalOverlays = liveOverlaysRef.current;
       dragStateRef.current = null;
       dragMovedRef.current = false;
       liveOverlaysRef.current = null;
       setLiveOverlays(null);
+      setIsDragging(false);
       if (moved && finalOverlays) {
         setHistory((prev) =>
           commitEditorSnapshot(prev, { ...prev.present, overlays: finalOverlays }),
@@ -139,12 +195,16 @@ export function useOverlayDragAndKeys({
     window.addEventListener('pointercancel', onUp);
     window.addEventListener('blur', onUp);
     return () => {
+      if (dragMoveRafRef.current !== null) {
+        cancelAnimationFrame(dragMoveRafRef.current);
+        dragMoveRafRef.current = null;
+      }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
       window.removeEventListener('blur', onUp);
     };
-  }, [history.present.overlays, setHistory]);
+  }, [isActive, isDragging, onFlowUpdate, setHistory]);
 
   const handleRotateTargetPage = useCallback(
     (idx: number) => {
@@ -204,9 +264,9 @@ export function useOverlayDragAndKeys({
     showToast('已重做 PDF 编辑操作');
   }, [setHistory, showToast]);
 
-  // 全局 PC 快捷键：弹窗打开时屏蔽底层快捷键；支持 Ctrl/⌘+Z、Ctrl/⌘+Shift+Z、Windows Ctrl+Y 及 Delete/Backspace
+  // 全局 PC 快捷键：Keep-Alive 隐藏态或弹窗打开时严格屏蔽，绝不跨页劫持其它模块的 Ctrl/⌘+Z 与 Delete
   useEffect(() => {
-    if (modalOpen) return;
+    if (!isActive || modalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
@@ -247,6 +307,7 @@ export function useOverlayDragAndKeys({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    isActive,
     modalOpen,
     clearSourceSelection,
     setSelectedOverlayId,

@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -11,34 +11,58 @@ use serde_json::Value;
 use tauri::State;
 
 use crate::api::{self, BackupFileResponse};
-use crate::db::Database;
+use crate::db::{reject_symlink, set_permissions, Database};
 use crate::jks::import_key_bytes;
 use crate::models::{
     ApiLogEntry, BatchRunItemRecord, BatchRunSummary, BootstrapPayload, CertBatchRunItemRecord,
     CertBatchRunSummary, CertPhotoFileEntry, CertPhotoFolderScanResponse, CertPhotoReadResponse,
     ConnectionSettings, DebugLogStatus, DecryptInterResultResponse, KeyStatus, LogDownloadRequest,
     LogDownloadResponse, LogInstanceEntry, ObsDownloadRequest, ObsDownloadResponse,
-    ObsUploadRequest, ObsUploadResponse, OptimizePdfRequest, OptimizePdfResponse,
-    QueryHistoryEntry, ReuploadHistoryEntry, SignPicSaveRequest, SignPicSaveResponse,
-    TableQueryRequest, WorkQueryRequest, WorkQueryResponse,
+    ObsUploadRequest, ObsUploadResponse, OptimizePdfRawMeta, OptimizePdfRequest,
+    OptimizePdfResponse, QueryHistoryEntry, ReuploadHistoryEntry, SignPicSaveRequest,
+    SignPicSaveResponse, TableQueryRequest, WorkQueryRequest, WorkQueryResponse,
 };
 use crate::pdf_opt;
 use crate::sm4::decrypt_inter_result_rows;
 
-/// Tauri 全局托管状态：共享 SQLite 数据库连接与配置好内网 TLS/重定向策略的 HTTP 客户端。
+/// Tauri 全局托管状态：共享 SQLite 数据库连接、配置好内网 TLS/重定向策略的 HTTP 客户端以及不可变的应用数据目录。
 pub struct AppState {
     pub db: Arc<Mutex<Database>>,
     pub client: reqwest::Client,
+    pub app_data_dir: PathBuf,
 }
 
 impl AppState {
     pub fn new(db: Database) -> Result<Self, String> {
         let client = api::build_http_client()?;
+        let app_data_dir = db
+            .db_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config").join("npl-maintenance")))
+            .ok_or_else(|| "无法定位应用数据目录".to_string())?;
         Ok(Self {
             db: Arc::new(Mutex::new(db)),
             client,
+            app_data_dir,
         })
     }
+}
+
+/// 编码紧凑二进制 IPC 帧：`[u32 大端 JSON 头长度][UTF-8 JSON 头字节][原始二进制负载]`。
+pub(crate) fn encode_binary_ipc_frame<T: serde::Serialize>(
+    meta: &T,
+    payload: &[u8],
+) -> Result<Vec<u8>, String> {
+    let header_bytes =
+        serde_json::to_vec(meta).map_err(|e| format!("序列化二进制响应头失败：{e}"))?;
+    let header_len = u32::try_from(header_bytes.len())
+        .map_err(|_| "二进制响应元数据头超过长度上限".to_string())?;
+    let mut out = Vec::with_capacity(4 + header_bytes.len() + payload.len());
+    out.extend_from_slice(&header_len.to_be_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
 fn lock_db(db: &Arc<Mutex<Database>>) -> Result<std::sync::MutexGuard<'_, Database>, String> {
@@ -96,7 +120,7 @@ pub async fn bootstrap_app(state: State<'_, AppState>) -> Result<BootstrapPayloa
             key_status: guard.get_key_status()?,
             migration: guard.migration_report(),
             query_history: guard.list_query_history(50)?,
-            api_logs: guard.list_api_logs(200)?,
+            api_logs: guard.list_api_log_summaries(120)?,
             reupload_history: guard.list_reupload_history(100)?,
             batch_runs: guard.list_batch_runs(50)?,
             cert_batch_runs: guard.list_cert_batch_runs(50)?,
@@ -114,7 +138,9 @@ pub async fn save_settings(
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let guard = lock_db(&db)?;
-        guard.save_settings(&settings)
+        let saved = guard.save_settings(&settings)?;
+        api::invalidate_auth_cache();
+        Ok(saved)
     })
     .await
 }
@@ -127,7 +153,9 @@ pub async fn select_environment(
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let guard = lock_db(&db)?;
-        guard.select_environment(index)
+        let saved = guard.select_environment(index)?;
+        api::invalidate_auth_cache();
+        Ok(saved)
     })
     .await
 }
@@ -149,7 +177,7 @@ pub async fn import_signing_key(
         let material = import_key_bytes(&bytes, &password, &key_password, &alias)?;
         let guard = lock_db(&db)?;
         let status = guard.save_signing_key(&material)?;
-        api::invalidate_jwt_cache();
+        api::invalidate_auth_cache();
         Ok(status)
     })
     .await
@@ -161,7 +189,7 @@ pub async fn remove_signing_key(state: State<'_, AppState>) -> Result<KeyStatus,
     run_blocking(move || {
         let guard = lock_db(&db)?;
         let status = guard.delete_signing_key()?;
-        api::invalidate_jwt_cache();
+        api::invalidate_auth_cache();
         Ok(status)
     })
     .await
@@ -261,6 +289,17 @@ pub async fn download_obs_file(
     api::download_obs_file(&state.db, &state.client, &request).await
 }
 
+/// OBS 文件二进制直通下载（`tauri::ipc::Response` 二进制通道，彻底消除多 MB 文件 JSON Base64 编解码）。
+#[tauri::command]
+pub async fn download_obs_file_raw(
+    state: State<'_, AppState>,
+    request: ObsDownloadRequest,
+) -> Result<tauri::ipc::Response, String> {
+    let (raw_bytes, meta) = api::download_obs_file_bytes(&state.db, &state.client, &request).await?;
+    let frame = encode_binary_ipc_frame(&meta, &raw_bytes)?;
+    Ok(tauri::ipc::Response::new(frame))
+}
+
 #[tauri::command]
 pub async fn upload_obs_file(
     state: State<'_, AppState>,
@@ -338,6 +377,32 @@ pub async fn list_api_logs(
 }
 
 #[tauri::command]
+pub async fn list_api_log_summaries(
+    state: State<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<Vec<ApiLogEntry>, String> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let guard = lock_db(&db)?;
+        guard.list_api_log_summaries(limit.unwrap_or(120))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_api_log_detail(
+    state: State<'_, AppState>,
+    id: i64,
+) -> Result<Option<ApiLogEntry>, String> {
+    let db = Arc::clone(&state.db);
+    run_blocking(move || {
+        let guard = lock_db(&db)?;
+        guard.get_api_log_detail(id)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn clear_api_logs(state: State<'_, AppState>) -> Result<(), String> {
     let db = Arc::clone(&state.db);
     run_blocking(move || {
@@ -345,6 +410,16 @@ pub async fn clear_api_logs(state: State<'_, AppState>) -> Result<(), String> {
         guard.clear_api_logs()
     })
     .await
+}
+
+fn resolve_env_name(db: &Database, env_name: Option<&str>) -> String {
+    match env_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => name.to_string(),
+        None => db
+            .get_settings()
+            .map(|s| s.current_env_name().to_string())
+            .unwrap_or_else(|_| "未配置环境".to_string()),
+    }
 }
 
 #[tauri::command]
@@ -359,17 +434,7 @@ pub async fn save_batch_run(
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let guard = lock_db(&db)?;
-        let resolved_env = match env_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(name) => name.to_string(),
-            None => guard
-                .get_settings()
-                .map(|s| s.current_env_name().to_string())
-                .unwrap_or_else(|_| "未配置环境".to_string()),
-        };
+        let resolved_env = resolve_env_name(&guard, env_name.as_deref());
         guard.save_batch_run(
             &resolved_env,
             total_orders,
@@ -530,10 +595,7 @@ pub(crate) fn scan_cert_photo_folder_in(dir_path: &str) -> Result<CertPhotoFolde
     })
 }
 
-pub(crate) fn read_cert_photo_file_in(
-    dir_path: &str,
-    file_name: &str,
-) -> Result<CertPhotoReadResponse, String> {
+pub(crate) fn read_cert_photo_bytes_in(dir_path: &str, file_name: &str) -> Result<Vec<u8>, String> {
     let trimmed_dir = dir_path.trim();
     if trimmed_dir.is_empty() {
         return Err("证件照文件夹路径不能为空".to_string());
@@ -565,7 +627,14 @@ pub(crate) fn read_cert_photo_file_in(
     if bytes.len() < 4 || !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Err(format!("文件 {clean_name} 不是有效的 JPG 图像（魔数校验未通过）"));
     }
+    Ok(bytes)
+}
 
+pub(crate) fn read_cert_photo_file_in(
+    dir_path: &str,
+    file_name: &str,
+) -> Result<CertPhotoReadResponse, String> {
+    let bytes = read_cert_photo_bytes_in(dir_path, file_name)?;
     Ok(CertPhotoReadResponse {
         size: bytes.len(),
         bytes_base64: STANDARD.encode(&bytes),
@@ -587,6 +656,15 @@ pub async fn read_cert_photo_file(
     run_blocking(move || read_cert_photo_file_in(&dir_path, &file_name)).await
 }
 
+#[tauri::command]
+pub async fn read_cert_photo_file_raw(
+    dir_path: String,
+    file_name: String,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = run_blocking(move || read_cert_photo_bytes_in(&dir_path, &file_name)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn save_cert_batch_run(
@@ -602,17 +680,7 @@ pub async fn save_cert_batch_run(
     let db = Arc::clone(&state.db);
     run_blocking(move || {
         let guard = lock_db(&db)?;
-        let resolved_env = match env_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(name) => name.to_string(),
-            None => guard
-                .get_settings()
-                .map(|s| s.current_env_name().to_string())
-                .unwrap_or_else(|_| "未配置环境".to_string()),
-        };
+        let resolved_env = resolve_env_name(&guard, env_name.as_deref());
         guard.save_cert_batch_run(
             &resolved_env,
             folder_path.trim(),
@@ -644,6 +712,7 @@ pub(crate) fn run_optimize_pdf(request: &OptimizePdfRequest) -> Result<OptimizeP
     let before_size = raw_bytes.len();
     let limit = request.limit_bytes.unwrap_or(pdf_opt::FILE_LIMIT);
     let start_level = request.start_level.unwrap_or(0);
+    let omit_unoptimized = request.omit_unoptimized_bytes.unwrap_or(false);
 
     match pdf_opt::optimize_pdf_sync(&raw_bytes, limit, start_level) {
         Some(res) if res.bytes.len() < before_size => {
@@ -662,7 +731,11 @@ pub(crate) fn run_optimize_pdf(request: &OptimizePdfRequest) -> Result<OptimizeP
             })
         }
         Some(_) => Ok(OptimizePdfResponse {
-            bytes_base64: STANDARD.encode(&raw_bytes),
+            bytes_base64: if omit_unoptimized {
+                String::new()
+            } else {
+                STANDARD.encode(&raw_bytes)
+            },
             level: 0,
             label: "原文件已最优，已保留原件".to_string(),
             before_size,
@@ -674,7 +747,11 @@ pub(crate) fn run_optimize_pdf(request: &OptimizePdfRequest) -> Result<OptimizeP
             optimized: false,
         }),
         None => Ok(OptimizePdfResponse {
-            bytes_base64: STANDARD.encode(&raw_bytes),
+            bytes_base64: if omit_unoptimized {
+                String::new()
+            } else {
+                STANDARD.encode(&raw_bytes)
+            },
             level: 0,
             label: "无法压缩（已保留原件）".to_string(),
             before_size,
@@ -688,9 +765,117 @@ pub(crate) fn run_optimize_pdf(request: &OptimizePdfRequest) -> Result<OptimizeP
     }
 }
 
+/// 二进制帧格式 PDF 5 级压缩：
+/// 输入帧前 8 字节为 `[u32 limit_bytes BE (0 表示默认 FILE_LIMIT)][u8 start_level][3 bytes reserved]`，后跟原始 PDF 字节；
+/// 输出帧为 `[u32 header_json_len BE][OptimizePdfRawMeta JSON][压缩后 PDF 字节（未压缩时为 0 字节，免重传）]`。
+pub(crate) fn run_optimize_pdf_raw_frame(input_frame: &[u8]) -> Result<Vec<u8>, String> {
+    if input_frame.len() < 8 {
+        return Err("PDF 二进制压缩请求帧长度不足".to_string());
+    }
+    let raw_limit = u32::from_be_bytes([
+        input_frame[0],
+        input_frame[1],
+        input_frame[2],
+        input_frame[3],
+    ]) as usize;
+    let limit = if raw_limit == 0 {
+        pdf_opt::FILE_LIMIT
+    } else {
+        raw_limit
+    };
+    let start_level = input_frame[4];
+    let raw_bytes = &input_frame[8..];
+    let before_size = raw_bytes.len();
+
+    match pdf_opt::optimize_pdf_sync(raw_bytes, limit, start_level) {
+        Some(res) if res.bytes.len() < before_size => {
+            let meta = OptimizePdfRawMeta {
+                level: res.level,
+                label: res.label().to_string(),
+                before_size,
+                after_size: res.bytes.len(),
+                fonts_subset: res.fonts_subset,
+                objects_merged: res.objects_merged,
+                lossy: res.lossy(),
+                fits: res.fits(limit),
+                optimized: true,
+                page_count: res.page_count,
+            };
+            encode_binary_ipc_frame(&meta, &res.bytes)
+        }
+        Some(res) => {
+            let meta = OptimizePdfRawMeta {
+                level: 0,
+                label: "原文件已最优，已保留原件".to_string(),
+                before_size,
+                after_size: before_size,
+                fonts_subset: 0,
+                objects_merged: 0,
+                lossy: false,
+                fits: before_size <= limit,
+                optimized: false,
+                page_count: res.page_count,
+            };
+            encode_binary_ipc_frame(&meta, &[])
+        }
+        None => {
+            let meta = OptimizePdfRawMeta {
+                level: 0,
+                label: "无法压缩（已保留原件）".to_string(),
+                before_size,
+                after_size: before_size,
+                fonts_subset: 0,
+                objects_merged: 0,
+                lossy: false,
+                fits: before_size <= limit,
+                optimized: false,
+                page_count: 0,
+            };
+            encode_binary_ipc_frame(&meta, &[])
+        }
+    }
+}
+
+pub(crate) fn parse_json_byte_array(arr: &[Value]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(v) = item.as_u64() else {
+            return Err("二进制字节数组包含非整数元素".to_string());
+        };
+        let b = u8::try_from(v).map_err(|_| "二进制字节数组元素超出 0..=255 范围".to_string())?;
+        out.push(b);
+    }
+    Ok(out)
+}
+
+pub(crate) fn extract_invoke_raw_bytes(body: &tauri::ipc::InvokeBody) -> Result<Vec<u8>, String> {
+    match body {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(val) => match val {
+            Value::Array(arr) => parse_json_byte_array(arr),
+            Value::Object(map) => {
+                for key in ["frame", "bytes", "data"] {
+                    if let Some(Value::Array(arr)) = map.get(key) {
+                        return parse_json_byte_array(arr);
+                    }
+                }
+                Err("optimize_pdf_raw JSON 请求体缺少有效的字节数组负载".to_string())
+            }
+            _ => Err("optimize_pdf_raw 仅接受原始二进制字节或字节数组请求".to_string()),
+        },
+    }
+}
+
 #[tauri::command]
 pub async fn optimize_pdf(request: OptimizePdfRequest) -> Result<OptimizePdfResponse, String> {
     run_blocking(move || run_optimize_pdf(&request)).await
+}
+
+#[tauri::command]
+pub async fn optimize_pdf_raw(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+    let input_vec = extract_invoke_raw_bytes(request.body())?;
+    let out_frame = run_blocking(move || run_optimize_pdf_raw_frame(&input_vec)).await?;
+    Ok(tauri::ipc::Response::new(out_frame))
 }
 
 // ==================== 5. 本地调试与性能日志 Commands ====================
@@ -703,6 +888,8 @@ const DEBUG_LOG_DEFAULT_TAIL_LINES: usize = 200;
 const DEBUG_LOG_MAX_TAIL_LINES: usize = 2000;
 
 static DEBUG_LOG_IO_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// 缓存调试日志路径对应的 `(文件字节数, 非空行数)`，使高频 `append_debug_logs` 按增量 O(1) 更新行数，免除每次从头扫描 10MB 文件。
+static DEBUG_LOG_LINE_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u64, usize)>>> = OnceLock::new();
 
 fn lock_debug_log_io() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     DEBUG_LOG_IO_LOCK
@@ -711,33 +898,9 @@ fn lock_debug_log_io() -> Result<std::sync::MutexGuard<'static, ()>, String> {
         .map_err(|_| "调试日志写入锁已损坏，请重启应用".to_string())
 }
 
-fn resolve_app_data_dir(db: &Arc<Mutex<Database>>) -> Result<PathBuf, String> {
-    if let Ok(guard) = db.lock() {
-        if let Some(parent) = guard.db_path().parent() {
-            return Ok(parent.to_path_buf());
-        }
-    }
-    let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
-    Ok(home.join(".config").join("npl-maintenance"))
+fn debug_line_cache() -> &'static Mutex<HashMap<PathBuf, (u64, usize)>> {
+    DEBUG_LOG_LINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
-
-fn reject_debug_log_symlink(path: &Path, message: &str) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(message.to_string());
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_debug_log_permissions(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-}
-
-#[cfg(not(unix))]
-fn set_debug_log_permissions(_path: &Path, _mode: u32) {}
 
 fn debug_log_paths(app_data_dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     let log_dir = app_data_dir.join(DEBUG_LOGS_DIR_NAME);
@@ -768,8 +931,8 @@ fn count_file_lines(path: &Path) -> Result<usize, String> {
 
 fn inspect_debug_log_status_in(app_data_dir: &Path) -> Result<DebugLogStatus, String> {
     let (log_dir, log_path, _) = debug_log_paths(app_data_dir);
-    reject_debug_log_symlink(&log_dir, "调试日志目录不能是符号链接")?;
-    reject_debug_log_symlink(&log_path, "调试日志文件不能是符号链接")?;
+    reject_symlink(&log_dir, "调试日志目录不能是符号链接")?;
+    reject_symlink(&log_path, "调试日志文件不能是符号链接")?;
 
     let log_dir_str = log_dir.to_string_lossy().into_owned();
     let log_path_str = log_path.to_string_lossy().into_owned();
@@ -778,6 +941,9 @@ fn inspect_debug_log_status_in(app_data_dir: &Path) -> Result<DebugLogStatus, St
         Ok(m) if m.is_file() => m,
         Ok(_) => return Err("调试日志路径不是常规文件".to_string()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut guard) = debug_line_cache().lock() {
+                guard.remove(&log_path);
+            }
             return Ok(DebugLogStatus {
                 log_path: log_path_str,
                 log_dir: log_dir_str,
@@ -792,9 +958,30 @@ fn inspect_debug_log_status_in(app_data_dir: &Path) -> Result<DebugLogStatus, St
 
     let size_bytes = meta.len();
     let line_count = if size_bytes == 0 {
+        if let Ok(mut guard) = debug_line_cache().lock() {
+            guard.insert(log_path.clone(), (0, 0));
+        }
         0
     } else {
-        count_file_lines(&log_path)?
+        let cached = debug_line_cache()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(&log_path).copied())
+            .filter(|&(cached_size, _)| cached_size == size_bytes)
+            .map(|(_, lines)| lines);
+        match cached {
+            Some(lines) => lines,
+            None => {
+                let counted = count_file_lines(&log_path)?;
+                if let Ok(mut guard) = debug_line_cache().lock() {
+                    if guard.len() >= 16 {
+                        guard.clear();
+                    }
+                    guard.insert(log_path.clone(), (size_bytes, counted));
+                }
+                counted
+            }
+        }
     };
     let updated_at = meta.modified().ok().map(|st| {
         let dt: DateTime<Local> = st.into();
@@ -817,12 +1004,12 @@ fn append_debug_logs_in(
     max_bytes: u64,
 ) -> Result<DebugLogStatus, String> {
     let (log_dir, log_path, prev_path) = debug_log_paths(app_data_dir);
-    reject_debug_log_symlink(&log_dir, "调试日志目录不能是符号链接")?;
+    reject_symlink(&log_dir, "调试日志目录不能是符号链接")?;
     fs::create_dir_all(&log_dir).map_err(|e| format!("创建调试日志目录失败：{e}"))?;
-    set_debug_log_permissions(&log_dir, 0o700);
+    let _ = set_permissions(&log_dir, 0o700);
 
-    reject_debug_log_symlink(&log_path, "调试日志文件不能是符号链接")?;
-    reject_debug_log_symlink(&prev_path, "轮转调试日志文件不能是符号链接")?;
+    reject_symlink(&log_path, "调试日志文件不能是符号链接")?;
+    reject_symlink(&prev_path, "轮转调试日志文件不能是符号链接")?;
 
     let filtered: Vec<String> = entries
         .iter()
@@ -839,15 +1026,24 @@ fn append_debug_logs_in(
         .collect();
 
     if !filtered.is_empty() {
+        let mut prev_size_before_write: u64 = 0;
+        let mut rotated = false;
         if let Ok(meta) = fs::metadata(&log_path) {
-            if meta.is_file() && meta.len() > max_bytes {
-                if prev_path.exists() {
-                    fs::remove_file(&prev_path)
-                        .map_err(|e| format!("清理旧轮转调试日志失败：{e}"))?;
+            if meta.is_file() {
+                if meta.len() > max_bytes {
+                    if prev_path.exists() {
+                        fs::remove_file(&prev_path)
+                            .map_err(|e| format!("清理旧轮转调试日志失败：{e}"))?;
+                    }
+                    fs::rename(&log_path, &prev_path)
+                        .map_err(|e| format!("轮转调试日志文件失败：{e}"))?;
+                    rotated = true;
+                } else {
+                    prev_size_before_write = meta.len();
                 }
-                fs::rename(&log_path, &prev_path)
-                    .map_err(|e| format!("轮转调试日志文件失败：{e}"))?;
             }
+        } else {
+            rotated = true;
         }
 
         let file = OpenOptions::new()
@@ -855,18 +1051,33 @@ fn append_debug_logs_in(
             .append(true)
             .open(&log_path)
             .map_err(|e| format!("打开调试日志文件失败：{e}"))?;
-        set_debug_log_permissions(&log_path, 0o600);
+        let _ = set_permissions(&log_path, 0o600);
 
+        let mut appended_bytes: u64 = 0;
         let mut writer = BufWriter::new(file);
         for line in &filtered {
             writer
                 .write_all(line.as_bytes())
                 .and_then(|_| writer.write_all(b"\n"))
                 .map_err(|e| format!("写入调试日志失败：{e}"))?;
+            appended_bytes += (line.len() + 1) as u64;
         }
         writer
             .flush()
             .map_err(|e| format!("刷新调试日志落盘失败：{e}"))?;
+
+        if let Ok(mut guard) = debug_line_cache().lock() {
+            if rotated {
+                guard.insert(log_path.clone(), (appended_bytes, filtered.len()));
+            } else if let Some(&(cached_size, cached_lines)) = guard.get(&log_path) {
+                if cached_size == prev_size_before_write {
+                    guard.insert(
+                        log_path.clone(),
+                        (prev_size_before_write + appended_bytes, cached_lines + filtered.len()),
+                    );
+                }
+            }
+        }
     }
 
     inspect_debug_log_status_in(app_data_dir)
@@ -874,9 +1085,9 @@ fn append_debug_logs_in(
 
 fn clear_debug_logs_in(app_data_dir: &Path) -> Result<DebugLogStatus, String> {
     let (log_dir, log_path, prev_path) = debug_log_paths(app_data_dir);
-    reject_debug_log_symlink(&log_dir, "调试日志目录不能是符号链接")?;
-    reject_debug_log_symlink(&log_path, "调试日志文件不能是符号链接")?;
-    reject_debug_log_symlink(&prev_path, "轮转调试日志文件不能是符号链接")?;
+    reject_symlink(&log_dir, "调试日志目录不能是符号链接")?;
+    reject_symlink(&log_path, "调试日志文件不能是符号链接")?;
+    reject_symlink(&prev_path, "轮转调试日志文件不能是符号链接")?;
 
     for target in [&log_path, &prev_path] {
         match fs::remove_file(target) {
@@ -885,14 +1096,17 @@ fn clear_debug_logs_in(app_data_dir: &Path) -> Result<DebugLogStatus, String> {
             Err(err) => return Err(format!("删除调试日志文件失败：{err}")),
         }
     }
+    if let Ok(mut guard) = debug_line_cache().lock() {
+        guard.remove(&log_path);
+    }
 
     inspect_debug_log_status_in(app_data_dir)
 }
 
 fn read_debug_logs_in(app_data_dir: &Path, tail_lines: Option<usize>) -> Result<String, String> {
     let (log_dir, log_path, _) = debug_log_paths(app_data_dir);
-    reject_debug_log_symlink(&log_dir, "调试日志目录不能是符号链接")?;
-    reject_debug_log_symlink(&log_path, "调试日志文件不能是符号链接")?;
+    reject_symlink(&log_dir, "调试日志目录不能是符号链接")?;
+    reject_symlink(&log_path, "调试日志文件不能是符号链接")?;
 
     let limit = match tail_lines {
         None | Some(0) => DEBUG_LOG_DEFAULT_TAIL_LINES,
@@ -938,7 +1152,7 @@ pub async fn append_debug_logs(
     state: State<'_, AppState>,
     entries: Vec<String>,
 ) -> Result<DebugLogStatus, String> {
-    let app_data_dir = resolve_app_data_dir(&state.db)?;
+    let app_data_dir = state.app_data_dir.clone();
     run_blocking(move || {
         let _guard = lock_debug_log_io()?;
         append_debug_logs_in(&app_data_dir, &entries, DEBUG_LOG_MAX_BYTES)
@@ -948,7 +1162,7 @@ pub async fn append_debug_logs(
 
 #[tauri::command]
 pub async fn get_debug_log_status(state: State<'_, AppState>) -> Result<DebugLogStatus, String> {
-    let app_data_dir = resolve_app_data_dir(&state.db)?;
+    let app_data_dir = state.app_data_dir.clone();
     run_blocking(move || {
         let _guard = lock_debug_log_io()?;
         inspect_debug_log_status_in(&app_data_dir)
@@ -958,7 +1172,7 @@ pub async fn get_debug_log_status(state: State<'_, AppState>) -> Result<DebugLog
 
 #[tauri::command]
 pub async fn clear_debug_logs(state: State<'_, AppState>) -> Result<DebugLogStatus, String> {
-    let app_data_dir = resolve_app_data_dir(&state.db)?;
+    let app_data_dir = state.app_data_dir.clone();
     run_blocking(move || {
         let _guard = lock_debug_log_io()?;
         clear_debug_logs_in(&app_data_dir)
@@ -971,7 +1185,7 @@ pub async fn read_debug_logs(
     state: State<'_, AppState>,
     tail_lines: Option<usize>,
 ) -> Result<String, String> {
-    let app_data_dir = resolve_app_data_dir(&state.db)?;
+    let app_data_dir = state.app_data_dir.clone();
     run_blocking(move || {
         let _guard = lock_debug_log_io()?;
         read_debug_logs_in(&app_data_dir, tail_lines)

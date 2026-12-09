@@ -9,9 +9,10 @@ import {
   History,
   Sparkles,
 } from 'lucide-react';
+import { PdfOptimizeBadges } from '../../components/Pdf';
 import { AppDataTable } from '../../components/Table/AppDataTable';
 import type { BatchRunItemRecord, BatchRunSummary } from '../../types/ipc';
-import { formatByteSize, PDF_UPLOAD_FILE_LIMIT, PDF_UPLOAD_LIMIT_BYTES } from '../../lib/ipc';
+import { formatByteSize, PDF_UPLOAD_LIMIT_BYTES } from '../../lib/ipc';
 import { PDF_PAGE_KIND_META } from '../../lib/pdfEngine';
 import {
   SIGN_PAGE_SLOT_NAMES,
@@ -31,7 +32,6 @@ export const BatchDocInfoPopoverContent: React.FC<BatchDocInfoPopoverContentProp
   ({ order, onViewDocDetail, onViewSkippedDetail }) => {
     const opt = order.optimizeInfo;
     const repairedSize = order.repairedBytes?.length ?? opt?.afterSize ?? 0;
-    const exceedsLimit = opt ? !opt.fits : repairedSize > PDF_UPLOAD_FILE_LIMIT;
 
     const contributedMap = useMemo(() => {
       const map = new Map<string, number>();
@@ -70,14 +70,7 @@ export const BatchDocInfoPopoverContent: React.FC<BatchDocInfoPopoverContentProp
           </Space>
           {repairedSize > 0 && (
             <Space size={4}>
-              <Tag color={exceedsLimit ? 'warning' : 'success'} className="mono" style={{ margin: 0 }}>
-                修复件 {formatByteSize(repairedSize)}
-              </Tag>
-              {exceedsLimit && (
-                <Tag color="error" className="mono" style={{ margin: 0 }}>
-                  超 2 MiB
-                </Tag>
-              )}
+              <PdfOptimizeBadges optimizeInfo={opt} byteSize={repairedSize} prefix="修复件 " />
             </Space>
           )}
         </div>
@@ -222,12 +215,7 @@ export const BatchDocInfoPopoverContent: React.FC<BatchDocInfoPopoverContentProp
                 <span style={{ fontWeight: 700, fontSize: 12 }}>修复件内置压缩详情</span>
               </Space>
               <Space size={5}>
-                <Tag
-                  color={opt.optimized ? (opt.lossy ? 'orange' : 'blue') : 'default'}
-                  style={{ margin: 0 }}
-                >
-                  {opt.optimized ? (opt.lossy ? `L${opt.level} 有损` : '无损') : '未压缩'}
-                </Tag>
+                <PdfOptimizeBadges optimizeInfo={opt} byteSize={opt.afterSize} />
                 <Tag color={opt.fits ? 'success' : 'warning'} className="mono" style={{ margin: 0 }}>
                   {opt.fits ? '≤ 2 MiB 达标' : '超 2 MiB 限制'}
                 </Tag>
@@ -396,6 +384,14 @@ export const BatchRepairItemsPopoverContent: React.FC<BatchRepairItemsPopoverCon
 );
 BatchRepairItemsPopoverContent.displayName = 'BatchRepairItemsPopoverContent';
 
+const HISTORY_TABLE_PAGINATION = {
+  defaultPageSize: 50,
+  showSizeChanger: true,
+  pageSizeOptions: [20, 50, 100],
+  showTotal: (t: number) => `共 ${t} 条`,
+};
+const HISTORY_TABLE_SCROLL = { x: 740 } as const;
+
 export const BatchHistoryRunView: React.FC<{ run: BatchRunSummary }> = React.memo(({ run }) => {
   const columns: ColumnsType<BatchRunItemRecord> = useMemo(
     () => [
@@ -456,8 +452,8 @@ export const BatchHistoryRunView: React.FC<{ run: BatchRunSummary }> = React.mem
           rowKey={(r, idx) => `${r.orderNo}-${idx}`}
           columns={columns}
           dataSource={run.items}
-          pagination={{ defaultPageSize: 50, showSizeChanger: true, pageSizeOptions: [20, 50, 100], showTotal: (t) => `共 ${t} 条` }}
-          scroll={{ x: 740 }}
+          pagination={HISTORY_TABLE_PAGINATION}
+          scroll={HISTORY_TABLE_SCROLL}
         />
       </Card>
     </div>

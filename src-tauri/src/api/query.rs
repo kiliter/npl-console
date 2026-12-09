@@ -168,7 +168,7 @@ fn parse_records_array(bytes: &[u8]) -> Result<Vec<Value>, String> {
     }
 }
 
-/// 按单据号 / 手机号 / 受理流水（含跨月范围）查询工单列表，并自动记录查询历史。
+/// 按单据号 / 手机号 / 受理流水（含跨月范围）查询工单列表，并按 `record_history` 开关决定是否记录手工查询历史。
 pub async fn query_works(
     db: &Arc<Mutex<Database>>,
     client: &reqwest::Client,
@@ -177,15 +177,16 @@ pub async fn query_works(
     let bodies = build_work_query_bodies(req)?;
     let auth = load_auth_context_async(db).await?;
 
-    // 持久化查询历史（卸载到阻塞线程池，非关键路径失败不阻断查询）。
-    {
+    // 仅在手工查询（record_history 默认为 true）时异步并发持久化查询历史，既不阻塞 HTTP 发包，
+    // 又避免批量自动修复流水线（record_history = Some(false)）冲毁手工历史或争抢全局 DB 锁。
+    let history_handle = if req.record_history.unwrap_or(true) {
         let db_hist = Arc::clone(db);
         let field = req.field.trim().to_string();
         let value = req.value.trim().to_string();
         let start_month = req.start_month.trim().to_string();
         let end_month = req.end_month.trim().to_string();
         let range_mode = req.range_mode;
-        let _ = tokio::task::spawn_blocking(move || {
+        Some(tokio::task::spawn_blocking(move || {
             if let Ok(guard) = db_hist.lock() {
                 let _ = guard.add_query_history(
                     &field,
@@ -195,9 +196,10 @@ pub async fn query_works(
                     range_mode,
                 );
             }
-        })
-        .await;
-    }
+        }))
+    } else {
+        None
+    };
 
     let total_months = bodies.len();
     let mut works: Vec<Value> = Vec::new();
@@ -268,6 +270,10 @@ pub async fn query_works(
                 Err(e) => failures.push(format!("{month_label}：{e}")),
             }
         }
+    }
+
+    if let Some(handle) = history_handle {
+        let _ = handle.await;
     }
 
     Ok(WorkQueryResponse {

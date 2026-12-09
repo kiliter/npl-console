@@ -2,32 +2,11 @@ import React, { useMemo } from 'react';
 import { Input, Space, Tag, Tooltip } from 'antd';
 import { Clock, Code2, Copy, FileText, HardDrive, Search, Shield, Table2 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
+import { CORE_WORK_KEY_SET, formatWorkFieldValue } from '../../components/Work/WorkDetailGrid';
 import type { TableQueryPreset } from '../../store/appStore';
 import { highlightTextHtml } from '../../lib/ipc';
 import type { JsonRecord } from '../../types/ipc';
 import type { QueryField } from './WorkOrderSidebar';
-
-const PRIMARY_DETAIL_KEYS = new Set([
-  'caseNo',
-  'sysAccept',
-  'phoneNo',
-  'custName',
-  'opMonth',
-  'opTime',
-  'createTime',
-  'bizName',
-  'busiName',
-  'regionCode',
-  'regionName',
-  'channelId',
-  'channelCode',
-  'loginNo',
-  'status',
-  'woState',
-  'ext8',
-  'ext7',
-  'crmId',
-]);
 
 interface WorkOrderDetailTabProps {
   activeWork: JsonRecord;
@@ -111,9 +90,9 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
     const extraFields = useMemo(() => {
       const q = detailFilter.trim().toLowerCase();
       return Object.entries(activeWork).filter(([k, v]) => {
-        if (PRIMARY_DETAIL_KEYS.has(k)) return false;
+        if (CORE_WORK_KEY_SET.has(k)) return false;
         if (!q) return true;
-        return `${k} ${String(v ?? '')}`.toLowerCase().includes(q);
+        return `${k} ${formatWorkFieldValue(v)}`.toLowerCase().includes(q);
       });
     }, [activeWork, detailFilter]);
 
@@ -289,12 +268,8 @@ export const WorkOrderDetailTab: React.FC<WorkOrderDetailTabProps> = React.memo(
               }}
             >
               {extraFields.map(([k, v]) => {
-                const str =
-                  v === null || v === undefined
-                    ? '—'
-                    : typeof v === 'object'
-                      ? JSON.stringify(v)
-                      : String(v);
+                const formatted = formatWorkFieldValue(v);
+                const str = formatted || '—';
                 return (
                   <div
                     key={k}

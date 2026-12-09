@@ -11,8 +11,6 @@ export type {
   PdfAnalyzedPage,
   PdfDetectedImage,
   PdfDocumentMeta,
-  PdfEditHistoryState,
-  PdfEditSnapshot,
   PdfPageInfo,
   PdfPageKind,
   PdfPageOperation,
@@ -23,9 +21,19 @@ export type {
 } from './pdf/types';
 
 export {
+  SIGN_PAGE_SLOTS,
+  SIGN_PAGE_SLOT_NAMES,
+  SIGN_SLOT_ERASE_REGION,
+  fitImageIntoSlot,
+  isSignatureSlotImage,
+  mapSameSpotRect,
+} from './pdf/types';
+
+export {
   base64ToBytes,
   bytesToBase64,
   bytesToDataUrl,
+  canvasToPngBytesAsync,
   computeMd5Hex,
   computeSha256Hex,
   dataUrlToBytes,
@@ -39,9 +47,9 @@ export {
   computePdfBytesFingerprint,
   extractPageRegionsAsPng,
   extractPageRegionsRawAndPreview,
-  getCachedPdfDocument,
   isPdfUiBusy,
   loadPdfMeta,
+  readPdfPageCountFast,
   renderPdfPageThumbnail,
   renderPdfPageToCanvas,
   setPdfScrollBusy,
@@ -73,12 +81,8 @@ export {
 export {
   alignSignaturePages,
   buildAutoSignFillPlan,
-  commitEditSnapshot,
   composeEditedPdf,
   composeEditedPdfBase64,
   computeTextSimilarity,
-  createEditHistory,
   duplicatePdfPageAfter,
-  redoEditHistory,
-  undoEditHistory,
 } from './pdf/compose';

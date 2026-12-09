@@ -1,4 +1,4 @@
-import { pdfjsLib, withCachedPdfDocument } from './cache';
+import { pdfjsLib, waitForPdfUiIdle, withCachedPdfDocument } from './cache';
 import {
   IDENTITY_MATRIX,
   REPAIR_TEMPLATES,
@@ -16,17 +16,25 @@ import {
   type PdfDetectedImage,
   type PdfPageKind,
 } from './types';
-import { applyWhiteBgRemoval, bytesToDataUrl, dataUrlToBytes, detectImageMime } from './utils';
+import {
+  applyWhiteBgRemoval,
+  bytesToDataUrl,
+  canvasToPngBytesAsync,
+  detectImageMime,
+} from './utils';
 
 export { REPAIR_TEMPLATES, SIGN_SLOT_LABELS };
 
 /* ===================== 透明去白底与高清裁剪提取 ===================== */
 
-async function canvasToPngResult(canvas: HTMLCanvasElement): Promise<ExtractedImageResult> {
-  const dataUrl = canvas.toDataURL('image/png');
+async function canvasToPngResult(
+  canvas: HTMLCanvasElement,
+  includeDataUrl = true,
+): Promise<ExtractedImageResult> {
+  const pngBytes = await canvasToPngBytesAsync(canvas);
   return {
-    pngBytes: dataUrlToBytes(dataUrl),
-    dataUrl,
+    pngBytes,
+    dataUrl: includeDataUrl ? bytesToDataUrl(pngBytes, 'image/png') : '',
     width: canvas.width,
     height: canvas.height,
   };
@@ -39,11 +47,19 @@ export async function extractRegionAsPng(
   bytes: Uint8Array,
   pageNumber: number,
   rect: CropRectNormalized,
-  options?: { scale?: number; removeWhiteBg?: boolean; whiteThreshold?: number },
+  options?: {
+    scale?: number;
+    removeWhiteBg?: boolean;
+    whiteThreshold?: number;
+    includeDataUrl?: boolean;
+  },
 ): Promise<ExtractedImageResult> {
   const scale = options?.scale ?? 2.6;
   const removeWhiteBg = options?.removeWhiteBg ?? true;
   const whiteThreshold = options?.whiteThreshold ?? 232;
+  const includeDataUrl = options?.includeDataUrl ?? true;
+
+  await waitForPdfUiIdle();
 
   return await withCachedPdfDocument(bytes, async (doc, canCleanupPage) => {
     const safePage = Math.max(1, Math.min(pageNumber, doc.numPages));
@@ -79,7 +95,7 @@ export async function extractRegionAsPng(
         cropCtx.putImageData(imgData, 0, 0);
       }
 
-      return await canvasToPngResult(cropCanvas);
+      return await canvasToPngResult(cropCanvas, includeDataUrl);
     } finally {
       cropCanvas.width = 0;
       cropCanvas.height = 0;
@@ -96,37 +112,66 @@ export async function extractRegionAsPng(
 
 /**
  * 将任意图片字节（PNG/JPG/WEBP）规范化为 PNG，并可选择是否透明去白底。
+ * 优先走 `createImageBitmap(Blob)` 后台线程解码 + 异步 `toBlob` 编码，零主线程大字符串 Base64 解码阻塞。
  */
 export async function processImageBytesToPng(
   sourceBytes: Uint8Array,
   removeWhiteBg: boolean,
   whiteThreshold = 232,
+  includeDataUrl = true,
 ): Promise<ExtractedImageResult> {
   const mime = detectImageMime(sourceBytes);
-  const srcUrl = bytesToDataUrl(sourceBytes, mime);
-
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('图片解码失败，请确认文件格式有效'));
-    el.src = srcUrl;
-  });
-
+  const blob = new Blob([sourceBytes as BlobPart], { type: mime });
   const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, img.naturalWidth || img.width);
-  canvas.height = Math.max(1, img.naturalHeight || img.height);
+
   try {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('无法创建图片处理画布');
-    ctx.drawImage(img, 0, 0);
+    let drawn = false;
+    if (typeof createImageBitmap === 'function') {
+      try {
+        const bitmap = await createImageBitmap(blob);
+        try {
+          canvas.width = Math.max(1, bitmap.width);
+          canvas.height = Math.max(1, bitmap.height);
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('无法创建图片处理画布');
+          ctx.drawImage(bitmap, 0, 0);
+          drawn = true;
+        } finally {
+          bitmap.close();
+        }
+      } catch {
+        drawn = false;
+      }
+    }
+
+    if (!drawn) {
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('图片解码失败，请确认文件格式有效'));
+          el.src = objUrl;
+        });
+        canvas.width = Math.max(1, img.naturalWidth || img.width);
+        canvas.height = Math.max(1, img.naturalHeight || img.height);
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('无法创建图片处理画布');
+        ctx.drawImage(img, 0, 0);
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    }
 
     if (removeWhiteBg) {
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('无法创建图片处理画布');
       const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
       applyWhiteBgRemoval(imgData, whiteThreshold);
       ctx.putImageData(imgData, 0, 0);
     }
 
-    return await canvasToPngResult(canvas);
+    return await canvasToPngResult(canvas, includeDataUrl);
   } finally {
     canvas.width = 0;
     canvas.height = 0;

@@ -65,7 +65,7 @@ interface TableRowDetailDrawerProps {
 
 export const TableRowDetailDrawer: React.FC<TableRowDetailDrawerProps> = React.memo(
   ({ open, tableName, rowIndex, totalRows, row, onClose, onCopy }) => {
-    const formattedHtml = useMemo(() => (row ? formatJsonHtml(row) : ''), [row]);
+    const formattedHtml = useMemo(() => (open && row ? formatJsonHtml(row) : ''), [open, row]);
     const { showContextMenu } = useContextMenu();
     const { showToast } = useToastActions();
 

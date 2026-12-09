@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import { Button, Space, Tag, Tooltip } from 'antd';
 import {
   ArrowRight,
@@ -21,6 +21,8 @@ import {
 } from '../../lib/pdfEngine';
 import { PdfPageCanvas } from '../../components/Pdf';
 import type { CropDraftState, SharedMaterial } from './types';
+
+const EVICT_DISTANCE = 5;
 
 export interface EditorSourcePageItemProps {
   pdfBytes: Uint8Array;
@@ -58,6 +60,61 @@ export interface EditorSourcePageItemProps {
   onPageRendered: () => void;
 }
 
+function areEditorSourcePageItemPropsEqual(
+  prev: EditorSourcePageItemProps,
+  next: EditorSourcePageItemProps,
+): boolean {
+  if (
+    prev.pdfBytes !== next.pdfBytes ||
+    prev.docToken !== next.docToken ||
+    prev.page !== next.page ||
+    prev.totalPages !== next.totalPages ||
+    prev.zoomScale !== next.zoomScale ||
+    prev.isPadded !== next.isPadded ||
+    prev.manualCropMode !== next.manualCropMode ||
+    prev.extracting !== next.extracting ||
+    prev.pageAnchors !== next.pageAnchors ||
+    prev.selectedIndexMap !== next.selectedIndexMap ||
+    prev.selectedCount !== next.selectedCount ||
+    prev.pageDraft !== next.pageDraft ||
+    prev.scrollRootRef !== next.scrollRootRef ||
+    prev.setWrapperRef !== next.setWrapperRef ||
+    prev.setPaperRef !== next.setPaperRef ||
+    prev.onPointerDown !== next.onPointerDown ||
+    prev.onPointerMove !== next.onPointerMove ||
+    prev.onPointerUp !== next.onPointerUp ||
+    prev.onClickSourceImage !== next.onClickSourceImage ||
+    prev.onClearSelection !== next.onClearSelection ||
+    prev.onExtractSingleImage !== next.onExtractSingleImage ||
+    prev.onInspectSourceImage !== next.onInspectSourceImage ||
+    prev.onCopySourceImageBase64 !== next.onCopySourceImageBase64 ||
+    prev.onSelectActiveAsset !== next.onSelectActiveAsset ||
+    prev.onToggleManualCrop !== next.onToggleManualCrop ||
+    prev.onPageRendered !== next.onPageRendered
+  ) {
+    return false;
+  }
+
+  if (prev.activeAssetId !== next.activeAssetId) {
+    const prevHasAnchor =
+      prev.activeAssetId !== null && prev.pageAnchors.some((a) => a.id === prev.activeAssetId);
+    const nextHasAnchor =
+      next.activeAssetId !== null && next.pageAnchors.some((a) => a.id === next.activeAssetId);
+    if (prevHasAnchor || nextHasAnchor) return false;
+  }
+
+  const pageNum = next.page.pageIndex + 1;
+  const prevIsActive = prev.activePage === pageNum;
+  const nextIsActive = next.activePage === pageNum;
+  if (prevIsActive !== nextIsActive) return false;
+
+  const prevInKeep = Math.abs(prev.activePage - pageNum) <= EVICT_DISTANCE;
+  const nextInKeep = Math.abs(next.activePage - pageNum) <= EVICT_DISTANCE;
+  if (prevInKeep !== nextInKeep) return false;
+
+  return true;
+}
+
 export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.memo(
   ({
     pdfBytes,
@@ -89,7 +146,6 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
     onToggleManualCrop,
     onPageRendered,
   }) => {
-    const [hoveredImgId, setHoveredImgId] = useState<string | null>(null);
     const { showContextMenu } = useContextMenu();
 
     // 热区按归一化面积从大到小排序：大图在底层，小图永远压在大图之上
@@ -101,11 +157,6 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
         return a.objectIndex - b.objectIndex;
       });
     }, [page.images]);
-
-    const hoveredImg = useMemo(
-      () => (hoveredImgId ? sortedImages.find((img) => img.id === hoveredImgId) ?? null : null),
-      [hoveredImgId, sortedImages],
-    );
 
     const singleSelectedImg = useMemo(() => {
       if (selectedCount !== 1) return null;
@@ -219,6 +270,7 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
           gap: 6,
           minWidth: '100%',
           width: 'max-content',
+          contain: 'layout style',
         }}
       >
         {/* 每页类型标头 */}
@@ -316,19 +368,16 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
             />
           ))}
 
-          {/* PDF 真实内嵌图片热区：按面积降序分层，zIndex 锁定 10 + rank */}
+          {/* PDF 真实内嵌图片热区：纯 CSS :hover 驱动，零 JS hover state 重渲染 */}
           {!manualCropMode &&
             sortedImages.map((img, rank) => {
               const isSelected = selectedIndexMap.has(img.id);
-              const isHovered = hoveredImgId === img.id;
+              const floatBelow = img.rect.y < 0.12;
 
               return (
                 <div
                   key={img.id}
-                  onMouseEnter={() => setHoveredImgId(img.id)}
-                  onMouseLeave={() =>
-                    setHoveredImgId((prev) => (prev === img.id ? null : prev))
-                  }
+                  className={`pdf-overlay-interactive editor-src-img-hotspot${isSelected ? ' is-selected' : ''}`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onClickSourceImage(page.pageIndex, img, e.ctrlKey || e.metaKey);
@@ -342,21 +391,30 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
                     height: `${img.rect.height * 100}%`,
                     borderRadius: 3,
                     cursor: 'pointer',
-                    border: isSelected
-                      ? '2px solid var(--accent)'
-                      : isHovered
-                        ? '2px solid #3b82f6'
-                        : '1px dashed rgba(37, 99, 235, 0.36)',
-                    background: isSelected
-                      ? 'rgba(37, 99, 235, 0.14)'
-                      : isHovered
-                        ? 'rgba(59, 130, 246, 0.09)'
-                        : 'rgba(37, 99, 235, 0.02)',
                     boxShadow: isSelected ? '0 0 0 2px rgba(37, 99, 235, 0.22)' : 'none',
-                    transition: 'border-color 0.1s, background-color 0.1s',
                     zIndex: 10 + rank,
                   }}
-                />
+                >
+                  <div
+                    className="pdf-hover-tip"
+                    style={{
+                      position: 'absolute',
+                      left: 0,
+                      [floatBelow ? 'bottom' : 'top']: -24,
+                      background: 'rgba(15, 23, 42, 0.88)',
+                      color: '#ffffff',
+                      fontSize: 10,
+                      fontWeight: 600,
+                      padding: '2px 6px',
+                      borderRadius: 4,
+                      whiteSpace: 'nowrap',
+                      pointerEvents: 'none',
+                      zIndex: 220,
+                    }}
+                  >
+                    {img.label} · {img.pixelWidth}×{img.pixelHeight}（单击菜单 · Ctrl/⌘ 多选）
+                  </div>
+                </div>
               );
             })}
 
@@ -396,36 +454,6 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
                 </div>
               );
             })}
-
-          {/* 独立同级兄弟浮层：Hover 提示条（zIndex: 220） */}
-          {!manualCropMode &&
-            hoveredImg &&
-            !selectedIndexMap.has(hoveredImg.id) &&
-            (() => {
-              const floatBelow = hoveredImg.rect.y < 0.12;
-              return (
-                <div
-                  style={{
-                    position: 'absolute',
-                    left: `${Math.min(hoveredImg.rect.x, 0.56) * 100}%`,
-                    top: floatBelow
-                      ? `calc(${(hoveredImg.rect.y + hoveredImg.rect.height) * 100}% + 4px)`
-                      : `calc(${hoveredImg.rect.y * 100}% - 24px)`,
-                    background: 'rgba(15, 23, 42, 0.88)',
-                    color: '#ffffff',
-                    fontSize: 10,
-                    fontWeight: 600,
-                    padding: '2px 6px',
-                    borderRadius: 4,
-                    whiteSpace: 'nowrap',
-                    pointerEvents: 'none',
-                    zIndex: 220,
-                  }}
-                >
-                  {hoveredImg.label} · {hoveredImg.pixelWidth}×{hoveredImg.pixelHeight}（单击菜单 · Ctrl/⌘ 多选）
-                </div>
-              );
-            })()}
 
           {/* 独立同级兄弟浮层：单选紧凑操作菜单（含提取插入、去背插入、放大/Base64、复制 Base64） */}
           {!manualCropMode &&
@@ -549,6 +577,7 @@ export const EditorSourcePageItem: React.FC<EditorSourcePageItemProps> = React.m
       </div>
     );
   },
+  areEditorSourcePageItemPropsEqual,
 );
 
 EditorSourcePageItem.displayName = 'EditorSourcePageItem';

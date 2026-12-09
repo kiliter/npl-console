@@ -12,6 +12,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
+import { APP_THEMES } from '../../constants/theme';
 import { useAppStore } from '../../store/appStore';
 import type { ThemeId } from '../../types/ipc';
 
@@ -130,33 +131,24 @@ export const CmdPaletteModal: React.FC = () => {
         icon: <Settings size={14} />,
         run: () => openSettings(),
       },
-      {
-        id: 'theme-crystal',
-        label: `切换亮色主题：晶透极光白${theme === 'crystal-aurora' ? '（当前）' : ''}`,
-        hint: '亮色主题',
-        tagColor: 'processing',
-        keywords: 'theme crystal aurora jingtou jiguang',
-        icon: <Palette size={14} />,
-        run: () => switchTheme('crystal-aurora', '晶透极光白'),
-      },
-      {
-        id: 'theme-mint',
-        label: `切换亮色主题：冰川青釉${theme === 'glacier-mint' ? '（当前）' : ''}`,
-        hint: '亮色主题',
-        tagColor: 'cyan',
-        keywords: 'theme glacier mint bingchuan qingyou',
-        icon: <Palette size={14} />,
-        run: () => switchTheme('glacier-mint', '冰川青釉'),
-      },
-      {
-        id: 'theme-swiss',
-        label: `切换亮色主题：瑞士朱印${theme === 'swiss-archival' ? '（当前）' : ''}`,
-        hint: '亮色主题',
-        tagColor: 'volcano',
-        keywords: 'theme swiss archival ruishi zhuyin',
-        icon: <Palette size={14} />,
-        run: () => switchTheme('swiss-archival', '瑞士朱印'),
-      },
+      ...APP_THEMES.map((item) => {
+        const cnName = item.name.split(' · ')[1] ?? item.name;
+        const tagColor =
+          item.id === 'crystal-aurora'
+            ? 'processing'
+            : item.id === 'glacier-mint'
+              ? 'cyan'
+              : 'volcano';
+        return {
+          id: `theme-${item.id}`,
+          label: `切换亮色主题：${cnName}${theme === item.id ? '（当前）' : ''}`,
+          hint: '亮色主题',
+          tagColor,
+          keywords: `theme ${item.id} ${item.name}`,
+          icon: <Palette size={14} />,
+          run: () => switchTheme(item.id, cnName),
+        };
+      }),
     ];
   }, [openSettings, setNav, setTheme, showToast, theme, toggleInspector]);
 

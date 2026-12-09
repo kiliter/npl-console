@@ -898,12 +898,112 @@ mark.hl {
   stroke: var(--accent);
   stroke-width: 2;
   stroke-dasharray: 6 6;
-  animation: flowDash 1.2s linear infinite;
 }
-@keyframes flowDash {
-  to {
-    stroke-dashoffset: -24;
-  }
+
+/* 通用 PDF 热区纯 CSS :hover 与滚动期间 pointer-events 隔离（零 React 重渲染） */
+.batch-pdf-scrolling .batch-pdf-overlay-interactive,
+.pdf-pane-scrolling .pdf-overlay-interactive {
+  pointer-events: none !important;
+}
+.batch-pdf-scrolling .batch-pdf-hover-tip,
+.pdf-pane-scrolling .pdf-hover-tip {
+  display: none !important;
+}
+.batch-pdf-img-hotspot {
+  border: 1px dashed rgba(37, 99, 235, 0.24);
+  background: transparent;
+}
+.batch-pdf-img-hotspot:hover {
+  border: 1.5px dashed #3b82f6;
+  background: rgba(59, 130, 246, 0.07);
+  z-index: 95 !important;
+}
+.batch-pdf-img-hotspot.is-selected {
+  border: 2px solid var(--accent);
+  background: rgba(37, 99, 235, 0.12);
+}
+.batch-pdf-img-tip {
+  display: none;
+}
+.batch-pdf-img-hotspot:not(.is-selected):hover .batch-pdf-img-tip {
+  display: block;
+}
+.batch-pdf-patch-hotspot {
+  border: 2px solid #d97706;
+  background: rgba(245, 158, 11, 0.14);
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+.batch-pdf-patch-hotspot:hover {
+  border: 2.5px solid #059669;
+  background: rgba(16, 185, 129, 0.20);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.30), 0 4px 12px rgba(5, 150, 105, 0.22);
+  z-index: 215 !important;
+}
+.batch-pdf-patch-hotspot:hover .batch-pdf-patch-badge {
+  background: #059669 !important;
+}
+.batch-pdf-patch-tip {
+  display: none;
+}
+.batch-pdf-patch-hotspot:hover .batch-pdf-patch-tip {
+  display: block;
+}
+
+.editor-src-img-hotspot {
+  border: 1px dashed rgba(37, 99, 235, 0.28);
+  background: transparent;
+  transition: border-color 0.1s, background-color 0.1s;
+}
+.editor-src-img-hotspot:hover {
+  border: 1.5px dashed var(--accent);
+  background: rgba(37, 99, 235, 0.06);
+  z-index: 88 !important;
+}
+.editor-src-img-hotspot.is-selected {
+  border: 2px solid var(--accent);
+  background: rgba(37, 99, 235, 0.12);
+}
+.editor-src-img-hotspot .pdf-hover-tip {
+  display: none;
+}
+.editor-src-img-hotspot:not(.is-selected):hover .pdf-hover-tip {
+  display: block;
+}
+
+.editor-native-img-hotspot {
+  border: 1px dashed rgba(2, 132, 199, 0.22);
+  background: transparent;
+  transition: border-color 0.1s, background-color 0.1s;
+}
+.editor-native-img-hotspot:hover {
+  border: 1.5px dashed #0284c7;
+  background: rgba(2, 132, 199, 0.05);
+  z-index: 75 !important;
+}
+.editor-native-img-hotspot.is-selected {
+  border: 1.5px solid #0284c7;
+  background: rgba(2, 132, 199, 0.08);
+}
+.editor-native-img-hotspot .pdf-hover-tip {
+  display: none;
+}
+.editor-native-img-hotspot:not(.is-selected):hover .pdf-hover-tip {
+  display: block;
+}
+
+.editor-erased-region {
+  background: #ffffff;
+  border: none;
+}
+.editor-erased-region:hover {
+  border: 1px dashed rgba(225, 29, 72, 0.45);
+}
+.editor-erased-region .editor-erased-restore-btn {
+  display: none;
+}
+.editor-erased-region:hover .editor-erased-restore-btn {
+  display: inline-flex;
 }
 
 .batch-split {

@@ -367,10 +367,16 @@ export const BatchRepairPage: React.FC = () => {
               status: 'uploaded',
               stageText: '已上传',
               uploadedAt,
-              // 已完成上传的订单释放修复件字节与历史单字节（保留元数据），降低长队列常驻内存占用
+              // 已完成上传的订单完整释放修复件、目标单、历史单与补图切片字节/DataURL（保留元数据），根治长队列内存滞留
               repairedBytes: undefined,
               repairedPages: undefined,
+              target: o.target ? { ...o.target, bytes: undefined } : undefined,
               history: o.history.map((h) => ({ ...h, bytes: undefined })),
+              items: o.items.map((it) => ({
+                ...it,
+                pngBytes: new Uint8Array(0),
+                dataUrl: '',
+              })),
             }
           : o,
       ),

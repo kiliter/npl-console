@@ -20,10 +20,12 @@ import {
   type LogDownloadRequest,
   type LogDownloadResponse,
   type LogInstanceEntry,
+  type ObsDownloadBytesResponse,
   type ObsDownloadRequest,
   type ObsDownloadResponse,
   type ObsUploadRequest,
   type ObsUploadResponse,
+  type OptimizePdfRawMeta,
   type OptimizePdfRequest,
   type OptimizePdfResponse,
   type PdfOptimizeSummary,
@@ -36,7 +38,7 @@ import {
   type WorkQueryResponse,
 } from '../types/ipc';
 import { base64ToUint8Array, formatByteSize, uint8ArrayToBase64 } from './formatters';
-import { loadPdfMeta } from './pdf/cache';
+import { readPdfPageCountFast } from './pdf/cache';
 import { sanitizeFileName } from './platform';
 
 export { PDF_UPLOAD_FILE_LIMIT, PDF_UPLOAD_LIMIT_BYTES };
@@ -97,7 +99,10 @@ export function extractErrorMessage(err: unknown): string {
   return String(err);
 }
 
-async function callIpc<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function callIpc<T>(
+  cmd: string,
+  args?: Record<string, unknown> | Uint8Array | ArrayBuffer,
+): Promise<T> {
   if (!isTauriRuntime()) {
     throw new Error(
       `当前处于纯浏览器预览环境，无法调用桌面原生命令 "${cmd}"。请通过 Tauri 桌面端（npm run tauri dev）运行。`
@@ -108,6 +113,40 @@ async function callIpc<T>(cmd: string, args?: Record<string, unknown>): Promise<
   } catch (err) {
     throw new Error(extractErrorMessage(err));
   }
+}
+
+function normalizeIpcBinaryBuffer(raw: ArrayBuffer | Uint8Array | number[]): Uint8Array {
+  if (raw instanceof Uint8Array) return raw;
+  if (raw instanceof ArrayBuffer) return new Uint8Array(raw);
+  if (ArrayBuffer.isView(raw)) {
+    const view = raw as ArrayBufferView;
+    return new Uint8Array(view.buffer, view.byteOffset, view.byteLength);
+  }
+  return new Uint8Array(raw);
+}
+
+/**
+ * 解码 Rust `encode_binary_ipc_frame` 返回的紧凑二进制帧：
+ * `[u32 big-endian header_json_len][UTF-8 JSON header][raw payload bytes]`
+ */
+function decodeBinaryIpcFrame<T>(raw: ArrayBuffer | Uint8Array | number[]): {
+  meta: T;
+  payload: Uint8Array;
+} {
+  const bytes = normalizeIpcBinaryBuffer(raw);
+  if (bytes.byteLength < 4) {
+    throw new Error('二进制 IPC 响应帧损坏（长度不足 4 字节）');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const headerLen = view.getUint32(0, false);
+  if (4 + headerLen > bytes.byteLength) {
+    throw new Error('二进制 IPC 响应帧头长度越界');
+  }
+  const headerBytes = bytes.subarray(4, 4 + headerLen);
+  const headerJson = new TextDecoder('utf-8').decode(headerBytes);
+  const meta = JSON.parse(headerJson) as T;
+  const payload = bytes.subarray(4 + headerLen);
+  return { meta, payload };
 }
 
 export function createBrowserFallbackBootstrap(): BootstrapPayload {
@@ -366,10 +405,48 @@ export async function deleteQueryHistory(id: number): Promise<void> {
 
 // ==================== 3. OBS 与本地文件 IPC ====================
 
+/**
+ * OBS 文件原始二进制直通下载（走 `tauri::ipc::Response` 二进制通道，彻底消除多 MB Base64 编解码）。
+ */
+export async function downloadObsFileBytes(
+  request: ObsDownloadRequest
+): Promise<ObsDownloadBytesResponse> {
+  const rawBuf = await callIpc<ArrayBuffer>('download_obs_file_raw', { request });
+  const { meta, payload } = decodeBinaryIpcFrame<{
+    size: number;
+    detectedType: string;
+    contentType: string;
+  }>(rawBuf);
+  return {
+    bytes: payload,
+    size: meta.size,
+    detectedType: meta.detectedType,
+    contentType: meta.contentType,
+  };
+}
+
 export async function downloadObsFile(
   request: ObsDownloadRequest
 ): Promise<ObsDownloadResponse> {
-  return callIpc<ObsDownloadResponse>('download_obs_file', { request });
+  const res = await downloadObsFileBytes(request);
+  let cachedB64: string | undefined;
+  const out: ObsDownloadResponse = {
+    bytesBase64: '',
+    size: res.size,
+    detectedType: res.detectedType,
+    contentType: res.contentType,
+  };
+  Object.defineProperty(out, 'bytesBase64', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cachedB64 === undefined) {
+        cachedB64 = uint8ArrayToBase64(res.bytes);
+      }
+      return cachedB64;
+    },
+  });
+  return out;
 }
 
 export async function uploadObsFile(
@@ -432,36 +509,64 @@ export interface OptimizePdfSafelyResult {
   summary: PdfOptimizeSummary;
 }
 
+function createLazyBase64Result(
+  bytes: Uint8Array,
+  summary: PdfOptimizeSummary,
+  knownBase64?: string,
+): OptimizePdfSafelyResult {
+  let cachedBase64 = knownBase64;
+  const result: OptimizePdfSafelyResult = {
+    bytes,
+    bytesBase64: '',
+    summary,
+  };
+  Object.defineProperty(result, 'bytesBase64', {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cachedBase64 === undefined) {
+        cachedBase64 = uint8ArrayToBase64(bytes);
+      }
+      return cachedBase64;
+    },
+  });
+  return result;
+}
+
 /**
- * 调用 Rust 内置 PDF 压缩引擎，并在前端使用 pdf.js（loadPdfMeta）核验页数与结构完整性。
- * 若压缩后无法正常解析或页数与原件不一致，自动回退未压缩原件，绝不损坏单据。
+ * 调用 Rust 内置 PDF 5 级压缩引擎（走二进制 `optimize_pdf_raw` 通道）：
+ * - 零 Base64 请求/响应编解码，当未压缩（`optimized === false`）时后端回传 0 字节负载，前端直接复用原 `rawBytes`；
+ * - 直接复用 Rust 页树解析出的 `pageCount`（仅在缺失时用不入主 `pdfDocumentCache` 且 0 次 `getPage` 的 `readPdfPageCountFast` 兜底），
+ *   彻底杜绝 `loadPdfMeta` 串行 `getPage` 抢占单线程 `pdf.js` Worker 与挤爆 10 槽位文档缓存；
+ * - `bytesBase64` 采用按需惰性派生，仅在调用方真正访问 `.bytesBase64` 时编码一次。
  */
 export async function optimizePdfBytesSafely(
   rawBytes: Uint8Array,
   options?: OptimizePdfSafelyOptions
 ): Promise<OptimizePdfSafelyResult> {
   const limitBytes = options?.limitBytes ?? PDF_UPLOAD_FILE_LIMIT;
-  const rawBase64 = options?.rawBase64 ?? uint8ArrayToBase64(rawBytes);
+  const startLevel = options?.startLevel ?? 0;
 
   const buildFallback = (
     label: string,
     verifiedFallback = false
-  ): OptimizePdfSafelyResult => ({
-    bytes: rawBytes,
-    bytesBase64: rawBase64,
-    summary: {
-      level: 0,
-      label,
-      beforeSize: rawBytes.length,
-      afterSize: rawBytes.length,
-      fontsSubset: 0,
-      objectsMerged: 0,
-      lossy: false,
-      fits: rawBytes.length <= limitBytes,
-      optimized: false,
-      verifiedFallback,
-    },
-  });
+  ): OptimizePdfSafelyResult =>
+    createLazyBase64Result(
+      rawBytes,
+      {
+        level: 0,
+        label,
+        beforeSize: rawBytes.length,
+        afterSize: rawBytes.length,
+        fontsSubset: 0,
+        objectsMerged: 0,
+        lossy: false,
+        fits: rawBytes.length <= limitBytes,
+        optimized: false,
+        verifiedFallback,
+      },
+      options?.rawBase64,
+    );
 
   if (!isTauriRuntime()) {
     return buildFallback('浏览器预览模式未压缩');
@@ -474,66 +579,97 @@ export async function optimizePdfBytesSafely(
 
   if (beforePageCount === null) {
     try {
-      const meta = await loadPdfMeta(rawBytes);
-      beforePageCount = meta.pageCount;
+      beforePageCount = await readPdfPageCountFast(rawBytes);
     } catch {
       beforePageCount = null;
     }
   }
 
-  let res: OptimizePdfResponse;
+  let meta: OptimizePdfRawMeta;
+  let optimizedPayload: Uint8Array;
   try {
-    res = await optimizePdf({
-      bytesBase64: rawBase64,
-      limitBytes,
-      startLevel: options?.startLevel,
-    });
+    const reqFrame = new Uint8Array(8 + rawBytes.byteLength);
+    const reqView = new DataView(reqFrame.buffer, reqFrame.byteOffset, reqFrame.byteLength);
+    reqView.setUint32(0, Math.max(0, Math.floor(limitBytes)) >>> 0, false);
+    reqFrame[4] = Math.max(0, Math.min(255, Math.floor(startLevel)));
+    reqFrame.set(rawBytes, 8);
+
+    const rawResp = await callIpc<ArrayBuffer>('optimize_pdf_raw', reqFrame);
+    const decoded = decodeBinaryIpcFrame<OptimizePdfRawMeta>(rawResp);
+    meta = decoded.meta;
+    optimizedPayload = decoded.payload;
   } catch {
-    return buildFallback('内置压缩调用异常，已保留原件', true);
+    // 二进制通道异常时优雅回退 JSON 压缩通道（传 omitUnoptimizedBytes=true 避免未压缩原样回传），遵守 AGENTS.md §5.1 强制 5 级压缩红线
+    try {
+      const reqB64 = options?.rawBase64 ?? uint8ArrayToBase64(rawBytes);
+      const jsonResp = await optimizePdf({
+        bytesBase64: reqB64,
+        limitBytes,
+        startLevel,
+        omitUnoptimizedBytes: true,
+      });
+      meta = {
+        level: jsonResp.level,
+        label: jsonResp.label,
+        beforeSize: jsonResp.beforeSize,
+        afterSize: jsonResp.afterSize,
+        fontsSubset: jsonResp.fontsSubset,
+        objectsMerged: jsonResp.objectsMerged,
+        lossy: jsonResp.lossy,
+        fits: jsonResp.fits,
+        optimized: jsonResp.optimized,
+        pageCount: 0,
+      };
+      optimizedPayload =
+        jsonResp.optimized && jsonResp.bytesBase64
+          ? base64ToUint8Array(jsonResp.bytesBase64)
+          : new Uint8Array(0);
+    } catch {
+      return buildFallback('内置压缩调用异常，已保留原件', true);
+    }
   }
 
-  if (!res.optimized) {
-    return {
-      bytes: rawBytes,
-      bytesBase64: rawBase64,
-      summary: {
-        level: res.level,
-        label: res.label || '无需压缩，已保留原件',
-        beforeSize: res.beforeSize || rawBytes.length,
+  if (!meta.optimized || optimizedPayload.byteLength === 0) {
+    return createLazyBase64Result(
+      rawBytes,
+      {
+        level: meta.level,
+        label: meta.label || '无需压缩，已保留原件',
+        beforeSize: meta.beforeSize || rawBytes.length,
         afterSize: rawBytes.length,
-        fontsSubset: res.fontsSubset,
-        objectsMerged: res.objectsMerged,
-        lossy: res.lossy,
+        fontsSubset: meta.fontsSubset,
+        objectsMerged: meta.objectsMerged,
+        lossy: meta.lossy,
         fits: rawBytes.length <= limitBytes,
         optimized: false,
       },
-    };
+      options?.rawBase64,
+    );
   }
 
   try {
-    const optimizedBytes = base64ToUint8Array(res.bytesBase64);
-    const afterMeta = await loadPdfMeta(optimizedBytes);
+    const afterPageCount =
+      meta.pageCount > 0 ? meta.pageCount : await readPdfPageCountFast(optimizedPayload);
     const pageCountValid =
-      afterMeta.pageCount > 0 &&
-      (beforePageCount === null || afterMeta.pageCount === beforePageCount);
+      afterPageCount > 0 && (beforePageCount === null || afterPageCount === beforePageCount);
     if (!pageCountValid) {
       return buildFallback('压缩校验未通过，已保留原件', true);
     }
-    return {
-      bytes: optimizedBytes,
-      bytesBase64: res.bytesBase64,
-      summary: {
-        level: res.level,
-        label: res.label,
-        beforeSize: res.beforeSize || rawBytes.length,
-        afterSize: optimizedBytes.length,
-        fontsSubset: res.fontsSubset,
-        objectsMerged: res.objectsMerged,
-        lossy: res.lossy,
-        fits: optimizedBytes.length <= limitBytes,
-        optimized: true,
-      },
-    };
+    // 拷贝为独立 ArrayBuffer 的紧凑 Uint8Array，让含 JSON 头的临时 IPC ArrayBuffer 可被 GC 立即回收
+    const cleanOptimizedBytes = new Uint8Array(optimizedPayload.byteLength);
+    cleanOptimizedBytes.set(optimizedPayload);
+
+    return createLazyBase64Result(cleanOptimizedBytes, {
+      level: meta.level,
+      label: meta.label,
+      beforeSize: meta.beforeSize || rawBytes.length,
+      afterSize: cleanOptimizedBytes.length,
+      fontsSubset: meta.fontsSubset,
+      objectsMerged: meta.objectsMerged,
+      lossy: meta.lossy,
+      fits: cleanOptimizedBytes.length <= limitBytes,
+      optimized: true,
+    });
   } catch {
     return buildFallback('压缩校验未通过，已保留原件', true);
   }
@@ -580,6 +716,16 @@ export async function listApiLogs(limit?: number): Promise<ApiLogEntry[]> {
   return callIpc<ApiLogEntry[]>('list_api_logs', { limit });
 }
 
+export async function listApiLogSummaries(limit?: number): Promise<ApiLogEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return callIpc<ApiLogEntry[]>('list_api_log_summaries', { limit });
+}
+
+export async function getApiLogDetail(id: number): Promise<ApiLogEntry | null> {
+  if (!isTauriRuntime()) return null;
+  return callIpc<ApiLogEntry | null>('get_api_log_detail', { id });
+}
+
 export async function clearApiLogs(): Promise<void> {
   return callIpc<void>('clear_api_logs');
 }
@@ -605,11 +751,29 @@ export async function scanCertPhotoFolder(
   return callIpc<CertPhotoFolderScanResponse>('scan_cert_photo_folder', { dirPath });
 }
 
+export async function readCertPhotoFileBytes(
+  dirPath: string,
+  fileName: string
+): Promise<Uint8Array> {
+  const rawBuf = await callIpc<ArrayBuffer>('read_cert_photo_file_raw', { dirPath, fileName });
+  const view = normalizeIpcBinaryBuffer(rawBuf);
+  if (view.byteOffset === 0 && view.byteLength === view.buffer.byteLength) {
+    return view;
+  }
+  const copy = new Uint8Array(view.byteLength);
+  copy.set(view);
+  return copy;
+}
+
 export async function readCertPhotoFile(
   dirPath: string,
   fileName: string
 ): Promise<CertPhotoReadResponse> {
-  return callIpc<CertPhotoReadResponse>('read_cert_photo_file', { dirPath, fileName });
+  const bytes = await readCertPhotoFileBytes(dirPath, fileName);
+  return {
+    size: bytes.byteLength,
+    bytesBase64: uint8ArrayToBase64(bytes),
+  };
 }
 
 export async function saveCertBatchRun(

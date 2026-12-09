@@ -1,5 +1,10 @@
-import { useCallback, useEffect, useRef } from 'react';
-import type { PdfThumbnailRailHandle } from '../../components/Pdf';
+import { useCallback, useEffect, useId, useRef } from 'react';
+import {
+  findPdfPageIndexByAnchor,
+  type PdfPageOffsetEntry,
+  type PdfThumbnailRailHandle,
+} from '../../components/Pdf';
+import { setPdfScrollBusy } from '../../lib/pdfEngine';
 import { clamp } from './editorHelpers';
 
 interface SuppressWindow {
@@ -7,10 +12,14 @@ interface SuppressWindow {
   until: number;
 }
 
+const SCROLLING_CLASS = 'pdf-pane-scrolling';
+const SCROLL_IDLE_MS = 140;
+
 export interface UseSyncScrollOptions {
   syncScroll: boolean;
   oldPageCount: number;
   newPageCount: number;
+  layoutKey?: string | number;
   oldColBodyRef: React.RefObject<HTMLDivElement | null>;
   newColBodyRef: React.RefObject<HTMLDivElement | null>;
   oldThumbRailRef: React.RefObject<PdfThumbnailRailHandle | null>;
@@ -20,20 +29,21 @@ export interface UseSyncScrollOptions {
   setOldPage: React.Dispatch<React.SetStateAction<number>>;
   setNewPage: React.Dispatch<React.SetStateAction<number>>;
   onFlowUpdate: () => void;
-  onZoomDelta: (delta: number) => void;
+  onWheelZoomRaw: (deltaY: number) => void;
 }
 
 /**
- * 全滚动条双向 1:1 齿轮级实时同步：
- * - 拖动左/右主画布纵向滚动条 → 实时按比例同步本侧缩略图横向条；开启同步时同时驱动对侧主画布（纵+横双轴）与对侧缩略图横向条；
- * - 拖动左/右缩略图横向滚动条 → 实时按比例同步本侧主画布纵向滚动条；开启同步时同时驱动对侧缩略图横向条与对侧主画布纵向滚动条；
- * - 点击缩略图或翻页按钮 → 双侧主画布容器局部平滑跳页并显式居中缩略图；
+ * 全滚动条双向 1:1 齿轮级实时同步（页偏移缓存二分查找 + setPdfScrollBusy 让路版）：
+ * - 缓存左右双栏每页 `(top, height, bottom)` 偏移并在 `rAF` 内二分定位当前页，彻底根除滚动热路径循环 `getBoundingClientRect` 强制回流；
+ * - 滚动期间挂载 `.pdf-pane-scrolling` class 屏蔽热区 pointer-events 并标记 `setPdfScrollBusy` 让缩略图与后台任务让路；
+ * - 点击缩略图或翻页按钮 → 跨页距离 > 1 瞬间 `auto` 直达，相邻翻页平滑滚动；
  * - Ctrl/⌘ + 滚轮 → 双栏同步缩放。
  */
 export function useSyncScroll({
   syncScroll,
   oldPageCount,
   newPageCount,
+  layoutKey,
   oldColBodyRef,
   newColBodyRef,
   oldThumbRailRef,
@@ -43,20 +53,75 @@ export function useSyncScroll({
   setOldPage,
   setNewPage,
   onFlowUpdate,
-  onZoomDelta,
+  onWheelZoomRaw,
 }: UseSyncScrollOptions) {
+  const reactId = useId();
+  const scrollBusyKey = `editor-sync-${reactId}`;
+
   const canvasSuppressRef = useRef<SuppressWindow>({ side: null, until: 0 });
   const thumbSuppressRef = useRef<SuppressWindow>({ side: null, until: 0 });
   const lastOldPageRef = useRef<number>(1);
   const lastNewPageRef = useRef<number>(1);
 
+  const oldOffsetsRef = useRef<PdfPageOffsetEntry[]>([]);
+  const newOffsetsRef = useRef<PdfPageOffsetEntry[]>([]);
+  const oldOffsetsDirtyRef = useRef<boolean>(true);
+  const newOffsetsDirtyRef = useRef<boolean>(true);
+  const oldScrollHeightRef = useRef<number>(-1);
+  const newScrollHeightRef = useRef<number>(-1);
+
   const oldPageRafRef = useRef<number | null>(null);
   const newPageRafRef = useRef<number | null>(null);
+  const oldSyncRafRef = useRef<number | null>(null);
+  const newSyncRafRef = useRef<number | null>(null);
   const zoomRafRef = useRef<number | null>(null);
-  const pendingZoomDeltaRef = useRef<number>(0);
+  const pendingWheelDeltaYRef = useRef<number>(0);
+
+  const isScrollingRef = useRef<boolean>(false);
+  const scrollIdleTimerRef = useRef<number>(0);
 
   const isSuppressed = (win: SuppressWindow, side: 'old' | 'new') =>
     (win.side === side || win.side === 'both') && performance.now() < win.until;
+
+  const invalidateOffsets = useCallback((side?: 'old' | 'new') => {
+    if (!side || side === 'old') oldOffsetsDirtyRef.current = true;
+    if (!side || side === 'new') newOffsetsDirtyRef.current = true;
+  }, []);
+
+  useEffect(() => {
+    oldOffsetsDirtyRef.current = true;
+    newOffsetsDirtyRef.current = true;
+  }, [oldPageCount, newPageCount, layoutKey]);
+
+  useEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      oldOffsetsDirtyRef.current = true;
+      newOffsetsDirtyRef.current = true;
+    });
+    if (oldColBodyRef.current) ro.observe(oldColBodyRef.current);
+    if (newColBodyRef.current) ro.observe(newColBodyRef.current);
+    return () => ro.disconnect();
+  }, [oldColBodyRef, newColBodyRef, oldPageCount, newPageCount]);
+
+  const markScrollingActivity = useCallback(() => {
+    if (!isScrollingRef.current) {
+      isScrollingRef.current = true;
+      oldColBodyRef.current?.classList.add(SCROLLING_CLASS);
+      newColBodyRef.current?.classList.add(SCROLLING_CLASS);
+      setPdfScrollBusy(scrollBusyKey, true);
+    }
+    if (scrollIdleTimerRef.current !== 0) {
+      window.clearTimeout(scrollIdleTimerRef.current);
+    }
+    scrollIdleTimerRef.current = window.setTimeout(() => {
+      scrollIdleTimerRef.current = 0;
+      isScrollingRef.current = false;
+      oldColBodyRef.current?.classList.remove(SCROLLING_CLASS);
+      newColBodyRef.current?.classList.remove(SCROLLING_CLASS);
+      setPdfScrollBusy(scrollBusyKey, false);
+    }, SCROLL_IDLE_MS);
+  }, [newColBodyRef, oldColBodyRef, scrollBusyKey]);
 
   // 用户主动触碰某一侧主画布或缩略图条时立即解除对应静默锁，保证 0 延迟接管
   useEffect(() => {
@@ -111,33 +176,50 @@ export function useSyncScroll({
     };
   }, [oldColBodyRef, newColBodyRef, oldThumbRailRef, newThumbRailRef, oldPageCount, newPageCount]);
 
-  const detectVisiblePage = useCallback(
-    (
-      container: HTMLDivElement | null,
-      wrapperMap: Map<number, HTMLDivElement>,
-      pageCount: number,
-    ): number => {
-      if (!container || pageCount <= 0) return 1;
-      const cRect = container.getBoundingClientRect();
-      const anchorY = cRect.top + Math.min(180, cRect.height * 0.28);
-      let bestIdx = 0;
-      let bestDist = Number.POSITIVE_INFINITY;
-      for (let i = 0; i < pageCount; i++) {
-        const el = wrapperMap.get(i);
-        if (!el) continue;
-        const r = el.getBoundingClientRect();
-        if (r.top <= anchorY && r.bottom >= anchorY) {
-          return i + 1;
-        }
-        const dist = Math.min(Math.abs(r.top - anchorY), Math.abs(r.bottom - anchorY));
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = i;
-        }
+  const ensureSideOffsets = useCallback(
+    (side: 'old' | 'new', container: HTMLDivElement): PdfPageOffsetEntry[] => {
+      const map = side === 'old' ? oldPageWrapperRefs.current : newPageWrapperRefs.current;
+      const cacheRef = side === 'old' ? oldOffsetsRef : newOffsetsRef;
+      const dirtyRef = side === 'old' ? oldOffsetsDirtyRef : newOffsetsDirtyRef;
+      const heightRef = side === 'old' ? oldScrollHeightRef : newScrollHeightRef;
+
+      if (
+        !dirtyRef.current &&
+        cacheRef.current.length === map.size &&
+        container.scrollHeight === heightRef.current
+      ) {
+        return cacheRef.current;
       }
-      return bestIdx + 1;
+
+      const entries: PdfPageOffsetEntry[] = [];
+      if (map.size > 0) {
+        const containerRect = container.getBoundingClientRect();
+        const scrollTop = container.scrollTop;
+        map.forEach((el, pageIndex) => {
+          const r = el.getBoundingClientRect();
+          const top = r.top - containerRect.top + scrollTop;
+          const height = r.height;
+          entries.push({ pageIndex, top, height, bottom: top + height });
+        });
+        entries.sort((a, b) => a.pageIndex - b.pageIndex);
+      }
+      cacheRef.current = entries;
+      dirtyRef.current = false;
+      heightRef.current = container.scrollHeight;
+      return entries;
     },
-    [],
+    [newPageWrapperRefs, oldPageWrapperRefs],
+  );
+
+  const detectVisiblePage = useCallback(
+    (side: 'old' | 'new', container: HTMLDivElement | null, pageCount: number): number => {
+      if (!container || pageCount <= 0) return 1;
+      const offsets = ensureSideOffsets(side, container);
+      if (offsets.length === 0) return 1;
+      const anchorY = container.scrollTop + Math.min(180, container.clientHeight * 0.28);
+      return findPdfPageIndexByAnchor(offsets, anchorY) + 1;
+    },
+    [ensureSideOffsets],
   );
 
   const scheduleUpdateOldPage = useCallback(() => {
@@ -145,36 +227,28 @@ export function useSyncScroll({
     oldPageRafRef.current = requestAnimationFrame(() => {
       oldPageRafRef.current = null;
       if (oldPageCount > 0) {
-        const p = detectVisiblePage(
-          oldColBodyRef.current,
-          oldPageWrapperRefs.current,
-          oldPageCount,
-        );
+        const p = detectVisiblePage('old', oldColBodyRef.current, oldPageCount);
         if (p !== lastOldPageRef.current) {
           lastOldPageRef.current = p;
           setOldPage(p);
         }
       }
     });
-  }, [oldPageCount, oldColBodyRef, oldPageWrapperRefs, detectVisiblePage, setOldPage]);
+  }, [oldPageCount, oldColBodyRef, detectVisiblePage, setOldPage]);
 
   const scheduleUpdateNewPage = useCallback(() => {
     if (newPageRafRef.current !== null) return;
     newPageRafRef.current = requestAnimationFrame(() => {
       newPageRafRef.current = null;
       if (newPageCount > 0) {
-        const p = detectVisiblePage(
-          newColBodyRef.current,
-          newPageWrapperRefs.current,
-          newPageCount,
-        );
+        const p = detectVisiblePage('new', newColBodyRef.current, newPageCount);
         if (p !== lastNewPageRef.current) {
           lastNewPageRef.current = p;
           setNewPage(p);
         }
       }
     });
-  }, [newPageCount, newColBodyRef, newPageWrapperRefs, detectVisiblePage, setNewPage]);
+  }, [newPageCount, newColBodyRef, detectVisiblePage, setNewPage]);
 
   const setCanvasVerticalRatio = (container: HTMLDivElement | null, ratio: number) => {
     if (!container) return;
@@ -197,38 +271,57 @@ export function useSyncScroll({
     }
   };
 
-  // 1. 滚动左侧主画布 → 实时同步本侧缩略图横向条；开启同步时同步右侧主画布（纵+横）+ 右侧缩略图横向条
+  // 1. 滚动左侧主画布 → 在单帧 rAF 内合并执行：本侧二分页码检测 + 本侧缩略图横向同步 + 开启同步时的右侧画布/缩略图/页码联动（严禁在 scroll 回调同步读写布局）
   const handleOldColumnScroll = useCallback(() => {
-    onFlowUpdate();
-    scheduleUpdateOldPage();
+    markScrollingActivity();
+    if (oldSyncRafRef.current !== null) return;
+    oldSyncRafRef.current = requestAnimationFrame(() => {
+      oldSyncRafRef.current = null;
+      onFlowUpdate();
 
-    if (isSuppressed(canvasSuppressRef.current, 'old')) return;
-    const src = oldColBodyRef.current;
-    if (!src) return;
+      const src = oldColBodyRef.current;
+      if (oldPageCount > 0) {
+        const p = detectVisiblePage('old', src, oldPageCount);
+        if (p !== lastOldPageRef.current) {
+          lastOldPageRef.current = p;
+          setOldPage(p);
+        }
+      }
 
-    const srcMaxY = src.scrollHeight - src.clientHeight;
-    const ratioY = srcMaxY > 0 ? clamp(src.scrollTop / srcMaxY, 0, 1) : 0;
+      if (!src || isSuppressed(canvasSuppressRef.current, 'old')) return;
+      const srcMaxY = src.scrollHeight - src.clientHeight;
+      const ratioY = srcMaxY > 0 ? clamp(src.scrollTop / srcMaxY, 0, 1) : 0;
 
-    // 无论 syncScroll 开闭，本侧缩略图横向条始终与下方主画布 1:1 实时同步
-    thumbSuppressRef.current = {
-      side: syncScroll ? 'both' : 'old',
-      until: performance.now() + 120,
-    };
-    oldThumbRailRef.current?.setScrollRatio(ratioY);
+      thumbSuppressRef.current = {
+        side: syncScroll ? 'both' : 'old',
+        until: performance.now() + 120,
+      };
+      oldThumbRailRef.current?.setScrollRatio(ratioY);
 
-    if (!syncScroll) return;
-    const dst = newColBodyRef.current;
-    if (dst) {
-      canvasSuppressRef.current = { side: 'new', until: performance.now() + 120 };
-      setCanvasVerticalRatio(dst, ratioY);
-      syncCanvasHorizontal(src, dst);
-      scheduleUpdateNewPage();
-    }
-    newThumbRailRef.current?.setScrollRatio(ratioY);
+      if (!syncScroll) return;
+      const dst = newColBodyRef.current;
+      if (dst) {
+        canvasSuppressRef.current = { side: 'new', until: performance.now() + 120 };
+        setCanvasVerticalRatio(dst, ratioY);
+        syncCanvasHorizontal(src, dst);
+        if (newPageCount > 0) {
+          const np = detectVisiblePage('new', dst, newPageCount);
+          if (np !== lastNewPageRef.current) {
+            lastNewPageRef.current = np;
+            setNewPage(np);
+          }
+        }
+      }
+      newThumbRailRef.current?.setScrollRatio(ratioY);
+    });
   }, [
+    markScrollingActivity,
     onFlowUpdate,
-    scheduleUpdateOldPage,
-    scheduleUpdateNewPage,
+    oldPageCount,
+    newPageCount,
+    detectVisiblePage,
+    setOldPage,
+    setNewPage,
     syncScroll,
     oldColBodyRef,
     newColBodyRef,
@@ -236,37 +329,57 @@ export function useSyncScroll({
     newThumbRailRef,
   ]);
 
-  // 2. 滚动右侧主画布 → 实时同步本侧缩略图横向条；开启同步时同步左侧主画布（纵+横）+ 左侧缩略图横向条
+  // 2. 滚动右侧主画布 → 在单帧 rAF 内合并执行：本侧二分页码检测 + 本侧缩略图横向同步 + 开启同步时的左侧画布/缩略图/页码联动
   const handleNewColumnScroll = useCallback(() => {
-    onFlowUpdate();
-    scheduleUpdateNewPage();
+    markScrollingActivity();
+    if (newSyncRafRef.current !== null) return;
+    newSyncRafRef.current = requestAnimationFrame(() => {
+      newSyncRafRef.current = null;
+      onFlowUpdate();
 
-    if (isSuppressed(canvasSuppressRef.current, 'new')) return;
-    const src = newColBodyRef.current;
-    if (!src) return;
+      const src = newColBodyRef.current;
+      if (newPageCount > 0) {
+        const p = detectVisiblePage('new', src, newPageCount);
+        if (p !== lastNewPageRef.current) {
+          lastNewPageRef.current = p;
+          setNewPage(p);
+        }
+      }
 
-    const srcMaxY = src.scrollHeight - src.clientHeight;
-    const ratioY = srcMaxY > 0 ? clamp(src.scrollTop / srcMaxY, 0, 1) : 0;
+      if (!src || isSuppressed(canvasSuppressRef.current, 'new')) return;
+      const srcMaxY = src.scrollHeight - src.clientHeight;
+      const ratioY = srcMaxY > 0 ? clamp(src.scrollTop / srcMaxY, 0, 1) : 0;
 
-    thumbSuppressRef.current = {
-      side: syncScroll ? 'both' : 'new',
-      until: performance.now() + 120,
-    };
-    newThumbRailRef.current?.setScrollRatio(ratioY);
+      thumbSuppressRef.current = {
+        side: syncScroll ? 'both' : 'new',
+        until: performance.now() + 120,
+      };
+      newThumbRailRef.current?.setScrollRatio(ratioY);
 
-    if (!syncScroll) return;
-    const dst = oldColBodyRef.current;
-    if (dst) {
-      canvasSuppressRef.current = { side: 'old', until: performance.now() + 120 };
-      setCanvasVerticalRatio(dst, ratioY);
-      syncCanvasHorizontal(src, dst);
-      scheduleUpdateOldPage();
-    }
-    oldThumbRailRef.current?.setScrollRatio(ratioY);
+      if (!syncScroll) return;
+      const dst = oldColBodyRef.current;
+      if (dst) {
+        canvasSuppressRef.current = { side: 'old', until: performance.now() + 120 };
+        setCanvasVerticalRatio(dst, ratioY);
+        syncCanvasHorizontal(src, dst);
+        if (oldPageCount > 0) {
+          const op = detectVisiblePage('old', dst, oldPageCount);
+          if (op !== lastOldPageRef.current) {
+            lastOldPageRef.current = op;
+            setOldPage(op);
+          }
+        }
+      }
+      oldThumbRailRef.current?.setScrollRatio(ratioY);
+    });
   }, [
+    markScrollingActivity,
     onFlowUpdate,
-    scheduleUpdateOldPage,
-    scheduleUpdateNewPage,
+    oldPageCount,
+    newPageCount,
+    detectVisiblePage,
+    setOldPage,
+    setNewPage,
     syncScroll,
     oldColBodyRef,
     newColBodyRef,
@@ -278,6 +391,7 @@ export function useSyncScroll({
   const handleOldThumbScroll = useCallback(
     (ratio: number) => {
       if (isSuppressed(thumbSuppressRef.current, 'old')) return;
+      markScrollingActivity();
 
       canvasSuppressRef.current = {
         side: syncScroll ? 'both' : 'old',
@@ -295,6 +409,7 @@ export function useSyncScroll({
       onFlowUpdate();
     },
     [
+      markScrollingActivity,
       syncScroll,
       oldColBodyRef,
       newColBodyRef,
@@ -309,6 +424,7 @@ export function useSyncScroll({
   const handleNewThumbScroll = useCallback(
     (ratio: number) => {
       if (isSuppressed(thumbSuppressRef.current, 'new')) return;
+      markScrollingActivity();
 
       canvasSuppressRef.current = {
         side: syncScroll ? 'both' : 'new',
@@ -326,6 +442,7 @@ export function useSyncScroll({
       onFlowUpdate();
     },
     [
+      markScrollingActivity,
       syncScroll,
       oldColBodyRef,
       newColBodyRef,
@@ -345,13 +462,21 @@ export function useSyncScroll({
         const prevP = s === 'old' ? lastOldPageRef.current : lastNewPageRef.current;
         const map = s === 'old' ? oldPageWrapperRefs.current : newPageWrapperRefs.current;
         const container = s === 'old' ? oldColBodyRef.current : newColBodyRef.current;
-        const el = map.get(safeP - 1);
 
         let targetTop: number | null = null;
-        if (container && el) {
-          const containerRect = container.getBoundingClientRect();
-          const elRect = el.getBoundingClientRect();
-          targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 12);
+        if (container) {
+          const offsets = ensureSideOffsets(s, container);
+          const entry = offsets.find((o) => o.pageIndex === safeP - 1);
+          if (entry) {
+            targetTop = Math.max(0, entry.top - 12);
+          } else {
+            const el = map.get(safeP - 1);
+            if (el) {
+              const containerRect = container.getBoundingClientRect();
+              const elRect = el.getBoundingClientRect();
+              targetTop = Math.max(0, container.scrollTop + (elRect.top - containerRect.top) - 12);
+            }
+          }
         }
 
         const isLongJump =
@@ -364,11 +489,11 @@ export function useSyncScroll({
         if (s === 'old') {
           lastOldPageRef.current = safeP;
           setOldPage(safeP);
-          oldThumbRailRef.current?.scrollToPage(safeP - 1, behavior);
+          oldThumbRailRef.current?.scrollToPage(safeP - 1, 'auto');
         } else {
           lastNewPageRef.current = safeP;
           setNewPage(safeP);
-          newThumbRailRef.current?.scrollToPage(safeP - 1, behavior);
+          newThumbRailRef.current?.scrollToPage(safeP - 1, 'auto');
         }
 
         if (container && targetTop !== null) {
@@ -383,7 +508,6 @@ export function useSyncScroll({
       };
 
       if (respectSync && syncScroll) {
-        // 先预挂短抑制窗，实际有 smooth 再拉长到 520ms
         canvasSuppressRef.current = { side: 'both', until: performance.now() + 120 };
         thumbSuppressRef.current = { side: 'both', until: performance.now() + 120 };
         let usedSmooth = jumpOne(side, targetPage1Based);
@@ -408,6 +532,7 @@ export function useSyncScroll({
       onFlowUpdate();
     },
     [
+      ensureSideOffsets,
       syncScroll,
       oldPageCount,
       newPageCount,
@@ -423,34 +548,37 @@ export function useSyncScroll({
     ],
   );
 
-  // 6. Ctrl/⌘ + 滚轮缩放（区分 macOS 触控板双指捏合小幅 deltaY 与鼠标滚轮离散刻度）
+  // 6. Ctrl/⌘ + 滚轮缩放（rAF 合并原始 deltaY 后统一走公共 computeWheelZoomNext）
   const handleWheelZoom = useCallback(
     (deltaY: number) => {
-      const step =
-        Math.abs(deltaY) < 40
-          ? clamp(-deltaY * 0.6, -8, 8)
-          : deltaY < 0
-            ? 10
-            : -10;
-      pendingZoomDeltaRef.current += step;
+      pendingWheelDeltaYRef.current += deltaY;
       if (zoomRafRef.current !== null) return;
       zoomRafRef.current = requestAnimationFrame(() => {
         zoomRafRef.current = null;
-        const delta = Math.round(pendingZoomDeltaRef.current);
-        pendingZoomDeltaRef.current = 0;
-        if (delta !== 0) onZoomDelta(delta);
+        const rawDelta = pendingWheelDeltaYRef.current;
+        pendingWheelDeltaYRef.current = 0;
+        if (rawDelta !== 0) onWheelZoomRaw(rawDelta);
       });
     },
-    [onZoomDelta],
+    [onWheelZoomRaw],
   );
 
   useEffect(() => {
     return () => {
       if (oldPageRafRef.current !== null) cancelAnimationFrame(oldPageRafRef.current);
       if (newPageRafRef.current !== null) cancelAnimationFrame(newPageRafRef.current);
+      if (oldSyncRafRef.current !== null) cancelAnimationFrame(oldSyncRafRef.current);
+      if (newSyncRafRef.current !== null) cancelAnimationFrame(newSyncRafRef.current);
       if (zoomRafRef.current !== null) cancelAnimationFrame(zoomRafRef.current);
+      if (scrollIdleTimerRef.current !== 0) window.clearTimeout(scrollIdleTimerRef.current);
+      if (isScrollingRef.current) {
+        isScrollingRef.current = false;
+        oldColBodyRef.current?.classList.remove(SCROLLING_CLASS);
+        newColBodyRef.current?.classList.remove(SCROLLING_CLASS);
+      }
+      setPdfScrollBusy(scrollBusyKey, false);
     };
-  }, []);
+  }, [newColBodyRef, oldColBodyRef, scrollBusyKey]);
 
   return {
     handleOldColumnScroll,
@@ -459,5 +587,6 @@ export function useSyncScroll({
     handleNewThumbScroll,
     scrollToPage,
     handleWheelZoom,
+    invalidateOffsets,
   };
 }

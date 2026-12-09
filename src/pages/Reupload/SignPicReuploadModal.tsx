@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, Button, Form, Modal, Space, Steps, Tag } from 'antd';
 import { ArrowLeft, ArrowRight, Code2, Copy, PenTool, Send } from 'lucide-react';
+import { getEnvRiskTagColor } from '../../constants/theme';
 import type { SignPicSaveResponse } from '../../types/ipc';
 import {
-  downloadObsFile,
+  downloadObsFileBytes,
   extractErrorMessage,
   formatByteSize,
   formatJsonHtml,
@@ -12,11 +13,10 @@ import {
 import { copyTextToClipboard } from '../../lib/platform';
 import {
   bytesToBase64,
-  bytesToDataUrl,
   computeMd5Hex,
   detectImageMime,
 } from '../../lib/pdfEngine';
-import { useAppStore } from '../../store/appStore';
+import { useAppConfig } from '../../store/appStore';
 import { SignPicStep1Form } from './SignPicStep1Form';
 import { SignPicStep2Review } from './SignPicStep2Review';
 
@@ -54,7 +54,7 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
     showToast,
     refreshLogs,
     refreshReuploadHistory,
-  } = useAppStore();
+  } = useAppConfig();
 
   const [form] = Form.useForm();
   const [step, setStep] = useState<1 | 2>(1);
@@ -68,6 +68,10 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
   const [sourceMode, setSourceMode] = useState<'obs' | 'local'>('obs');
   const [picContent, setPicContent] = useState('');
   const [picMD5, setPicMD5] = useState('');
+  const [previewBlobSource, setPreviewBlobSource] = useState<{
+    bytes: Uint8Array;
+    mime: string;
+  } | null>(null);
   const [previewUrl, setPreviewUrl] = useState('');
   const [sourceLabel, setSourceLabel] = useState('');
   const [imageSize, setImageSize] = useState(0);
@@ -117,12 +121,27 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
     setSourceMode(initPicSeq ? 'obs' : 'local');
     setPicContent('');
     setPicMD5('');
-    setPreviewUrl('');
+    setPreviewBlobSource(null);
     setSourceLabel('');
     setImageSize(0);
     setShowFullBase64(false);
     setErrorInfo(null);
   }, [open, initialValues, form]);
+
+  // 统一使用 Blob ObjectURL 驱动预览，避免在 React state 中同时持有 picContent 与 dataUrl 双份大字符串（AGENTS.md §3.4）
+  useEffect(() => {
+    if (!open || !previewBlobSource || previewBlobSource.bytes.length === 0) {
+      setPreviewUrl('');
+      return;
+    }
+    const url = URL.createObjectURL(
+      new Blob([previewBlobSource.bytes as BlobPart], { type: previewBlobSource.mime }),
+    );
+    setPreviewUrl(url);
+    return () => {
+      URL.revokeObjectURL(url);
+    };
+  }, [open, previewBlobSource]);
 
   const bucketOverridden = settings.bucket.trim().length > 0;
   const resolvedBucket = bucketOverridden
@@ -149,15 +168,20 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
     [crmId, picSeq, picMD5, custType, signType, region]
   );
 
+  // 仅在弹窗打开且进入第 2 步「JSON 预览确认」时计算大字符串序列化与语法高亮，Step 1 输入表单时 0 开销
   const previewHtml = useMemo(() => {
+    if (!open || step !== 2) return '';
     const previewContent =
       !showFullBase64 && picContent.length > 120
         ? `${picContent.slice(0, 120)}...（共 ${picContent.length} 字符，可切换上方“展开完整 Base64”开关查看）`
         : picContent;
     return formatJsonHtml(buildPayload(previewContent));
-  }, [buildPayload, picContent, showFullBase64]);
+  }, [buildPayload, open, picContent, showFullBase64, step]);
 
-  const fullPayloadJson = useMemo(() => JSON.stringify(buildPayload(picContent), null, 2), [buildPayload, picContent]);
+  const fullPayloadJson = useMemo(() => {
+    if (!open || step !== 2) return '';
+    return JSON.stringify(buildPayload(picContent), null, 2);
+  }, [buildPayload, open, picContent, step]);
   const busy = loadingImage || submitting;
 
   const copyToClipboard = useCallback(
@@ -207,26 +231,26 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
     setLoadingImage(true);
     setErrorInfo(null);
     try {
-      const resp = await downloadObsFile({
+      const resp = await downloadObsFileBytes({
         bucketName,
         objectName,
         ext8: effectiveExt8,
         expectedKind: 'image',
       });
       if (!mountedRef.current || seq !== sessionSeqRef.current) return;
-      const base64Str = resp.bytesBase64.trim();
-      if (!base64Str) throw new Error('OBS 返回图片内容为空');
+      if (resp.bytes.length === 0) throw new Error('OBS 返回图片内容为空');
+      const base64Str = bytesToBase64(resp.bytes);
       const md5 = computeMd5Hex(base64Str);
       const mime =
         resp.contentType && resp.contentType.startsWith('image/')
           ? resp.contentType
-          : 'image/jpeg';
+          : detectImageMime(resp.bytes);
       setPicContent(base64Str);
       setPicMD5(md5);
-      setPreviewUrl(`data:${mime};base64,${base64Str}`);
+      setPreviewBlobSource({ bytes: resp.bytes, mime });
       setSourceLabel(`OBS · ${bucketName} / ${objectName}`);
-      setImageSize(resp.size);
-      showToast(`已从 OBS 加载图片（${formatByteSize(resp.size)}）并计算 picMD5`);
+      setImageSize(resp.size || resp.bytes.length);
+      showToast(`已从 OBS 加载图片（${formatByteSize(resp.size || resp.bytes.length)}）并计算 picMD5`);
       void refreshLogs();
     } catch (err) {
       if (!mountedRef.current || seq !== sessionSeqRef.current) return;
@@ -262,7 +286,7 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
 
         setPicContent(base64Str);
         setPicMD5(md5);
-        setPreviewUrl(bytesToDataUrl(bytes, mime));
+        setPreviewBlobSource({ bytes, mime });
         setSourceLabel(`本地 · ${file.name}`);
         setImageSize(bytes.length);
         showToast(`已读取本地图片 ${file.name} 并计算 picMD5`);
@@ -281,11 +305,22 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
     [busy, showToast]
   );
 
+  const handleLoadFromObsClick = useCallback(() => {
+    void handleLoadFromObs();
+  }, [handleLoadFromObs]);
+
+  const handlePickLocalFileChange = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      void handlePickLocalFile(e);
+    },
+    [handlePickLocalFile],
+  );
+
   const handleClearImage = useCallback(() => {
     if (busy) return;
     setPicContent('');
     setPicMD5('');
-    setPreviewUrl('');
+    setPreviewBlobSource(null);
     setSourceLabel('');
     setImageSize(0);
     setErrorInfo(null);
@@ -364,7 +399,7 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
     }
   };
 
-  const envTagColor = envLevel === 'prod' ? 'error' : envLevel === 'gray' ? 'warning' : 'success';
+  const envTagColor = getEnvRiskTagColor(envLevel);
 
   return (
     <Modal
@@ -439,8 +474,8 @@ export const SignPicReuploadModal: React.FC<SignPicReuploadModalProps> = ({
             onValuesChange={handleFormValuesChange}
             onSourceModeChange={setSourceMode}
             onExt8Change={setExt8}
-            onLoadFromObs={() => void handleLoadFromObs()}
-            onPickLocalFile={(e) => void handlePickLocalFile(e)}
+            onLoadFromObs={handleLoadFromObsClick}
+            onPickLocalFile={handlePickLocalFileChange}
             onClearImage={handleClearImage}
           />
         ) : (

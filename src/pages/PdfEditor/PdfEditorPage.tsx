@@ -6,13 +6,15 @@ import {
 } from '../../lib/pdfEngine';
 import {
   computeFitPageScale,
+  computeWheelZoomNext,
   PdfImageInspectModal,
   useContainerSize,
   type PdfThumbnailRailHandle,
 } from '../../components/Pdf';
+import { OBS_CONFIRM_PHRASE } from '../../components/Modals/ObsWriteGuard';
 import { copyTextToClipboard } from '../../lib/platform';
-import { useAppStore } from '../../store/appStore';
-import { clamp, createEditorHistory } from './editorHelpers';
+import { useActiveNav, useAppStore } from '../../store/appStore';
+import { createEditorHistory } from './editorHelpers';
 import type { EditorHistoryState, SelectedTargetNativeImg } from './types';
 import { EditorFlowOverlay, type EditorFlowOverlayHandle } from './EditorFlowOverlay';
 import { EditorSharedPane } from './EditorSharedPane';
@@ -28,6 +30,8 @@ import { useOverlayDragAndKeys } from './useOverlayDragAndKeys';
 import { useSyncScroll } from './useSyncScroll';
 
 export const PdfEditorPage: React.FC = () => {
+  const activeNav = useActiveNav();
+  const isEditorActive = activeNav === 'editor';
   const {
     settings,
     currentEnv,
@@ -90,8 +94,18 @@ export const PdfEditorPage: React.FC = () => {
   });
 
   // 双栏统一 Fit-Page 整页适配：扣除左右 padding/滚动条余量(36px)与每页标头+上下留白(76px)，确保默认 100% 完整展示整页
-  const oldSize = useContainerSize(oldColBodyRef, 36, 76, docs.oldDoc?.docToken);
-  const newSize = useContainerSize(newColBodyRef, 36, 76, docs.workingTargetToken);
+  const oldSize = useContainerSize(
+    oldColBodyRef,
+    36,
+    76,
+    `${docs.oldDoc?.docToken ?? 0}-${isEditorActive}`,
+  );
+  const newSize = useContainerSize(
+    newColBodyRef,
+    36,
+    76,
+    `${docs.workingTargetToken}-${isEditorActive}`,
+  );
   const sharedInnerWidth =
     oldSize.width > 0 && newSize.width > 0
       ? Math.min(oldSize.width, newSize.width)
@@ -145,14 +159,15 @@ export const PdfEditorPage: React.FC = () => {
     flowOverlayRef.current?.scheduleUpdate();
   }, []);
 
-  const handleZoomDelta = useCallback((delta: number) => {
-    setZoomPercent((z) => clamp(z + delta, 60, 200));
+  const handleWheelZoomRaw = useCallback((rawDeltaY: number) => {
+    setZoomPercent((prev) => computeWheelZoomNext(prev, rawDeltaY, 60, 200));
   }, []);
 
   const sync = useSyncScroll({
     syncScroll,
     oldPageCount: docs.oldDoc?.analyzedPages.length ?? 0,
     newPageCount: docs.workingTargetPages.length,
+    layoutKey: `${docs.oldDoc?.docToken ?? 0}:${docs.workingTargetToken}:${sharedFitScale}:${zoomPercent}`,
     oldColBodyRef,
     newColBodyRef,
     oldThumbRailRef,
@@ -162,7 +177,7 @@ export const PdfEditorPage: React.FC = () => {
     setOldPage,
     setNewPage,
     onFlowUpdate: scheduleFlowUpdate,
-    onZoomDelta: handleZoomDelta,
+    onWheelZoomRaw: handleWheelZoomRaw,
   });
 
   const autoFillSuggestions = useMemo<AutoFillSuggestion[]>(() => {
@@ -201,7 +216,7 @@ export const PdfEditorPage: React.FC = () => {
     [setUploadModalOpen],
   );
   const handlePhrasePasteBlocked = useCallback(
-    () => showToast('为确保写操作安全，请手动输入口令「覆盖上传」', true),
+    () => showToast(`为确保写操作安全，请手动输入口令「${OBS_CONFIRM_PHRASE}」`, true),
     [showToast],
   );
   const clearSourceSelection = useCallback(() => setSelectedSourceImgs([]), [setSelectedSourceImgs]);
@@ -244,6 +259,7 @@ export const PdfEditorPage: React.FC = () => {
   );
 
   const dragAndKeys = useOverlayDragAndKeys({
+    isActive: isEditorActive,
     hasNewDoc: Boolean(docs.newDoc),
     modalOpen: exportUpload.uploadModalOpen || inspect.inspectState.open,
     history,
@@ -256,6 +272,7 @@ export const PdfEditorPage: React.FC = () => {
     clearSourceSelection,
     onDeleteOverlay: ops.handleDeleteOverlay,
     onDeleteTargetImage: ops.handleDeleteTargetImage,
+    onFlowUpdate: scheduleFlowUpdate,
     newPaperRefs,
     showToast,
   });
@@ -279,10 +296,11 @@ export const PdfEditorPage: React.FC = () => {
   const selectedSourceCount =
     docs.oldDoc && !ops.manualCropMode ? ops.selectedSourceImgs.length : 0;
 
+  // 仅在已提交的快照叠层或缩放/文档变更时推进 layoutVersion（拖拽期间由 useOverlayDragAndKeys 直接调用 scheduleFlowUpdate，消除双重整树重渲染）
   useEffect(() => {
     setLayoutVersion((v) => v + 1);
   }, [
-    dragAndKeys.displayedOverlays,
+    history.present.overlays,
     zoomPercent,
     sharedFitScale,
     docs.oldDoc,
@@ -386,6 +404,7 @@ export const PdfEditorPage: React.FC = () => {
           workingTargetBytes={docs.workingTargetBytes}
           workingTargetPages={docs.workingTargetPages}
           workingTargetToken={docs.workingTargetToken}
+          workingPaddedPageIndices={docs.workingPaddedPageIndices}
           newPage={newPage}
           zoomPercent={zoomPercent}
           sharedFitScale={sharedFitScale}
@@ -465,6 +484,7 @@ export const PdfEditorPage: React.FC = () => {
         title={inspect.inspectState.title}
         subtitle={inspect.inspectState.subtitle}
         dataUrl={inspect.inspectState.dataUrl}
+        bytes={inspect.inspectState.bytes}
         mimeType={inspect.inspectState.mimeType}
         pixelWidth={inspect.inspectState.pixelWidth}
         pixelHeight={inspect.inspectState.pixelHeight}

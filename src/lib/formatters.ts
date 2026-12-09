@@ -1,5 +1,5 @@
 import type { ConnectionSettings, JsonRecord } from '../types/ipc';
-import { computeMd5Hex } from './pdf/utils';
+import { base64ToBytes, bytesToBase64, computeMd5Hex, formatFileSize } from './pdf/utils';
 
 export interface PicObsTarget {
   bucketName: string;
@@ -104,25 +104,9 @@ export function formatJsonHtml(value: unknown, query = ''): string {
   );
 }
 
-export function base64ToUint8Array(base64: string): Uint8Array {
-  const clean = base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
-  const binary = atob(clean);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
+export const base64ToUint8Array = base64ToBytes;
 
-export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-    binary += String.fromCharCode(...chunk);
-  }
-  return btoa(binary);
-}
+export const uint8ArrayToBase64 = bytesToBase64;
 
 export function stringToBase64Utf8(text: string): string {
   return uint8ArrayToBase64(new TextEncoder().encode(text));
@@ -132,13 +116,7 @@ export function base64ToUtf8String(base64: string): string {
   return new TextDecoder('utf-8', { fatal: false }).decode(base64ToUint8Array(base64));
 }
 
-export function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
+export const formatByteSize = formatFileSize;
 
 /**
  * 按原 npl-js 规则解析图片记录（WO_PIC_INFO）对应的 OBS 桶名、对象名和 ext8。
@@ -214,4 +192,27 @@ export function resolveWorkObsBucket(
  */
 export function computeMd5Client(input: string | Uint8Array): string {
   return computeMd5Hex(input);
+}
+
+const DIGITS_ONLY_CASE_NO_RE = /^\d+$/;
+
+/**
+ * 按 caseNo 从大到小排序（兼容超大纯数字单据号，去除首尾空白后先比长度再字典序降序）。
+ */
+export function compareCaseNoDesc(a: string, b: string): number {
+  const sa = String(a ?? '').trim();
+  const sb = String(b ?? '').trim();
+  if (sa === sb) return 0;
+  const aDigits = DIGITS_ONLY_CASE_NO_RE.test(sa);
+  const bDigits = DIGITS_ONLY_CASE_NO_RE.test(sb);
+  if (aDigits && bDigits) {
+    const na = sa.replace(/^0+/, '') || '0';
+    const nb = sb.replace(/^0+/, '') || '0';
+    if (na.length !== nb.length) return nb.length - na.length;
+    if (na !== nb) return na < nb ? 1 : -1;
+    if (sa.length !== sb.length) return sb.length - sa.length;
+    return 0;
+  }
+  if (sa.length !== sb.length) return sb.length - sa.length;
+  return sa < sb ? 1 : -1;
 }

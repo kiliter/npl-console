@@ -1,16 +1,15 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Button,
   Card,
   Checkbox,
-  Modal,
   Progress,
   Space,
-  Steps,
   Tag,
   Tooltip,
   Typography,
+  type StepsProps,
 } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import {
@@ -36,7 +35,11 @@ import {
 import { sanitizeFileName } from '../../lib/platform';
 import { bytesToBase64, computeSha256Hex } from '../../lib/pdfEngine';
 import type { EnvRiskLevel } from '../../store/appStore';
-import { AntiPastePhraseInput, ObsModalTitleBadge } from '../../components/Modals/ObsWriteGuard';
+import {
+  AntiPastePhraseInput,
+  OBS_CONFIRM_PHRASE,
+  ObsStagedUploadModal,
+} from '../../components/Modals/ObsWriteGuard';
 import { PdfOptimizeBadges } from '../../components/Pdf';
 import { AppDataTable } from '../../components/Table/AppDataTable';
 import {
@@ -85,6 +88,16 @@ interface DualUploadProgressItem {
   status: 'ready' | 'uploading' | 'uploaded' | 'failed' | 'cancelled';
   message: string;
 }
+
+const STEP1_SCROLL = { y: 250 } as const;
+const STEP2_SCROLL = { y: 240 } as const;
+const STEP3_SCROLL = { y: 230 } as const;
+
+const CERT_UPLOAD_STEPS: NonNullable<StepsProps['items']> = [
+  { title: '双目标核对', content: '核对单据 PDF 与 picInfo 对象' },
+  { title: '双原件备份', content: '线上 PDF 与旧图同时落盘本机' },
+  { title: '口令与双写', content: `输入「${OBS_CONFIRM_PHRASE}」逐单覆盖` },
+];
 
 const STEP1_COLUMNS: ColumnsType<CertBatchOrderItem> = [
   {
@@ -506,8 +519,8 @@ export const CertBatchUploadModal: React.FC<CertBatchUploadModalProps> = React.m
 
     const handleRunBatchUpload = async () => {
       if (uploading) return;
-      if (confirmPhrase.trim() !== '上传生产') {
-        setUploadErr('请手动输入确认口令「上传生产」');
+      if (confirmPhrase.trim() !== OBS_CONFIRM_PHRASE) {
+        setUploadErr(`请手动输入确认口令「${OBS_CONFIRM_PHRASE}」`);
         return;
       }
       setUploading(true);
@@ -666,6 +679,10 @@ export const CertBatchUploadModal: React.FC<CertBatchUploadModalProps> = React.m
       showToast(`批量证件照覆盖结束：成功 ${uploadedCount} / ${working.length} 笔`);
     };
 
+    const handlePasteBlocked = useCallback(() => {
+      showToast(`安全策略禁止粘贴口令，请手动键入「${OBS_CONFIRM_PHRASE}」`, true);
+    }, [showToast]);
+
     const hasFailedOrCancelled = useMemo(
       () => uploadItems.some((it) => it.status === 'failed' || it.status === 'cancelled'),
       [uploadItems],
@@ -673,114 +690,98 @@ export const CertBatchUploadModal: React.FC<CertBatchUploadModalProps> = React.m
 
     const locked = backingUp || uploading;
 
-    return (
-      <Modal
-        open={open}
-        width={900}
-        centered
-        destroyOnHidden
-        mask={{ closable: !locked }}
-        closable={!locked}
-        keyboard={!locked}
-        onCancel={() => !locked && onClose()}
-        title={
-          <ObsModalTitleBadge
-            title="批量覆盖单据与 OBS picInfo 证件照 · 3 阶段安全确认"
-            envName={envName}
-            envLevel={envLevel}
-          />
-        }
-        footer={
-          uploadStep === 1 ? (
+    const modalFooter =
+      uploadStep === 1 ? (
+        <Space>
+          <Button disabled={backingUp} onClick={onClose}>
+            取消
+          </Button>
+          <Button
+            type="primary"
+            danger
+            loading={backingUp}
+            disabled={!targetsChecked || pickedUploadOrders.length === 0}
+            icon={<ArrowRight size={14} />}
+            onClick={() => void handleProceedToBackup()}
+          >
+            {backingUp
+              ? '正在备份线上 PDF 与 picInfo 原件…'
+              : `下一步：备份 ${pickedUploadOrders.length} 笔线上双原件`}
+          </Button>
+        </Space>
+      ) : uploadStep === 2 ? (
+        <Space>
+          <Button onClick={() => setUploadStep(1)}>上一步</Button>
+          <Button
+            type="primary"
+            danger
+            disabled={!backupsChecked}
+            icon={<ArrowRight size={14} />}
+            onClick={() => setUploadStep(3)}
+          >
+            下一步：输入口令确认
+          </Button>
+        </Space>
+      ) : (
+        <Space>
+          {!uploading && !uploadFinished && (
+            <Button onClick={() => setUploadStep(2)}>上一步</Button>
+          )}
+          {uploading ? (
+            <Button
+              type="primary"
+              danger
+              icon={<Square size={12} />}
+              onClick={() => {
+                stopUploadRef.current = true;
+              }}
+            >
+              停止后续上传
+            </Button>
+          ) : uploadFinished ? (
             <Space>
-              <Button disabled={backingUp} onClick={onClose}>
-                取消
-              </Button>
-              <Button
-                type="primary"
-                danger
-                loading={backingUp}
-                disabled={!targetsChecked || pickedUploadOrders.length === 0}
-                icon={<ArrowRight size={14} />}
-                onClick={() => void handleProceedToBackup()}
-              >
-                {backingUp
-                  ? '正在备份线上 PDF 与 picInfo 原件…'
-                  : `下一步：备份 ${pickedUploadOrders.length} 笔线上双原件`}
-              </Button>
-            </Space>
-          ) : uploadStep === 2 ? (
-            <Space>
-              <Button onClick={() => setUploadStep(1)}>上一步</Button>
-              <Button
-                type="primary"
-                danger
-                disabled={!backupsChecked}
-                icon={<ArrowRight size={14} />}
-                onClick={() => setUploadStep(3)}
-              >
-                下一步：输入口令确认
+              {hasFailedOrCancelled && (
+                <Button
+                  danger
+                  icon={<RotateCcw size={13} />}
+                  onClick={() => void handleRunBatchUpload()}
+                >
+                  重试未成功的子项
+                </Button>
+              )}
+              <Button type="primary" onClick={onClose}>
+                完成并关闭
               </Button>
             </Space>
           ) : (
-            <Space>
-              {!uploading && !uploadFinished && (
-                <Button onClick={() => setUploadStep(2)}>上一步</Button>
-              )}
-              {uploading ? (
-                <Button
-                  type="primary"
-                  danger
-                  icon={<Square size={12} />}
-                  onClick={() => {
-                    stopUploadRef.current = true;
-                  }}
-                >
-                  停止后续上传
-                </Button>
-              ) : uploadFinished ? (
-                <Space>
-                  {hasFailedOrCancelled && (
-                    <Button
-                      danger
-                      icon={<RotateCcw size={13} />}
-                      onClick={() => void handleRunBatchUpload()}
-                    >
-                      重试未成功的子项
-                    </Button>
-                  )}
-                  <Button type="primary" onClick={onClose}>
-                    完成并关闭
-                  </Button>
-                </Space>
-              ) : (
-                <Button
-                  type="primary"
-                  danger
-                  disabled={confirmPhrase.trim() !== '上传生产'}
-                  icon={<CloudUpload size={14} />}
-                  onClick={() => void handleRunBatchUpload()}
-                >
-                  确认逐笔覆盖 {uploadItems.length} 笔订单
-                </Button>
-              )}
-            </Space>
-          )
-        }
-        styles={{ body: { maxHeight: '74vh', overflowY: 'auto', paddingTop: 10 } }}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <Steps
-            size="small"
-            current={uploadStep - 1}
-            items={[
-              { title: '双目标核对', content: '核对单据 PDF 与 picInfo 对象' },
-              { title: '双原件备份', content: '线上 PDF 与旧图同时落盘本机' },
-              { title: '口令与双写', content: '输入「上传生产」逐单覆盖' },
-            ]}
-          />
+            <Button
+              type="primary"
+              danger
+              disabled={confirmPhrase.trim() !== OBS_CONFIRM_PHRASE}
+              icon={<CloudUpload size={14} />}
+              onClick={() => void handleRunBatchUpload()}
+            >
+              确认逐笔覆盖 {uploadItems.length} 笔订单
+            </Button>
+          )}
+        </Space>
+      );
 
-          {uploadStep === 1 && (
+    return (
+      <ObsStagedUploadModal
+        open={open}
+        width={900}
+        locked={locked}
+        title="批量覆盖单据与 OBS picInfo 证件照 · 3 阶段安全确认"
+        envName={envName}
+        envLevel={envLevel}
+        currentStep={uploadStep - 1}
+        stepItems={CERT_UPLOAD_STEPS}
+        errorMessage={uploadErr}
+        footer={modalFooter}
+        onClose={onClose}
+      >
+        {uploadStep === 1 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <Alert
                 type="info"
@@ -806,7 +807,7 @@ export const CertBatchUploadModal: React.FC<CertBatchUploadModalProps> = React.m
                 columns={STEP1_COLUMNS}
                 dataSource={sessionCandidates}
                 pagination={false}
-                scroll={{ y: 250 }}
+                scroll={STEP1_SCROLL}
                 emptyText="暂无可上传订单"
                 rowSelection={{
                   selectedRowKeys: pickedUploadOrders,
@@ -841,7 +842,7 @@ export const CertBatchUploadModal: React.FC<CertBatchUploadModalProps> = React.m
                 columns={STEP2_COLUMNS}
                 dataSource={uploadItems}
                 pagination={false}
-                scroll={{ y: 240 }}
+                scroll={STEP2_SCROLL}
               />
               <Alert
                 type="info"
@@ -869,12 +870,10 @@ export const CertBatchUploadModal: React.FC<CertBatchUploadModalProps> = React.m
               {!uploading && !uploadFinished && (
                 <Card size="small" className="v4-card">
                   <AntiPastePhraseInput
-                    expectedPhrase="上传生产"
+                    expectedPhrase={OBS_CONFIRM_PHRASE}
                     value={confirmPhrase}
                     onChange={setConfirmPhrase}
-                    onPasteBlocked={() =>
-                      showToast('安全策略禁止粘贴口令，请手动键入「上传生产」', true)
-                    }
+                    onPasteBlocked={handlePasteBlocked}
                   />
                 </Card>
               )}
@@ -920,14 +919,11 @@ export const CertBatchUploadModal: React.FC<CertBatchUploadModalProps> = React.m
                 columns={STEP3_COLUMNS}
                 dataSource={uploadItems}
                 pagination={false}
-                scroll={{ y: 230 }}
+                scroll={STEP3_SCROLL}
               />
             </div>
           )}
-
-          {uploadErr && <Alert type="error" showIcon title={uploadErr} />}
-        </div>
-      </Modal>
+      </ObsStagedUploadModal>
     );
   },
 );

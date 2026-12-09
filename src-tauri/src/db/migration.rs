@@ -323,9 +323,7 @@ fn parse_legacy_proxy(raw: &str) -> Option<String> {
 
 fn json_string(val: Option<&Value>) -> String {
     match val {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::Bool(b)) => b.to_string(),
-        _ => String::new(),
+        Some(Value::Object(_) | Value::Array(_)) => String::new(),
+        other => crate::api::value_as_string(other),
     }
 }

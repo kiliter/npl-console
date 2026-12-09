@@ -79,7 +79,24 @@ export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+/**
+ * 异步将 Canvas 编码为 PNG 字节（优先走浏览器后台线程 `canvas.toBlob`，避免主线程同步 `toDataURL` + Base64 往返阻塞）。
+ */
+export async function canvasToPngBytesAsync(canvas: HTMLCanvasElement): Promise<Uint8Array> {
+  if (typeof canvas.toBlob === 'function') {
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/png');
+    });
+    if (blob) {
+      const buf = await blob.arrayBuffer();
+      return new Uint8Array(buf);
+    }
+  }
+  return dataUrlToBytes(canvas.toDataURL('image/png'));
 }
 
 export async function computeSha256Hex(bytes: Uint8Array): Promise<string> {

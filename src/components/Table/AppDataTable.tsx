@@ -142,10 +142,37 @@ export function AppDataTable<RecordType extends object>({
     setMeasuredBodyY((prev) => (prev !== undefined && Math.abs(prev - nextY) < 2 ? prev : nextY));
   }, [flexFill, minBodyHeight]);
 
+  const isPagDisabled = pagination === false;
+  const pagObj = typeof pagination === 'object' && pagination !== null ? pagination : undefined;
+  const pagCurrent = pagObj?.current;
+  const pagPageSize = pagObj?.pageSize;
+  const pagDefaultPageSize = pagObj?.defaultPageSize;
+  const pagTotal = pagObj?.total;
+  const pagSimple = Boolean(pagObj?.simple);
+  const pagHideOnSinglePage = Boolean(pagObj?.hideOnSinglePage);
+  const pagShowSizeChanger = pagObj?.showSizeChanger;
+  const pagOnChange = pagObj?.onChange;
+  const pagShowTotal = pagObj?.showTotal;
+  const scrollX = scroll?.x;
+  const scrollY = scroll?.y;
+  const scrollToFirstRowOnChange = scroll?.scrollToFirstRowOnChange;
+
   useLayoutEffect(() => {
     if (!flexFill) return;
     measureBodyHeight();
-  }, [flexFill, measureBodyHeight, dataSource?.length, pagination]);
+  }, [
+    flexFill,
+    measureBodyHeight,
+    dataSource?.length,
+    isPagDisabled,
+    pagCurrent,
+    pagPageSize,
+    pagDefaultPageSize,
+    pagTotal,
+    pagSimple,
+    pagHideOnSinglePage,
+    pagShowSizeChanger,
+  ]);
 
   useEffect(() => {
     if (!flexFill) return;
@@ -167,21 +194,46 @@ export function AppDataTable<RecordType extends object>({
   }, [flexFill, measureBodyHeight]);
 
   const effectiveScroll = useMemo(() => {
-    if (!flexFill) return scroll;
+    if (!flexFill) {
+      if (scrollX === undefined && scrollY === undefined && scrollToFirstRowOnChange === undefined) {
+        return undefined;
+      }
+      return {
+        ...(scrollX !== undefined ? { x: scrollX } : undefined),
+        ...(scrollY !== undefined ? { y: scrollY } : undefined),
+        ...(scrollToFirstRowOnChange !== undefined ? { scrollToFirstRowOnChange } : undefined),
+      };
+    }
     return {
-      ...scroll,
-      y: scroll?.y ?? measuredBodyY ?? 220,
+      ...(scrollX !== undefined ? { x: scrollX } : undefined),
+      ...(scrollToFirstRowOnChange !== undefined ? { scrollToFirstRowOnChange } : undefined),
+      y: scrollY ?? measuredBodyY ?? 220,
     };
-  }, [flexFill, measuredBodyY, scroll]);
+  }, [flexFill, measuredBodyY, scrollX, scrollY, scrollToFirstRowOnChange]);
+
+  const paginationRef = useRef(pagination);
+  paginationRef.current = pagination;
 
   const mergedPagination = useMemo<false | TablePaginationConfig | undefined>(() => {
-    if (pagination === false) return false;
-    if (pagination === undefined) return undefined;
+    if (isPagDisabled) return false;
+    const currentPag = paginationRef.current;
+    if (currentPag === undefined || currentPag === false) return undefined;
     return {
       size: 'small',
-      ...pagination,
+      ...currentPag,
     };
-  }, [pagination]);
+  }, [
+    isPagDisabled,
+    pagCurrent,
+    pagPageSize,
+    pagDefaultPageSize,
+    pagTotal,
+    pagSimple,
+    pagHideOnSinglePage,
+    pagShowSizeChanger,
+    pagOnChange,
+    pagShowTotal,
+  ]);
 
   const mergedLocale = useMemo(
     () => ({

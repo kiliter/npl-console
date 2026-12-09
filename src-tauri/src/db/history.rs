@@ -37,9 +37,13 @@ impl Database {
         let start_month = start_month.trim();
         let end_month = end_month.trim();
 
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启查询历史事务失败：{e}"))?;
+
         let (norm_start, norm_end, norm_range, existing) = if field == "caseNo" {
-            let found = self
-                .conn
+            let found = tx
                 .query_row(
                     "SELECT id, field, value, start_month, end_month, range_mode, created_at
                      FROM query_history
@@ -53,8 +57,7 @@ impl Database {
                 .map_err(|e| format!("检查重复查询历史失败：{e}"))?;
             ("", "", false, found)
         } else if !range_mode {
-            let found = self
-                .conn
+            let found = tx
                 .query_row(
                     "SELECT id, field, value, start_month, end_month, range_mode, created_at
                      FROM query_history
@@ -68,8 +71,7 @@ impl Database {
                 .map_err(|e| format!("检查重复查询历史失败：{e}"))?;
             (start_month, start_month, false, found)
         } else {
-            let found = self
-                .conn
+            let found = tx
                 .query_row(
                     "SELECT id, field, value, start_month, end_month, range_mode, created_at
                      FROM query_history
@@ -89,28 +91,45 @@ impl Database {
         }
 
         let created_at = now_iso();
-        let entry = self.insert_query_history_raw(
-            field,
-            value,
-            norm_start,
-            norm_end,
-            norm_range,
-            &created_at,
-        )?;
+        tx.execute(
+            "INSERT INTO query_history (field, value, start_month, end_month, range_mode, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                field,
+                value,
+                norm_start,
+                norm_end,
+                if norm_range { 1 } else { 0 },
+                created_at
+            ],
+        )
+        .map_err(|e| format!("写入查询历史失败：{e}"))?;
+        let id = tx.last_insert_rowid();
 
-        self.conn
-            .execute(
-                "DELETE FROM query_history
-                 WHERE id NOT IN (
-                   SELECT id FROM query_history ORDER BY created_at DESC, id DESC LIMIT ?1
-                 )",
-                params![MAX_QUERY_HISTORY],
-            )
-            .map_err(|e| format!("裁剪查询历史失败：{e}"))?;
+        tx.execute(
+            "DELETE FROM query_history
+             WHERE id NOT IN (
+               SELECT id FROM query_history ORDER BY created_at DESC, id DESC LIMIT ?1
+             )",
+            params![MAX_QUERY_HISTORY],
+        )
+        .map_err(|e| format!("裁剪查询历史失败：{e}"))?;
 
-        Ok(entry)
+        tx.commit()
+            .map_err(|e| format!("提交查询历史事务失败：{e}"))?;
+
+        Ok(QueryHistoryEntry {
+            id,
+            field: field.to_string(),
+            value: value.to_string(),
+            start_month: norm_start.to_string(),
+            end_month: norm_end.to_string(),
+            range_mode: norm_range,
+            created_at,
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn insert_query_history_raw(
         &self,
         field: &str,
@@ -250,6 +269,7 @@ impl Database {
             state: entry.state.clone(),
             duration_ms: entry.duration_ms,
             response_body: entry.response_body.clone(),
+            body_omitted: false,
         })
     }
 
@@ -280,6 +300,7 @@ impl Database {
                     state: row.get(9)?,
                     duration_ms: row.get(10)?,
                     response_body: row.get(11)?,
+                    body_omitted: false,
                 })
             })
             .map_err(|e| format!("读取接口日志失败：{e}"))?;
@@ -289,6 +310,79 @@ impl Database {
             list.push(item.map_err(|e| format!("解析接口日志失败：{e}"))?);
         }
         Ok(list)
+    }
+
+    /// 查询轻量级接口日志列表摘要（不读取每行最大 64KB 的 `request_body` / `response_body` 溢出页，大幅降低 SQLite 读放大与跨 IPC JSON 体积）。
+    pub fn list_api_log_summaries(&self, limit: usize) -> Result<Vec<ApiLogEntry>, String> {
+        let cap = clamp_limit(limit, 120);
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, created_at, env_name, label, method, url, content_type,
+                        status, state, duration_ms
+                 FROM api_logs ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(|e| format!("准备接口日志摘要查询失败：{e}"))?;
+
+        let rows = stmt
+            .query_map(params![cap], |row| {
+                let status_raw: Option<i64> = row.get(7)?;
+                Ok(ApiLogEntry {
+                    id: row.get(0)?,
+                    created_at: row.get(1)?,
+                    env_name: row.get(2)?,
+                    label: row.get(3)?,
+                    method: row.get(4)?,
+                    url: row.get(5)?,
+                    content_type: row.get(6)?,
+                    request_body: String::new(),
+                    status: status_raw.map(|v| v as u16),
+                    state: row.get(8)?,
+                    duration_ms: row.get(9)?,
+                    response_body: String::new(),
+                    body_omitted: true,
+                })
+            })
+            .map_err(|e| format!("读取接口日志摘要失败：{e}"))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item.map_err(|e| format!("解析接口日志摘要失败：{e}"))?);
+        }
+        Ok(list)
+    }
+
+    /// 按主键查询单条接口日志完整请求/响应正文。
+    pub fn get_api_log_detail(&self, id: i64) -> Result<Option<ApiLogEntry>, String> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT id, created_at, env_name, label, method, url, content_type,
+                        request_body, status, state, duration_ms, response_body
+                 FROM api_logs WHERE id = ?1",
+            )
+            .map_err(|e| format!("准备接口日志详情查询失败：{e}"))?;
+
+        stmt.query_row(params![id], |row| {
+            let status_raw: Option<i64> = row.get(8)?;
+            Ok(ApiLogEntry {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                env_name: row.get(2)?,
+                label: row.get(3)?,
+                method: row.get(4)?,
+                url: row.get(5)?,
+                content_type: row.get(6)?,
+                request_body: row.get(7)?,
+                status: status_raw.map(|v| v as u16),
+                state: row.get(9)?,
+                duration_ms: row.get(10)?,
+                response_body: row.get(11)?,
+                body_omitted: false,
+            })
+        })
+        .optional()
+        .map_err(|e| format!("读取接口日志详情失败：{e}"))
     }
 
     pub fn clear_api_logs(&self) -> Result<(), String> {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Alert,
   Button,
@@ -50,19 +50,19 @@ const AuditedImagePreview: React.FC<{
   showDefectOverlay: boolean;
   emptyText: string;
 }> = React.memo(({ bytes, mimeType, audit, showDefectOverlay, emptyText }) => {
-  const objectUrl = useMemo(() => {
-    if (!bytes || bytes.length === 0) return null;
-    const blob = new Blob([bytes as BlobPart], { type: mimeType });
-    return URL.createObjectURL(blob);
-  }, [bytes, mimeType]);
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!bytes || bytes.length === 0) {
+      setObjectUrl(null);
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: mimeType }));
+    setObjectUrl(url);
     return () => {
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-      }
+      URL.revokeObjectURL(url);
     };
-  }, [objectUrl]);
+  }, [bytes, mimeType]);
 
   if (!objectUrl) {
     return (
@@ -300,6 +300,14 @@ export const CertBatchCompareModal: React.FC<CertBatchCompareModalProps> = React
         styles={{ body: { maxHeight: '76vh', overflowY: 'auto', paddingTop: 10 } }}
       >
         <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          {order.bytesOffloaded && (
+            <Alert
+              type="info"
+              icon={<RefreshCw size={14} className="animate-spin" />}
+              showIcon
+              title="长队列已自动释放该正常单的原图缓存，正在按需重新加载原图与签字页槽位预览…"
+            />
+          )}
           {order.isPdfOnlyReplace && (
             <Alert
               type="info"

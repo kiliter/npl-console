@@ -103,12 +103,12 @@ interface MutableXmlElementData {
   readonly tagName: string;
   readonly attributes: Array<{ name: string; value: string }>;
   readonly children: Array<XmlElementData | { readonly __xmlKind: 'text'; readonly text: string }>;
-  readonly innerText: string;
+  innerText: string;
   readonly rawXml: string;
 }
 
 function domElementToData(rootEl: Element): XmlElementData {
-  // 显式栈遍历 + 深度上限，且移除每个节点重复调用 XMLSerializer 的 O(N²) 死开销
+  // 显式栈遍历 + 深度上限：仅对无子元素的叶子节点合成 innerText，根除祖先节点重复 el.textContent 的 O(D×N) 内存膨胀
   const makeNode = (el: Element): MutableXmlElementData => ({
     __xmlKind: 'element',
     tagName: el.tagName,
@@ -117,7 +117,7 @@ function domElementToData(rootEl: Element): XmlElementData {
       value: a.value,
     })),
     children: [],
-    innerText: el.textContent ?? '',
+    innerText: '',
     rawXml: '',
   });
 
@@ -131,6 +131,7 @@ function domElementToData(rootEl: Element): XmlElementData {
     if (depth >= MAX_XML_DEPTH) continue;
     const childNodes = Array.from(el.childNodes);
     const nextElements: Array<{ el: Element; data: MutableXmlElementData; depth: number }> = [];
+    const directTexts: string[] = [];
     for (const child of childNodes) {
       if (child.nodeType === Node.ELEMENT_NODE) {
         const childEl = child as Element;
@@ -141,8 +142,12 @@ function domElementToData(rootEl: Element): XmlElementData {
         const text = child.nodeValue ?? '';
         if (text.trim().length > 0) {
           data.children.push({ __xmlKind: 'text', text });
+          directTexts.push(text);
         }
       }
+    }
+    if (nextElements.length === 0 && directTexts.length > 0) {
+      data.innerText = directTexts.join('');
     }
     for (let i = nextElements.length - 1; i >= 0; i -= 1) {
       stack.push(nextElements[i]);

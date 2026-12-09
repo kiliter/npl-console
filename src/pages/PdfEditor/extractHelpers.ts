@@ -1,7 +1,9 @@
 import {
   computeMd5Hex,
-  extractRegionAsPng,
+  extractPageRegionsAsPng,
+  processImageBytesToPng,
   type CropRectNormalized,
+  type ExtractedImageResult,
   type PdfAnalyzedPage,
 } from '../../lib/pdfEngine';
 import { clamp, computeAutoTargetPlacement } from './editorHelpers';
@@ -45,8 +47,10 @@ export function makeRectSourceKey(
 }
 
 /**
- * 批量提取 PDF 区域图片并执行双重去重（文档作用域 sourceKey + 原始 PNG MD5 contentHash），
- * 同时计算自动插入目标新单据对应页的落点并防同位置重复叠加。
+ * 批量提取 PDF 区域图片并执行双重去重（文档作用域 sourceKey + 原始 PNG MD5 contentHash）：
+ * - 按 `(sourceSide, pageIndex)` 分组单次调用 `extractPageRegionsAsPng`（一页仅一次 `pdf.js` 整页光栅化）；
+ * - 开启透明去背时直接对已裁切小图调用 `processImageBytesToPng(rawBytes, true)`，零二次 PDF 光栅化；
+ * - 自动计算插入目标新单据对应页的落点并防同位置重复叠加。
  */
 export async function runBatchExtraction(
   items: ExtractBatchItem[],
@@ -71,13 +75,23 @@ export async function runBatchExtraction(
   let focusAssetId: string | null = null;
   let focusOverlayId: string | null = null;
 
-  for (const item of items) {
+  interface PreparedEntry {
+    index: number;
+    item: ExtractBatchItem;
+    srcSide: 'old' | 'new';
+    srcBytes: Uint8Array;
+    srcPages: PdfAnalyzedPage[];
+    sourceKey: string;
+  }
+
+  const preparedList: PreparedEntry[] = [];
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
     const srcSide = item.sourceSide ?? 'old';
     const srcBytes = srcSide === 'old' ? oldDoc?.bytes : workingTargetBytes;
     const srcPages = srcSide === 'old' ? (oldDoc?.analyzedPages ?? []) : workingTargetPages;
     if (!srcBytes) continue;
 
-    // 拼接当前文档作用域前缀，确保同一单据内严格去重，跨单据切换绝不串图
     const docScope =
       srcSide === 'old'
         ? `old#${oldDoc?.docToken ?? 0}:${oldDoc?.caseNo ?? ''}`
@@ -85,23 +99,78 @@ export async function runBatchExtraction(
     const rawKey = item.sourceKey ?? makeRectSourceKey(srcSide, item.pageIndex, item.rect);
     const sourceKey = `${docScope}::${rawKey}`;
 
+    preparedList.push({
+      index: i,
+      item,
+      srcSide,
+      srcBytes,
+      srcPages,
+      sourceKey,
+    });
+  }
+
+  // 第一步：筛选尚未命中 sourceKey 的待光栅化区域，并按 (srcSide, pageIndex) 分组一页一次光栅化
+  const seenBatchSourceKeys = new Set<string>();
+  const pageGroups = new Map<
+    string,
+    { srcBytes: Uint8Array; pageIndex: number; entries: PreparedEntry[] }
+  >();
+
+  for (const entry of preparedList) {
+    const inPool = workingPool.some((a) => a.sourceKey && a.sourceKey === entry.sourceKey);
+    if (inPool || seenBatchSourceKeys.has(entry.sourceKey)) continue;
+    seenBatchSourceKeys.add(entry.sourceKey);
+
+    const groupKey = `${entry.srcSide}:${entry.item.pageIndex}`;
+    let group = pageGroups.get(groupKey);
+    if (!group) {
+      group = {
+        srcBytes: entry.srcBytes,
+        pageIndex: entry.item.pageIndex,
+        entries: [],
+      };
+      pageGroups.set(groupKey, group);
+    }
+    group.entries.push(entry);
+  }
+
+  const rawExtractedBySourceKey = new Map<string, ExtractedImageResult>();
+  for (const group of pageGroups.values()) {
+    const rects = group.entries.map((e) => e.item.rect);
+    const results = await extractPageRegionsAsPng(
+      group.srcBytes,
+      group.pageIndex + 1,
+      rects,
+      {
+        scale: 2.5,
+        removeWhiteBg: false,
+        includeDataUrl: !options.removeWhiteBg,
+      },
+    );
+    for (let idx = 0; idx < group.entries.length; idx++) {
+      const res = results[idx];
+      if (res) {
+        rawExtractedBySourceKey.set(group.entries[idx].sourceKey, res);
+      }
+    }
+  }
+
+  // 第二步：按原始点击/规划顺序完成内容 MD5 去重、按需小图透明去背与目标页落点规划
+  for (const entry of preparedList) {
+    const { item, srcSide, srcPages, sourceKey } = entry;
+
     let resolvedAsset = workingPool.find((a) => a.sourceKey && a.sourceKey === sourceKey);
 
     if (!resolvedAsset) {
-      const rawRes = await extractRegionAsPng(srcBytes, item.pageIndex + 1, item.rect, {
-        scale: 2.5,
-        removeWhiteBg: false,
-      });
+      const rawRes = rawExtractedBySourceKey.get(sourceKey);
+      if (!rawRes) continue;
       const contentHash = computeMd5Hex(rawRes.pngBytes);
 
       resolvedAsset = workingPool.find((a) => a.contentHash && a.contentHash === contentHash);
 
       if (!resolvedAsset) {
         const chosen = options.removeWhiteBg
-          ? await extractRegionAsPng(srcBytes, item.pageIndex + 1, item.rect, {
-              scale: 2.5,
-              removeWhiteBg: true,
-            })
+          ? await processImageBytesToPng(rawRes.pngBytes, true)
           : rawRes;
 
         const newAsset: SharedMaterial = {

@@ -20,14 +20,54 @@ export function getRecentMonthsRange(months: number): { startMonth: string; endM
   };
 }
 
+/**
+ * 统一校验单月 / 跨月查询范围合法性（与后端 12 个月硬限制对齐）：
+ * 合法返回 `null`，不合法返回可读中文错误提示。
+ */
+export function validateMonthRange(
+  startMonth: string,
+  endMonth: string,
+  rangeMode: boolean,
+): string | null {
+  const ymRegex = /^(\d{4})-(0[1-9]|1[0-2])$/;
+  const startMatch = ymRegex.exec(startMonth.trim());
+  if (!startMatch) {
+    return '请选择有效的起始月份（格式 YYYY-MM）';
+  }
+  if (!rangeMode) return null;
+
+  const endMatch = ymRegex.exec(endMonth.trim());
+  if (!endMatch) {
+    return '请选择有效的结束月份（格式 YYYY-MM）';
+  }
+  const sy = Number(startMatch[1]);
+  const sm = Number(startMatch[2]);
+  const ey = Number(endMatch[1]);
+  const em = Number(endMatch[2]);
+  const diff = ey * 12 + em - (sy * 12 + sm);
+  if (diff < 0) {
+    return '结束月份不能早于起始月份';
+  }
+  if (diff >= 12) {
+    return '跨月范围最多支持 12 个月（含起止月份）';
+  }
+  return null;
+}
+
 export interface MonthRangePickerProps {
   startMonth: string;
-  endMonth: string;
-  rangeMode: boolean;
+  endMonth?: string;
+  rangeMode?: boolean;
+  /** 仅单月选择模式（供五表数据查等单月分表查询场景统一复用） */
+  singleOnly?: boolean;
+  size?: 'small' | 'middle' | 'large';
+  style?: React.CSSProperties;
+  allowClear?: boolean;
+  placeholder?: string;
   disabled?: boolean;
   onStartMonthChange: (ym: string) => void;
-  onEndMonthChange: (ym: string) => void;
-  onRangeModeChange: (range: boolean) => void;
+  onEndMonthChange?: (ym: string) => void;
+  onRangeModeChange?: (range: boolean) => void;
   onQuickRange?: (months: number) => void;
 }
 
@@ -39,14 +79,41 @@ export interface MonthRangePickerProps {
 export const MonthRangePicker: React.FC<MonthRangePickerProps> = React.memo(
   ({
     startMonth,
-    endMonth,
-    rangeMode,
+    endMonth = startMonth,
+    rangeMode = false,
+    singleOnly = false,
+    size = 'small',
+    style,
+    allowClear = false,
+    placeholder,
     disabled = false,
     onStartMonthChange,
     onEndMonthChange,
     onRangeModeChange,
     onQuickRange,
   }) => {
+    if (singleOnly) {
+      const parsedVal = startMonth && dayjs(startMonth, 'YYYY-MM').isValid()
+        ? dayjs(startMonth, 'YYYY-MM')
+        : null;
+      return (
+        <DatePicker
+          size={size}
+          picker="month"
+          allowClear={allowClear}
+          placeholder={placeholder}
+          disabled={disabled}
+          style={style ?? { width: '100%' }}
+          value={parsedVal}
+          onChange={(d: Dayjs | null) => {
+            const ym = d ? d.format('YYYY-MM') : '';
+            onStartMonthChange(ym);
+            onEndMonthChange?.(ym);
+          }}
+        />
+      );
+    }
+
     const handlePresetClick = (months: number) => {
       if (disabled) return;
       if (onQuickRange) {
@@ -54,9 +121,9 @@ export const MonthRangePicker: React.FC<MonthRangePickerProps> = React.memo(
         return;
       }
       const range = getRecentMonthsRange(months);
-      onRangeModeChange(true);
+      onRangeModeChange?.(true);
       onStartMonthChange(range.startMonth);
-      onEndMonthChange(range.endMonth);
+      onEndMonthChange?.(range.endMonth);
     };
 
     return (
@@ -68,12 +135,12 @@ export const MonthRangePicker: React.FC<MonthRangePickerProps> = React.memo(
             value={rangeMode ? 'range' : 'single'}
             onChange={(val) => {
               const isRange = val === 'range';
-              onRangeModeChange(isRange);
+              onRangeModeChange?.(isRange);
               if (!isRange) {
                 // 从跨月切回单月时默认落在结束月份（例如从「近 3 个月」切到「单月」即默认落在本月）
                 const singleTarget = endMonth || startMonth;
                 onStartMonthChange(singleTarget);
-                onEndMonthChange(singleTarget);
+                onEndMonthChange?.(singleTarget);
               }
             }}
             options={[
@@ -111,7 +178,7 @@ export const MonthRangePicker: React.FC<MonthRangePickerProps> = React.memo(
             onChange={(dates: [Dayjs | null, Dayjs | null] | null) => {
               if (dates && dates[0] && dates[1]) {
                 onStartMonthChange(dates[0].format('YYYY-MM'));
-                onEndMonthChange(dates[1].format('YYYY-MM'));
+                onEndMonthChange?.(dates[1].format('YYYY-MM'));
               }
             }}
           />
@@ -127,7 +194,7 @@ export const MonthRangePicker: React.FC<MonthRangePickerProps> = React.memo(
               if (d) {
                 const ym = d.format('YYYY-MM');
                 onStartMonthChange(ym);
-                onEndMonthChange(ym);
+                onEndMonthChange?.(ym);
               }
             }}
           />

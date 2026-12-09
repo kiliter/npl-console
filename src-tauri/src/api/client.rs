@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -18,7 +19,7 @@ use super::{
     ENDPOINT_WOPIC_QUERY, ENDPOINT_WOSIGN_QUERY, ENDPOINT_WO_QUERY,
 };
 use crate::crypto::generate_jwt_token_at;
-use crate::db::{reject_symlink, Database, NewApiLog};
+use crate::db::{current_auth_revision, reject_symlink, Database, NewApiLog};
 use crate::jks::SigningKeyMaterial;
 use crate::models::ConnectionSettings;
 
@@ -29,7 +30,17 @@ const MAX_PATH_COMPONENT_CHARS: usize = 120;
 
 static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static JWT_CACHE: OnceLock<Mutex<Option<CachedJwt>>> = OnceLock::new();
+static AUTH_CONFIG_CACHE: OnceLock<RwLock<HashMap<(usize, u64), CachedValidatedAuth>>> =
+    OnceLock::new();
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+struct CachedValidatedAuth {
+    settings: ConnectionSettings,
+    env_name: String,
+    base_url: String,
+    signing_key: SigningKeyMaterial,
+}
 
 #[derive(Clone)]
 struct CachedJwt {
@@ -90,6 +101,16 @@ pub fn invalidate_jwt_cache() {
     }
 }
 
+/// 清空鉴权配置与 JWT 内存缓存（在修改环境配置或导入/移除私钥时调用）。
+pub fn invalidate_auth_cache() {
+    if let Some(cache) = AUTH_CONFIG_CACHE.get() {
+        if let Ok(mut guard) = cache.write() {
+            guard.clear();
+        }
+    }
+    invalidate_jwt_cache();
+}
+
 fn jwt_cache_fingerprint(key: &SigningKeyMaterial, login_no: &str, channel: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(key.version.to_be_bytes());
@@ -148,7 +169,33 @@ pub(crate) fn lock_db<'a>(
     db.lock().map_err(|_| "数据库锁已损坏，请重启应用".to_string())
 }
 
+fn try_load_cached_auth_context(db: &Arc<Mutex<Database>>) -> Option<Result<AuthContext, String>> {
+    let cache = AUTH_CONFIG_CACHE.get()?;
+    let key = (Arc::as_ptr(db) as usize, current_auth_revision());
+    let cached = {
+        let guard = cache.read().ok()?;
+        guard.get(&key).cloned()?
+    };
+    let token_res = get_or_sign_jwt(
+        &cached.signing_key,
+        cached.settings.login_no.trim(),
+        cached.settings.channel.trim(),
+    );
+    Some(token_res.map(|token| AuthContext {
+        settings: cached.settings,
+        env_name: cached.env_name,
+        base_url: cached.base_url,
+        token,
+        signing_key: cached.signing_key,
+    }))
+}
+
 pub(crate) fn load_auth_context(db: &Arc<Mutex<Database>>) -> Result<AuthContext, String> {
+    if let Some(hit) = try_load_cached_auth_context(db) {
+        return hit;
+    }
+
+    let rev_before = current_auth_revision();
     let (settings, signing_key): (ConnectionSettings, Option<SigningKeyMaterial>) = {
         let guard = lock_db(db)?;
         let settings = guard.get_settings()?;
@@ -160,6 +207,26 @@ pub(crate) fn load_auth_context(db: &Arc<Mutex<Database>>) -> Result<AuthContext
     let base_url = settings.current_base_url()?;
     let env_name = settings.current_env_name().to_string();
     let token = get_or_sign_jwt(&key, settings.login_no.trim(), settings.channel.trim())?;
+
+    let rev_after = current_auth_revision();
+    if rev_before == rev_after {
+        let cache = AUTH_CONFIG_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        if let Ok(mut guard) = cache.write() {
+            if guard.len() >= 8 {
+                guard.retain(|&(_, rev), _| rev == rev_after);
+            }
+            guard.insert(
+                (Arc::as_ptr(db) as usize, rev_after),
+                CachedValidatedAuth {
+                    settings: settings.clone(),
+                    env_name: env_name.clone(),
+                    base_url: base_url.clone(),
+                    signing_key: key.clone(),
+                },
+            );
+        }
+    }
+
     Ok(AuthContext {
         settings,
         env_name,
@@ -172,6 +239,9 @@ pub(crate) fn load_auth_context(db: &Arc<Mutex<Database>>) -> Result<AuthContext
 pub(crate) async fn load_auth_context_async(
     db: &Arc<Mutex<Database>>,
 ) -> Result<AuthContext, String> {
+    if let Some(hit) = try_load_cached_auth_context(db) {
+        return hit;
+    }
     let db = Arc::clone(db);
     tokio::task::spawn_blocking(move || load_auth_context(&db))
         .await

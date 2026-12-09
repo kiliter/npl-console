@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo } from 'react';
 import { Button } from 'antd';
 import { Copy, ImagePlus, RotateCcw, Trash2, X, ZoomIn } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
@@ -19,10 +19,10 @@ export interface TargetNativeImageLayerProps {
 }
 
 /**
- * 目标新单据原有 PDF 内嵌图片的热区、纯白擦除遮罩层与操作浮层：
+ * 目标新单据原有 PDF 内嵌图片的热区、纯白擦除遮罩层与操作浮层（纯 CSS :hover 零 JS hover state 版）：
  * - 未删除的原生图按面积降序分层（zIndex: 4 + rank），支持单击菜单、右键菜单及 Delete/Backspace 删除；
- * - 已删除区域渲染纯白遮罩层（zIndex: 80，高于原 Canvas 且低于新补入叠层 120+），不再显示原虚线框，悬停可点击「恢复原图」；
- * - 浮层位于热区外同级兄弟层（zIndex: 215/225），自动避让四边。
+ * - 已删除区域渲染纯白遮罩层（zIndex: 80，高于原 Canvas 且低于新补入叠层 120+），悬停纯 CSS 显示「恢复原图」；
+ * - 选中点击菜单位于同级兄弟层（zIndex: 225），自动避让四边。
  */
 export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = React.memo(
   ({
@@ -37,8 +37,6 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
     onDeleteTargetImage,
     onRestoreErasedRegion,
   }) => {
-    const [hoveredImgId, setHoveredImgId] = useState<string | null>(null);
-    const [hoveredErasedId, setHoveredErasedId] = useState<string | null>(null);
     const { showContextMenu } = useContextMenu();
 
     const erasedSourceIds = useMemo(() => {
@@ -60,11 +58,6 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
           return a.objectIndex - b.objectIndex;
         });
     }, [images, erasedSourceIds]);
-
-    const hoveredImg = useMemo(
-      () => (hoveredImgId ? visibleImages.find((img) => img.id === hoveredImgId) ?? null : null),
-      [hoveredImgId, visibleImages],
-    );
 
     const selectedImg = useMemo(
       () =>
@@ -125,15 +118,14 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
 
     return (
       <>
-        {/* 1. 未删除的目标原生图热区（支持单击菜单 + 统一全局右键菜单） */}
+        {/* 1. 未删除的目标原生图热区（纯 CSS :hover 提示 + 单击菜单 + 右键菜单） */}
         {visibleImages.map((img, rank) => {
           const isSelected = selectedNativeImgId === img.id;
-          const isHovered = hoveredImgId === img.id;
+          const floatBelow = img.rect.y < 0.12;
           return (
             <div
               key={`target-native-${img.id}`}
-              onMouseEnter={() => setHoveredImgId(img.id)}
-              onMouseLeave={() => setHoveredImgId((prev) => (prev === img.id ? null : prev))}
+              className={`pdf-overlay-interactive editor-native-img-hotspot${isSelected ? ' is-selected' : ''}`}
               onContextMenu={(e) => openNativeContextMenu(e, img)}
               onClick={(e) => {
                 e.stopPropagation();
@@ -147,110 +139,15 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
                 height: `${img.rect.height * 100}%`,
                 borderRadius: 3,
                 cursor: 'pointer',
-                border: isSelected
-                  ? '1.5px solid #0284c7'
-                  : isHovered
-                    ? '1.5px dashed #0284c7'
-                    : '1px dashed rgba(2, 132, 199, 0.22)',
-                background: isSelected
-                  ? 'rgba(2, 132, 199, 0.08)'
-                  : isHovered
-                    ? 'rgba(2, 132, 199, 0.05)'
-                    : 'transparent',
-                transition: 'border-color 0.1s, background-color 0.1s',
                 zIndex: 4 + rank,
               }}
-            />
-          );
-        })}
-
-        {/* 2. 已删除区域的纯白遮罩层（zIndex: 80，所见即所得，高于原 Canvas，低于新补入叠层 120+） */}
-        {pageErasedRegions.map((region) => {
-          const isHovered = hoveredErasedId === region.id;
-          return (
-            <div
-              key={region.id}
-              onMouseEnter={() => setHoveredErasedId(region.id)}
-              onMouseLeave={() =>
-                setHoveredErasedId((prev) => (prev === region.id ? null : prev))
-              }
-              onClick={(e) => e.stopPropagation()}
-              onContextMenu={(e) =>
-                showContextMenu(e, [
-                  {
-                    type: 'header',
-                    label: `已擦除区域${region.label ? ` · ${region.label}` : ''}`,
-                  },
-                  {
-                    key: 'restore',
-                    label: '恢复被擦除的原图',
-                    icon: <RotateCcw size={13} />,
-                    onClick: () => onRestoreErasedRegion(region.id),
-                  },
-                ])
-              }
-              style={{
-                position: 'absolute',
-                left: `${region.x * 100}%`,
-                top: `${region.y * 100}%`,
-                width: `${region.width * 100}%`,
-                height: `${region.height * 100}%`,
-                background: '#ffffff',
-                border: isHovered ? '1px dashed rgba(225, 29, 72, 0.45)' : 'none',
-                boxSizing: 'border-box',
-                zIndex: 80,
-              }}
             >
-              {isHovered && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onRestoreErasedRegion(region.id);
-                  }}
-                  style={{
-                    position: 'absolute',
-                    top: '50%',
-                    left: '50%',
-                    transform: 'translate(-50%, -50%)',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 4,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    border: '1px solid rgba(225, 29, 72, 0.35)',
-                    background: 'rgba(255, 255, 255, 0.96)',
-                    color: '#be123c',
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    whiteSpace: 'nowrap',
-                    cursor: 'pointer',
-                    boxShadow: '0 2px 8px rgba(15, 23, 42, 0.14)',
-                    zIndex: 85,
-                  }}
-                  title={`恢复原图${region.label ? `：${region.label}` : ''}`}
-                >
-                  <RotateCcw size={10} />
-                  <span>恢复原图</span>
-                </button>
-              )}
-            </div>
-          );
-        })}
-
-        {/* 3. 未删除原生图的 Hover 提示浮层（zIndex: 215） */}
-        {hoveredImg &&
-          selectedNativeImgId !== hoveredImg.id &&
-          (() => {
-            const floatBelow = hoveredImg.rect.y < 0.12;
-            return (
               <div
+                className="pdf-hover-tip"
                 style={{
                   position: 'absolute',
-                  left: `${Math.min(hoveredImg.rect.x, 0.56) * 100}%`,
-                  top: floatBelow
-                    ? `calc(${(hoveredImg.rect.y + hoveredImg.rect.height) * 100}% + 4px)`
-                    : `calc(${hoveredImg.rect.y * 100}% - 24px)`,
+                  left: 0,
+                  [floatBelow ? 'bottom' : 'top']: -24,
                   background: 'rgba(15, 23, 42, 0.86)',
                   color: '#ffffff',
                   fontSize: 10,
@@ -262,12 +159,77 @@ export const TargetNativeImageLayer: React.FC<TargetNativeImageLayerProps> = Rea
                   zIndex: 215,
                 }}
               >
-                {hoveredImg.label} · {hoveredImg.pixelWidth}×{hoveredImg.pixelHeight}（点击菜单 · Delete 删除）
+                {img.label} · {img.pixelWidth}×{img.pixelHeight}（点击菜单 · Delete 删除）
               </div>
-            );
-          })()}
+            </div>
+          );
+        })}
 
-        {/* 4. 未删除原生图的点击菜单（zIndex: 225，含放大、复制 Base64、收入共享区、删除） */}
+        {/* 2. 已删除区域的纯白遮罩层（zIndex: 80，纯 CSS :hover 显示恢复按钮） */}
+        {pageErasedRegions.map((region) => (
+          <div
+            key={region.id}
+            className="pdf-overlay-interactive editor-erased-region"
+            onClick={(e) => e.stopPropagation()}
+            onContextMenu={(e) =>
+              showContextMenu(e, [
+                {
+                  type: 'header',
+                  label: `已擦除区域${region.label ? ` · ${region.label}` : ''}`,
+                },
+                {
+                  key: 'restore',
+                  label: '恢复被擦除的原图',
+                  icon: <RotateCcw size={13} />,
+                  onClick: () => onRestoreErasedRegion(region.id),
+                },
+              ])
+            }
+            style={{
+              position: 'absolute',
+              left: `${region.x * 100}%`,
+              top: `${region.y * 100}%`,
+              width: `${region.width * 100}%`,
+              height: `${region.height * 100}%`,
+              boxSizing: 'border-box',
+              zIndex: 80,
+            }}
+          >
+            <button
+              type="button"
+              className="editor-erased-restore-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRestoreErasedRegion(region.id);
+              }}
+              style={{
+                position: 'absolute',
+                top: '50%',
+                left: '50%',
+                transform: 'translate(-50%, -50%)',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 7px',
+                borderRadius: 999,
+                border: '1px solid rgba(225, 29, 72, 0.35)',
+                background: 'rgba(255, 255, 255, 0.96)',
+                color: '#be123c',
+                fontSize: 10.5,
+                fontWeight: 700,
+                whiteSpace: 'nowrap',
+                cursor: 'pointer',
+                boxShadow: '0 2px 8px rgba(15, 23, 42, 0.14)',
+                zIndex: 85,
+              }}
+              title={`恢复原图${region.label ? `：${region.label}` : ''}`}
+            >
+              <RotateCcw size={10} />
+              <span>恢复原图</span>
+            </button>
+          </div>
+        ))}
+
+        {/* 3. 未删除原生图的点击菜单（zIndex: 225，含放大、复制 Base64、收入共享区、删除） */}
         {selectedImg &&
           (() => {
             const floatBelow = selectedImg.rect.y < 0.12;

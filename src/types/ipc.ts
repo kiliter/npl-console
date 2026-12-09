@@ -74,7 +74,8 @@ export interface WorkQueryRequest {
   startMonth: string;
   endMonth: string;
   rangeMode: boolean;
-  forceRefresh?: boolean;
+  /** 是否写入手工查询历史（默认 true；批量修复与编辑器后台查询传 false 隔离） */
+  recordHistory?: boolean;
 }
 
 export interface WorkQueryResponse {
@@ -112,6 +113,13 @@ export interface ObsDownloadResponse {
   contentType: string;
 }
 
+export interface ObsDownloadBytesResponse {
+  bytes: Uint8Array;
+  size: number;
+  detectedType: string;
+  contentType: string;
+}
+
 export interface ObsUploadRequest {
   bucketName: string;
   objectName: string;
@@ -134,6 +142,20 @@ export interface OptimizePdfRequest {
   bytesBase64: string;
   limitBytes?: number;
   startLevel?: number;
+  omitUnoptimizedBytes?: boolean;
+}
+
+export interface OptimizePdfRawMeta {
+  level: number;
+  label: string;
+  beforeSize: number;
+  afterSize: number;
+  fontsSubset: number;
+  objectsMerged: number;
+  lossy: boolean;
+  fits: boolean;
+  optimized: boolean;
+  pageCount: number;
 }
 
 export interface OptimizePdfResponse {
@@ -220,6 +242,8 @@ export interface ApiLogEntry {
   state: string;
   durationMs: number;
   responseBody: string;
+  /** 列表摘要查询省略了最大 64KB 的 requestBody / responseBody，点击详情或复制时按 id 懒加载 */
+  bodyOmitted?: boolean;
 }
 
 export interface LogFileEntry {

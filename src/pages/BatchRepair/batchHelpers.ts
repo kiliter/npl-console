@@ -1,6 +1,9 @@
 import type { ConnectionSettings, JsonRecord, PdfOptimizeSummary } from '../../types/ipc';
+import { getRecentMonthsRange } from '../../components/Query/MonthRangePicker';
+import { mapWithConcurrency, yieldToMain } from '../../lib/async';
 import {
-  downloadObsFile,
+  compareCaseNoDesc,
+  downloadObsFileBytes,
   extractErrorMessage,
   formatByteSize,
   optimizePdfBytesSafely,
@@ -10,12 +13,17 @@ import {
 } from '../../lib/ipc';
 import {
   PDF_PAGE_KIND_META,
+  SIGN_PAGE_SLOTS,
+  SIGN_PAGE_SLOT_NAMES,
+  SIGN_SLOT_ERASE_REGION,
   analyzePdfDocument,
-  base64ToBytes,
   composeEditedPdf,
   computeMd5Hex,
   computeTextSimilarity,
   extractPageRegionsAsPng,
+  fitImageIntoSlot,
+  isSignatureSlotImage,
+  waitForPdfUiIdle,
   type CropRectNormalized,
   type ErasedRegion,
   type ExtractedImageResult,
@@ -32,6 +40,15 @@ import {
   rectIntersectArea,
 } from '../../lib/pdf/types';
 
+export {
+  compareCaseNoDesc,
+  SIGN_PAGE_SLOTS,
+  SIGN_PAGE_SLOT_NAMES,
+  fitImageIntoSlot,
+  isSignatureSlotImage,
+  yieldToMain,
+};
+
 export type OrderStatus =
   | 'pending'
   | 'running'
@@ -44,28 +61,8 @@ export type OrderStatus =
 
 export type RepairPatchRole = 'signSlot' | 'signHandwritten' | 'other';
 
-/** 爱知签字页 4 个精确图片槽位（左上角原点归一化坐标，每页最多放 4 张） */
-export const SIGN_PAGE_SLOTS: readonly CropRectNormalized[] = [
-  { x: 0.1122, y: 0.1700, width: 0.4243, height: 0.3052 }, // 格 1（左上）
-  { x: 0.5460, y: 0.1693, width: 0.4243, height: 0.3061 }, // 格 2（右上）
-  { x: 0.1114, y: 0.4812, width: 0.4243, height: 0.3052 }, // 格 3（左下）
-  { x: 0.5452, y: 0.4792, width: 0.4243, height: 0.3074 }, // 格 4（右下）
-] as const;
-
-export const SIGN_PAGE_SLOT_NAMES = [
-  '格 1（左上）',
-  '格 2（右上）',
-  '格 3（左下）',
-  '格 4（右下）',
-] as const;
-
 /** 扩页后清空新复制签字页原有 4 格图片区域的纯白遮罩（不遮挡顶部信息及底部红字/签字/公章） */
-export const SIGN_PAGE_IMAGE_CLEAR_RECT: CropRectNormalized = {
-  x: 0.08,
-  y: 0.168,
-  width: 0.90,
-  height: 0.622,
-};
+export const SIGN_PAGE_IMAGE_CLEAR_RECT: CropRectNormalized = SIGN_SLOT_ERASE_REGION;
 
 /** 爱知签字页底部申请人手写签字区（Signature2） */
 export const SIGN_PAGE_HANDWRITTEN_RECT: CropRectNormalized = {
@@ -180,19 +177,17 @@ export interface BatchLayoutPlan {
   expectedPageCount: number;
 }
 
-const DIGITS_ONLY_RE = /^\d+$/;
 const DOWNLOAD_CONCURRENCY = 2;
 const MIN_IMAGE_AREA_PT2 = 80;
 const HEADER_BAND_BOTTOM = 0.045;
 const CITY_AGREEMENT_SIMILARITY_THRESHOLD = 0.55;
 const RECT_OVERLAP_THRESHOLD = 0.45;
-const SLOT_PADDING_RATIO = 0.025;
-const LIGHT_FINGERPRINT_OPTIONS = { scale: 0.9, removeWhiteBg: false } as const;
+const LIGHT_FINGERPRINT_OPTIONS = {
+  scale: 0.9,
+  removeWhiteBg: false,
+  includeDataUrl: false,
+} as const;
 const HD_PATCH_EXTRACT_OPTIONS = { scale: 2.0, removeWhiteBg: true } as const;
-
-/** 主动让出主线程一个宏任务时间片，保持批量分析期间 UI 60fps 响应 */
-export const yieldToMain = (): Promise<void> =>
-  new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 /** 按需从 dataUrl 切片提取纯 Base64，避免在 React state 中常驻第三份冗余大字符串 */
 export function getRepairItemBase64(item: Pick<RepairItemCandidate, 'dataUrl'>): string {
@@ -231,36 +226,10 @@ export function extractOrderNumbers(text: string): string[] {
 }
 
 /**
- * 近 6 个月查询区间（当月及往前 5 个月共 6 个月）。
+ * 近 6 个月查询区间（复用全局 MonthRangePicker 的 getRecentMonthsRange(6)）。
  */
 export function getRecentSixMonthsRange(): { startMonth: string; endMonth: string } {
-  const now = new Date();
-  const endIdx = now.getFullYear() * 12 + now.getMonth();
-  const startIdx = endIdx - 5;
-  const fmt = (idx: number) =>
-    `${Math.floor(idx / 12)}-${String((idx % 12) + 1).padStart(2, '0')}`;
-  return { startMonth: fmt(startIdx), endMonth: fmt(endIdx) };
-}
-
-/**
- * 按 caseNo 从大到小排序（兼容超大纯数字单据号，去除首尾空白后先比长度再字典序降序）。
- */
-export function compareCaseNoDesc(a: string, b: string): number {
-  const sa = String(a ?? '').trim();
-  const sb = String(b ?? '').trim();
-  if (sa === sb) return 0;
-  const aDigits = DIGITS_ONLY_RE.test(sa);
-  const bDigits = DIGITS_ONLY_RE.test(sb);
-  if (aDigits && bDigits) {
-    const na = sa.replace(/^0+/, '') || '0';
-    const nb = sb.replace(/^0+/, '') || '0';
-    if (na.length !== nb.length) return nb.length - na.length;
-    if (na !== nb) return na < nb ? 1 : -1;
-    if (sa.length !== sb.length) return sb.length - sa.length;
-    return 0;
-  }
-  if (sa.length !== sb.length) return sb.length - sa.length;
-  return sa < sb ? 1 : -1;
+  return getRecentMonthsRange(6);
 }
 
 export function statusMeta(status: OrderStatus): { label: string; color: string } {
@@ -282,25 +251,6 @@ export function statusMeta(status: OrderStatus): { label: string; color: string 
     case 'failed':
       return { label: '查询失败', color: 'error' };
   }
-}
-
-async function mapWithConcurrency<T, R>(
-  list: T[],
-  concurrency: number,
-  worker: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(list.length);
-  if (list.length === 0) return results;
-  let cursor = 0;
-  const workerCount = Math.min(Math.max(1, concurrency), list.length);
-  const runners = Array.from({ length: workerCount }, async () => {
-    while (cursor < list.length) {
-      const idx = cursor++;
-      results[idx] = await worker(list[idx], idx);
-    }
-  });
-  await Promise.all(runners);
-  return results;
 }
 
 export function isValidPatchImage(img: PdfDetectedImage, page: PdfAnalyzedPage): boolean {
@@ -331,13 +281,6 @@ export function isSignatureHandwrittenImage(rect: CropRectNormalized): boolean {
   return rect.y >= 0.80 && cx < 0.65;
 }
 
-/** 判断签字页上的图片是否属于中间 4 格图片区（证件/附件图片） */
-export function isSignatureSlotImage(rect: CropRectNormalized): boolean {
-  if (isSignatureSealImage(rect) || isSignatureHandwrittenImage(rect)) return false;
-  const cy = rect.y + rect.height * 0.5;
-  return cy >= 0.16 && cy <= 0.80;
-}
-
 /** 检查目标签字页的某个精确槽位是否已被现有图片占用 */
 function isSignSlotOccupied(page: PdfAnalyzedPage, slotRect: CropRectNormalized): boolean {
   for (const img of page.images) {
@@ -358,48 +301,6 @@ function isSignSlotOccupied(page: PdfAnalyzedPage, slotRect: CropRectNormalized)
     }
   }
   return false;
-}
-
-/** 将图片按原始宽高比等比缩放并居中适配进指定槽位（在物理 pt 空间计算避免变形） */
-export function fitImageIntoSlot(
-  slotRect: CropRectNormalized,
-  pixelWidth: number,
-  pixelHeight: number,
-  pageWidthPt: number,
-  pageHeightPt: number,
-  padRatio = SLOT_PADDING_RATIO,
-): CropRectNormalized {
-  const safePageW = Math.max(1, pageWidthPt);
-  const safePageH = Math.max(1, pageHeightPt);
-  const innerW = slotRect.width * (1 - padRatio * 2);
-  const innerH = slotRect.height * (1 - padRatio * 2);
-  const innerX = slotRect.x + slotRect.width * padRatio;
-  const innerY = slotRect.y + slotRect.height * padRatio;
-
-  const availPtW = Math.max(1, innerW * safePageW);
-  const availPtH = Math.max(1, innerH * safePageH);
-  const imgRatio =
-    pixelWidth > 0 && pixelHeight > 0 ? pixelWidth / pixelHeight : availPtW / availPtH;
-  const boxRatio = availPtW / availPtH;
-
-  let drawPtW: number;
-  let drawPtH: number;
-  if (imgRatio >= boxRatio) {
-    drawPtW = availPtW;
-    drawPtH = availPtW / imgRatio;
-  } else {
-    drawPtH = availPtH;
-    drawPtW = availPtH * imgRatio;
-  }
-
-  const drawNormW = drawPtW / safePageW;
-  const drawNormH = drawPtH / safePageH;
-  return clampRectNormalized({
-    x: innerX + (innerW - drawNormW) / 2,
-    y: innerY + (innerH - drawNormH) / 2,
-    width: drawNormW,
-    height: drawNormH,
-  });
 }
 
 function normalizeRectToTargetPage(
@@ -651,6 +552,74 @@ export function layoutBatchRepairItems(
 }
 
 /**
+ * 基于目标单已分析页面元数据与 `BatchLayoutPlan` 原地派生修复后的 `PdfAnalyzedPage[]`，
+ * 彻底消除合成压缩后二次整本 `analyzePdfDocument` 的重型光栅化阻塞（遵循 AGENTS.md §3.5 铁律）。
+ */
+function deriveSynthesizedPages(
+  targetPages: PdfAnalyzedPage[],
+  plan: BatchLayoutPlan,
+  checkedItems: RepairItemCandidate[],
+): PdfAnalyzedPage[] {
+  const working: PdfAnalyzedPage[] = targetPages.map((p) => ({
+    ...p,
+    images: p.images.map((im) => ({ ...im, rect: { ...im.rect } })),
+  }));
+
+  for (const op of plan.pageOps) {
+    if (op.type === 'duplicate' && op.pageIndex >= 0 && op.pageIndex < working.length) {
+      const src = working[op.pageIndex];
+      working.splice(op.pageIndex + 1, 0, {
+        ...src,
+        images: src.images.map((im) => ({ ...im, rect: { ...im.rect } })),
+      });
+    }
+  }
+
+  const expandedSet = new Set<number>(plan.expandedPageIndices);
+  for (let idx = 0; idx < working.length; idx += 1) {
+    if (!expandedSet.has(idx)) continue;
+    // 新复制的扩充签字页已通过 SIGN_PAGE_IMAGE_CLEAR_RECT 清空原 4 格图片区
+    working[idx] = {
+      ...working[idx],
+      images: working[idx].images.filter((im) => {
+        if (isSignatureSlotImage(im.rect)) return false;
+        const area = rectArea(im.rect);
+        if (area <= 0) return false;
+        const inter = rectIntersectArea(im.rect, SIGN_PAGE_IMAGE_CLEAR_RECT);
+        return inter / area < 0.3;
+      }),
+    };
+  }
+
+  const maxIdx = Math.max(0, working.length - 1);
+  for (const it of checkedItems) {
+    const pageIdx = Math.min(Math.max(0, it.targetPageIndex), maxIdx);
+    const page = working[pageIdx];
+    if (!page) continue;
+    page.images.push({
+      id: `p${pageIdx}-patch-${it.id}`,
+      pageIndex: pageIdx,
+      objectIndex: page.images.length,
+      rect: { ...it.targetRect },
+      pixelWidth: it.pixelWidth,
+      pixelHeight: it.pixelHeight,
+      label: it.label,
+    });
+  }
+
+  return working.map((page, pageIdx) => ({
+    ...page,
+    pageIndex: pageIdx,
+    images: page.images.map((im, objIdx) => ({
+      ...im,
+      pageIndex: pageIdx,
+      objectIndex: objIdx,
+      id: im.id ? im.id.replace(/^p\d+-/, `p${pageIdx}-`) : `p${pageIdx}-img-${objIdx}`,
+    })),
+  }));
+}
+
+/**
  * 动态重算槽位与扩页，复用已提取并去背的 pngBytes 构造 PlacedOverlay[]，
  * 通过 composeEditedPdf（复制目标单自身最后签字页 + 纯白清空新页图片区 + 叠加补图）合成并执行 Rust 内置 5 级压缩。
  */
@@ -697,6 +666,7 @@ export async function synthesizeOrderPdf(
     dataUrl: it.dataUrl,
   }));
 
+  await waitForPdfUiIdle();
   await yieldToMain();
   const rawBytes = await composeEditedPdf(
     targetBytes,
@@ -708,12 +678,11 @@ export async function synthesizeOrderPdf(
   const optimized = await optimizePdfBytesSafely(rawBytes, {
     expectedPageCount: plan.expectedPageCount,
   });
-  await yieldToMain();
-  const analyzed = await analyzePdfDocument(optimized.bytes);
+  const derivedPages = deriveSynthesizedPages(target.pages, plan, checkedItems);
   await yieldToMain();
   return {
     bytes: optimized.bytes,
-    pages: analyzed.pages,
+    pages: derivedPages,
     items: plan.items,
     expandedPageIndices: plan.expandedPageIndices,
     optimizeInfo: optimized.summary,
@@ -744,6 +713,7 @@ export async function analyzeSingleOrder(
     startMonth,
     endMonth,
     rangeMode: true,
+    recordHistory: false,
   });
 
   if (!res.works.length) {
@@ -802,11 +772,12 @@ export async function analyzeSingleOrder(
       try {
         const bucketName = resolveWorkObsBucket(w, settings);
         const [pdfObs, signRows, picRows] = await Promise.all([
-          downloadObsFile({ bucketName, objectName, ext8, expectedKind: 'pdf' }),
+          downloadObsFileBytes({ bucketName, objectName, ext8, expectedKind: 'pdf' }),
           queryWorkLinked('sign', caseNo, opMonth).catch(() => []),
           queryWorkLinked('picture', caseNo, opMonth).catch(() => []),
         ]);
-        const bytes = base64ToBytes(pdfObs.bytesBase64);
+        const bytes = pdfObs.bytes;
+        await waitForPdfUiIdle();
         await yieldToMain();
         const analyzed = await analyzePdfDocument(bytes);
         await yieldToMain();

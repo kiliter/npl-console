@@ -1,8 +1,21 @@
 import React from 'react';
-import { Card, Space, Tabs, Tag } from 'antd';
+import { Card, Space, Tabs, Tag, type TablePaginationConfig } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import { ClipboardList, History } from 'lucide-react';
 import { AppDataTable } from '../Table/AppDataTable';
+
+const QUEUE_PAGINATION: TablePaginationConfig = {
+  defaultPageSize: 50,
+  showSizeChanger: true,
+  pageSizeOptions: [20, 50, 100, 200],
+  simple: false,
+  showTotal: (t) => `共 ${t} 笔`,
+};
+
+const HISTORY_PAGINATION: TablePaginationConfig = {
+  defaultPageSize: 20,
+  simple: true,
+};
 
 export interface BatchFilterTagItem<FilterKey extends string = string> {
   key: FilterKey;
@@ -141,17 +154,7 @@ export function BatchQueueSidebarCard<
             columns={queueColumns}
             dataSource={filteredOrders}
             emptyText={queueEmptyText}
-            pagination={
-              filteredOrders.length > 50
-                ? {
-                    defaultPageSize: 50,
-                    showSizeChanger: true,
-                    pageSizeOptions: [20, 50, 100, 200],
-                    simple: false,
-                    showTotal: (t) => `共 ${t} 笔`,
-                  }
-                : false
-            }
+            pagination={filteredOrders.length > 50 ? QUEUE_PAGINATION : false}
             onRowClick={(record) => onSelectOrder(record)}
             onRowContextMenu={(record, _idx, e) => onOrderContextMenu?.(record, e)}
           />
@@ -165,14 +168,7 @@ export function BatchQueueSidebarCard<
           columns={historyColumns}
           dataSource={historyRuns}
           emptyText={historyEmptyText}
-          pagination={
-            historyRuns.length > 20
-              ? {
-                  defaultPageSize: 20,
-                  simple: true,
-                }
-              : false
-          }
+          pagination={historyRuns.length > 20 ? HISTORY_PAGINATION : false}
           onRowClick={(run) => onSelectHistoryRun(run)}
           onRowContextMenu={(run, _idx, e) => onHistoryContextMenu?.(run, e)}
         />

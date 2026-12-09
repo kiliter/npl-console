@@ -4,10 +4,8 @@ import {
   Button,
   Card,
   Checkbox,
-  Modal,
   Progress,
   Space,
-  Steps,
   Tag,
   Tooltip,
   Typography,
@@ -35,7 +33,11 @@ import {
 import { sanitizeFileName } from '../../lib/platform';
 import { bytesToBase64, computeSha256Hex } from '../../lib/pdfEngine';
 import type { EnvRiskLevel } from '../../store/appStore';
-import { AntiPastePhraseInput, ObsModalTitleBadge } from '../../components/Modals/ObsWriteGuard';
+import {
+  AntiPastePhraseInput,
+  OBS_CONFIRM_PHRASE,
+  ObsStagedUploadModal,
+} from '../../components/Modals/ObsWriteGuard';
 import { PdfOptimizeBadges } from '../../components/Pdf';
 import { AppDataTable } from '../../components/Table/AppDataTable';
 import { getPrimaryHistoryCaseNo, type BatchOrderItem, type UploadProgressItem } from './batchHelpers';
@@ -249,8 +251,8 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
 
     const handleRunBatchUpload = async () => {
       if (uploading) return;
-      if (confirmPhrase.trim() !== '上传生产') {
-        setUploadErr('请手动输入确认口令「上传生产」');
+      if (confirmPhrase.trim() !== OBS_CONFIRM_PHRASE) {
+        setUploadErr(`请手动输入确认口令「${OBS_CONFIRM_PHRASE}」`);
         return;
       }
       setUploading(true);
@@ -330,22 +332,21 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
     const locked = backingUp || uploading;
 
     return (
-      <Modal
+      <ObsStagedUploadModal
         open={open}
         width={840}
-        centered
-        destroyOnHidden
-        mask={{ closable: !locked }}
-        closable={!locked}
-        keyboard={!locked}
-        onCancel={() => !locked && onClose()}
-        title={
-          <ObsModalTitleBadge
-            title="批量修复件覆盖上传 · 3 阶段安全确认"
-            envName={envName}
-            envLevel={envLevel}
-          />
-        }
+        locked={locked}
+        title="批量修复件覆盖上传 · 3 阶段安全确认"
+        envName={envName}
+        envLevel={envLevel}
+        currentStep={uploadStep - 1}
+        stepItems={[
+          { title: '目标核对', content: '逐行确认桶名与对象名' },
+          { title: '原件备份', content: '线上原件落盘本机留存' },
+          { title: '口令与上传', content: `输入「${OBS_CONFIRM_PHRASE}」逐个覆盖` },
+        ]}
+        errorMessage={uploadErr}
+        onClose={onClose}
         footer={
           uploadStep === 1 ? (
             <Space>
@@ -367,26 +368,14 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
               ) : uploadFinished ? (
                 <Button type="primary" onClick={onClose}>完成并关闭</Button>
               ) : (
-                <Button type="primary" danger disabled={confirmPhrase.trim() !== '上传生产'} icon={<CloudUpload size={14} />} onClick={() => void handleRunBatchUpload()}>
+                <Button type="primary" danger disabled={confirmPhrase.trim() !== OBS_CONFIRM_PHRASE} icon={<CloudUpload size={14} />} onClick={() => void handleRunBatchUpload()}>
                   确认逐个上传 {uploadItems.length} 份
                 </Button>
               )}
             </Space>
           )
         }
-        styles={{ body: { maxHeight: '72vh', overflowY: 'auto', paddingTop: 10 } }}
       >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <Steps
-            size="small"
-            current={uploadStep - 1}
-            items={[
-              { title: '目标核对', content: '逐行确认桶名与对象名' },
-              { title: '原件备份', content: '线上原件落盘本机留存' },
-              { title: '口令与上传', content: '输入「上传生产」逐个覆盖' },
-            ]}
-          />
-
           {uploadStep === 1 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               <Alert type="info" showIcon title="阶段 1 / 3：选择待上传修复件并核对 OBS 目标位置（本步只读，不会写入）" />
@@ -433,10 +422,12 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
               {!uploading && !uploadFinished && (
                 <Card size="small" className="v4-card">
                   <AntiPastePhraseInput
-                    expectedPhrase="上传生产"
+                    expectedPhrase={OBS_CONFIRM_PHRASE}
                     value={confirmPhrase}
                     onChange={setConfirmPhrase}
-                    onPasteBlocked={() => showToast('安全策略禁止粘贴口令，请手动键入「上传生产」', true)}
+                    onPasteBlocked={() =>
+                      showToast(`安全策略禁止粘贴口令，请手动键入「${OBS_CONFIRM_PHRASE}」`, true)
+                    }
                   />
                 </Card>
               )}
@@ -456,10 +447,7 @@ export const BatchUploadModal: React.FC<BatchUploadModalProps> = React.memo(
               <AppDataTable<UploadProgressItem> rowKey="orderNo" columns={STEP3_COLUMNS} dataSource={uploadItems} pagination={false} scroll={{ y: 230 }} />
             </div>
           )}
-
-          {uploadErr && <Alert type="error" showIcon title={uploadErr} />}
-        </div>
-      </Modal>
+      </ObsStagedUploadModal>
     );
   },
 );

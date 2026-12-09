@@ -14,6 +14,7 @@ import {
 } from 'antd';
 import { CheckCircle2, Copy, CopyPlus, Edit3, Palette, Plus, Trash2 } from 'lucide-react';
 import { inferEnvRiskLevel } from '../../store/appStore';
+import { APP_THEMES, getEnvRiskTagColor } from '../../constants/theme';
 import { copyTextToClipboard } from '../../lib/ipc';
 import { useContextMenu } from '../ContextMenu';
 import { AppDataTable } from '../Table/AppDataTable';
@@ -24,39 +25,14 @@ interface EnvTableRow extends EnvironmentConfig {
   _idx: number;
 }
 
-const THEME_META: Array<{
-  id: ThemeId;
-  name: string;
-  desc: string;
-  bg: string;
-  accent: string;
-  accent2: string;
-}> = [
-  {
-    id: 'crystal-aurora',
-    name: '晶透极光白',
-    desc: '清透雾蓝极光与高亮玻璃面板（默认）',
-    bg: '#edf2fa',
-    accent: '#2563eb',
-    accent2: '#06b6d4',
-  },
-  {
-    id: 'glacier-mint',
-    name: '冰川青釉',
-    desc: '冷调青瓷薄荷与医疗级清爽对比',
-    bg: '#ebf4f4',
-    accent: '#0d9488',
-    accent2: '#0284c7',
-  },
-  {
-    id: 'swiss-archival',
-    name: '瑞士朱印',
-    desc: '暖白档案纸与经典钴蓝朱红标印',
-    bg: '#f2f1ec',
-    accent: '#1e40af',
-    accent2: '#c8372d',
-  },
-];
+const THEME_META = APP_THEMES.map((t) => ({
+  id: t.id,
+  name: t.name.split(' · ')[1] ?? t.name,
+  desc: t.desc,
+  bg: t.colors?.[0] ?? '#f4f7fb',
+  accent: t.swatch,
+  accent2: t.id === 'swiss-archival' ? '#c8372d' : '#06b6d4',
+}));
 
 interface SettingsEnvTabProps {
   draft: ConnectionSettings;
@@ -202,7 +178,7 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
         {
           title: '状态',
           key: 'status',
-          width: 98,
+          width: 92,
           render: (_, row) => {
             const isActive = draft.active === row._idx;
             return isActive ? (
@@ -225,18 +201,31 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
           title: '环境名称',
           dataIndex: 'name',
           key: 'name',
-          width: 190,
+          width: 158,
+          ellipsis: { showTitle: false },
           render: (val: string, row) => {
             const lvl = inferEnvRiskLevel(row);
-            const tagColor = lvl === 'test' ? 'success' : lvl === 'gray' ? 'warning' : 'error';
+            const tagColor = getEnvRiskTagColor(lvl);
             const tagTxt = lvl === 'test' ? '测试' : lvl === 'gray' ? '灰度' : '生产';
             return (
-              <Space size={6}>
-                <Tag color={tagColor} style={{ marginInlineEnd: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                <Tag color={tagColor} style={{ marginInlineEnd: 0, flexShrink: 0 }}>
                   {tagTxt}
                 </Tag>
-                <span style={{ fontWeight: 700, color: 'var(--ink)' }}>{val}</span>
-              </Space>
+                <Tooltip title={val}>
+                  <span
+                    style={{
+                      fontWeight: 700,
+                      color: 'var(--ink)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {val}
+                  </span>
+                </Tooltip>
+              </div>
             );
           },
         },
@@ -257,6 +246,7 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
           title: 'Web 地址 (日志用)',
           dataIndex: 'webBaseUrl',
           key: 'webBaseUrl',
+          width: 148,
           ellipsis: { showTitle: false },
           render: (val: string) =>
             val ? (
@@ -272,10 +262,9 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
         {
           title: '操作',
           key: 'actions',
-          width: 120,
-          fixed: 'right',
+          width: 106,
           render: (_, row) => (
-            <Space size={4}>
+            <Space size={2}>
               <Button
                 size="small"
                 type="text"
@@ -306,6 +295,68 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
       [draft.active, draft.environments.length, handleRemoveEnv, openEditEnvModal, setDraft]
     );
 
+    const handleRowContextMenu = useCallback(
+      (row: EnvTableRow, _idx: number, e: React.MouseEvent<HTMLElement>) => {
+        const isActive = draft.active === row._idx;
+        showContextMenu(e, [
+          { type: 'header', label: row.name },
+          {
+            key: 'activate',
+            label: isActive ? '已是当前环境' : '设为当前环境',
+            icon: <CheckCircle2 size={13} />,
+            disabled: isActive,
+            onClick: () => setDraft((prev) => ({ ...prev, active: row._idx })),
+          },
+          {
+            key: 'edit',
+            label: '编辑环境配置',
+            icon: <Edit3 size={13} />,
+            onClick: () => openEditEnvModal(row),
+          },
+          {
+            key: 'clone',
+            label: '克隆为新环境',
+            icon: <CopyPlus size={13} />,
+            onClick: () => handleCloneEnv(row),
+          },
+          { type: 'divider' },
+          {
+            key: 'copy-base',
+            label: '复制服务基址 (baseUrl)',
+            icon: <Copy size={13} />,
+            disabled: !row.baseUrl,
+            onClick: () => copyText(row.baseUrl, '服务基址'),
+          },
+          {
+            key: 'copy-web',
+            label: '复制 Web 地址 (webBaseUrl)',
+            icon: <Copy size={13} />,
+            disabled: !row.webBaseUrl,
+            onClick: () => copyText(row.webBaseUrl, 'Web 地址'),
+          },
+          { type: 'divider' },
+          {
+            key: 'delete',
+            label: '删除该环境',
+            icon: <Trash2 size={13} />,
+            danger: true,
+            disabled: draft.environments.length <= 1,
+            onClick: () => handleRemoveEnv(row._idx),
+          },
+        ]);
+      },
+      [
+        copyText,
+        draft.active,
+        draft.environments.length,
+        handleCloneEnv,
+        handleRemoveEnv,
+        openEditEnvModal,
+        setDraft,
+        showContextMenu,
+      ],
+    );
+
     return (
       <>
         <Space orientation="vertical" size={14} style={{ width: '100%' }}>
@@ -326,60 +377,12 @@ export const SettingsEnvTab: React.FC<SettingsEnvTabProps> = React.memo(
           >
             <AppDataTable<EnvTableRow>
               rowKey="_idx"
+              tableLayout="fixed"
               columns={envColumns}
               dataSource={envRows}
               pagination={false}
-              scroll={{ x: 'max-content' }}
               selectedRowKey={draft.active}
-              onRowContextMenu={(row, _idx, e) => {
-                const isActive = draft.active === row._idx;
-                showContextMenu(e, [
-                  { type: 'header', label: row.name },
-                  {
-                    key: 'activate',
-                    label: isActive ? '已是当前环境' : '设为当前环境',
-                    icon: <CheckCircle2 size={13} />,
-                    disabled: isActive,
-                    onClick: () => setDraft((prev) => ({ ...prev, active: row._idx })),
-                  },
-                  {
-                    key: 'edit',
-                    label: '编辑环境配置',
-                    icon: <Edit3 size={13} />,
-                    onClick: () => openEditEnvModal(row),
-                  },
-                  {
-                    key: 'clone',
-                    label: '克隆为新环境',
-                    icon: <CopyPlus size={13} />,
-                    onClick: () => handleCloneEnv(row),
-                  },
-                  { type: 'divider' },
-                  {
-                    key: 'copy-base',
-                    label: '复制服务基址 (baseUrl)',
-                    icon: <Copy size={13} />,
-                    disabled: !row.baseUrl,
-                    onClick: () => copyText(row.baseUrl, '服务基址'),
-                  },
-                  {
-                    key: 'copy-web',
-                    label: '复制 Web 地址 (webBaseUrl)',
-                    icon: <Copy size={13} />,
-                    disabled: !row.webBaseUrl,
-                    onClick: () => copyText(row.webBaseUrl, 'Web 地址'),
-                  },
-                  { type: 'divider' },
-                  {
-                    key: 'delete',
-                    label: '删除该环境',
-                    icon: <Trash2 size={13} />,
-                    danger: true,
-                    disabled: draft.environments.length <= 1,
-                    onClick: () => handleRemoveEnv(row._idx),
-                  },
-                ]);
-              }}
+              onRowContextMenu={handleRowContextMenu}
             />
           </Card>
 

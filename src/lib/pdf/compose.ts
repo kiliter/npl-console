@@ -2,8 +2,6 @@ import { PDFDocument, degrees, rgb } from 'pdf-lib';
 import type {
   ErasedRegion,
   PdfAnalyzedPage,
-  PdfEditHistoryState,
-  PdfEditSnapshot,
   PdfPageOperation,
   PlacedOverlay,
   SignatureAlignResult,
@@ -11,56 +9,6 @@ import type {
 import { bytesToBase64, detectImageMime } from './utils';
 
 export { buildAutoSignFillPlan, computeTextSimilarity } from './autoFill';
-
-/* ===================== 编辑撤销 / 重做历史栈 ===================== */
-
-export function createEditHistory(initial?: Partial<PdfEditSnapshot>): PdfEditHistoryState {
-  return {
-    past: [],
-    present: {
-      overlays: initial?.overlays ?? [],
-      pageOps: initial?.pageOps ?? [],
-      erasedRegions: initial?.erasedRegions ?? [],
-    },
-    future: [],
-  };
-}
-
-export function commitEditSnapshot(
-  history: PdfEditHistoryState,
-  nextPresent: PdfEditSnapshot,
-  maxDepth = 40,
-): PdfEditHistoryState {
-  const nextPast = [...history.past, history.present];
-  if (nextPast.length > maxDepth) {
-    nextPast.shift();
-  }
-  return {
-    past: nextPast,
-    present: nextPresent,
-    future: [],
-  };
-}
-
-export function undoEditHistory(history: PdfEditHistoryState): PdfEditHistoryState {
-  if (history.past.length === 0) return history;
-  const previous = history.past[history.past.length - 1];
-  return {
-    past: history.past.slice(0, -1),
-    present: previous,
-    future: [history.present, ...history.future],
-  };
-}
-
-export function redoEditHistory(history: PdfEditHistoryState): PdfEditHistoryState {
-  if (history.future.length === 0) return history;
-  const next = history.future[0];
-  return {
-    past: [...history.past, history.present],
-    present: next,
-    future: history.future.slice(1),
-  };
-}
 
 /* ===================== pdf-lib 页面操作与叠加层合成 ===================== */
 

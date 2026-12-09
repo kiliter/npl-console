@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { useContextMenu } from '../../components/ContextMenu';
 import { AppDataTable } from '../../components/Table/AppDataTable';
-import { useAppStore } from '../../store/appStore';
+import { useAppConfig } from '../../store/appStore';
 import {
   downloadLogFile,
   extractErrorMessage,
@@ -37,8 +37,19 @@ import { buildLogFileColumns, fastStrCompare, type FlatLogRow } from './logFiles
 
 type CenterFilter = 'ALL' | 'N' | 'Y';
 
+const LOG_TABLE_SCROLL = { x: 900 } as const;
+const LOG_TABLE_PAGINATION = {
+  defaultPageSize: 50,
+  showSizeChanger: true,
+  pageSizeOptions: [50, 100, 200],
+  showQuickJumper: true,
+  showTotal: (t: number) => `共 ${t} 条`,
+};
+const DIR_ROW_PROPS = { style: { cursor: 'pointer' } } as const;
+const FILE_ROW_PROPS = { style: { cursor: 'default' } } as const;
+
 export const LogFilesPage: React.FC = () => {
-  const { refreshLogs, showToast } = useAppStore();
+  const { refreshLogs, showToast } = useAppConfig();
   const { showContextMenu } = useContextMenu();
 
   const copyText = useCallback(
@@ -297,12 +308,96 @@ export const LogFilesPage: React.FC = () => {
     [breadcrumbs]
   );
 
+  const handleRowProps = useCallback(
+    (row: FlatLogRow) => (row.entry.isDir ? DIR_ROW_PROPS : FILE_ROW_PROPS),
+    [],
+  );
+
+  const handleRowClick = useCallback(
+    (row: FlatLogRow) => {
+      if (row.entry.isDir) handleEnterDir(row.entry);
+    },
+    [handleEnterDir],
+  );
+
+  const handleRowContextMenu = useCallback(
+    (row: FlatLogRow, _idx: number, e: React.MouseEvent<HTMLElement>) => {
+      const fullPath =
+        row.entry.path || (currentDir ? `${currentDir}/${row.entry.name}` : row.entry.name);
+      const isFilteredToPod = selectedInstanceKey === row.instance.uniqueKey;
+      showContextMenu(e, [
+        { type: 'header', label: `${row.entry.name} · [${row.instance.centerFlag || 'N'}]` },
+        row.entry.isDir
+          ? {
+              key: 'enter-dir',
+              label: '进入目录',
+              icon: <ChevronRight size={13} />,
+              onClick: () => handleEnterDir(row.entry),
+            }
+          : {
+              key: 'download',
+              label: '1.5MB 分片流式下载…',
+              icon: <Download size={13} />,
+              disabled: downloadingKeys.has(row.rowKey),
+              onClick: () => handleDownload(row),
+            },
+        { type: 'divider' },
+        {
+          key: 'copy-name',
+          label: row.entry.isDir ? '复制目录名' : '复制文件名',
+          icon: <Copy size={13} />,
+          onClick: () => copyText(row.entry.name, row.entry.isDir ? '目录名' : '文件名'),
+        },
+        {
+          key: 'copy-path',
+          label: '复制完整路径',
+          icon: <Copy size={13} />,
+          onClick: () => copyText(fullPath, '完整路径'),
+        },
+        {
+          key: 'copy-pod',
+          label: `复制 Pod 实例 (${row.podLabel})`,
+          icon: <Copy size={13} />,
+          onClick: () => copyText(row.podLabel, 'Pod 实例名'),
+        },
+        { type: 'divider' },
+        {
+          key: 'filter-pod',
+          label: isFilteredToPod ? '取消 Pod 实例筛选' : '仅筛选此 Pod 实例',
+          icon: <Filter size={13} />,
+          onClick: () =>
+            setSelectedInstanceKey(isFilteredToPod ? undefined : row.instance.uniqueKey),
+        },
+        {
+          key: 'refresh',
+          label: '刷新当前目录',
+          icon: <RefreshCw size={13} />,
+          onClick: () => void loadDirectory(app, currentDir),
+        },
+      ]);
+    },
+    [
+      app,
+      copyText,
+      currentDir,
+      downloadingKeys,
+      handleDownload,
+      handleEnterDir,
+      loadDirectory,
+      selectedInstanceKey,
+      showContextMenu,
+    ],
+  );
+
   return (
-    <div className="full-scroll" style={{ padding: '14px 20px' }}>
-      <div style={{ maxWidth: 1480, margin: '0 auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
-        <Card className="v4-card" styles={{ body: { padding: 14 } }}>
-          <Space orientation="vertical" size={12} style={{ width: '100%' }}>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+    <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden', padding: '14px 20px' }}>
+      <div style={{ maxWidth: 1480, width: '100%', flex: 1, minHeight: 0, margin: '0 auto', display: 'flex', flexDirection: 'column' }}>
+        <Card
+          className="v4-card"
+          style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}
+          styles={{ body: { flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', gap: 12, padding: 14, overflow: 'hidden' } }}
+        >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', flexShrink: 0 }}>
               <Space size={10} wrap>
                 <Segmented
                   value={app}
@@ -462,85 +557,23 @@ export const LogFilesPage: React.FC = () => {
             )}
 
             <AppDataTable<FlatLogRow>
+              flexFill
+              minBodyHeight={160}
               loading={loading}
               rowKey="rowKey"
               columns={columns}
               dataSource={flatRows}
-              pagination={{
-                defaultPageSize: 50,
-                showSizeChanger: true,
-                pageSizeOptions: [50, 100, 200],
-                showQuickJumper: true,
-                showTotal: (t) => `共 ${t} 条`,
-              }}
-              scroll={{ x: 'max-content', y: 'calc(100vh - 340px)' }}
+              pagination={LOG_TABLE_PAGINATION}
+              scroll={LOG_TABLE_SCROLL}
               emptyText={
                 hasLoaded
                   ? '当前目录暂无匹配的日志条目'
                   : '点击「加载双中心日志」并发拉取 N / Y 双中心文件列表'
               }
-              onRow={(row) => ({
-                style: { cursor: row.entry.isDir ? 'pointer' : 'default' },
-              })}
-              onRowClick={(row) => {
-                if (row.entry.isDir) handleEnterDir(row.entry);
-              }}
-              onRowContextMenu={(row, _idx, e) => {
-                const fullPath = row.entry.path || (currentDir ? `${currentDir}/${row.entry.name}` : row.entry.name);
-                const isFilteredToPod = selectedInstanceKey === row.instance.uniqueKey;
-                showContextMenu(e, [
-                  { type: 'header', label: `${row.entry.name} · [${row.instance.centerFlag || 'N'}]` },
-                  row.entry.isDir
-                    ? {
-                        key: 'enter-dir',
-                        label: '进入目录',
-                        icon: <ChevronRight size={13} />,
-                        onClick: () => handleEnterDir(row.entry),
-                      }
-                    : {
-                        key: 'download',
-                        label: '1.5MB 分片流式下载…',
-                        icon: <Download size={13} />,
-                        disabled: downloadingKeys.has(row.rowKey),
-                        onClick: () => handleDownload(row),
-                      },
-                  { type: 'divider' },
-                  {
-                    key: 'copy-name',
-                    label: row.entry.isDir ? '复制目录名' : '复制文件名',
-                    icon: <Copy size={13} />,
-                    onClick: () => copyText(row.entry.name, row.entry.isDir ? '目录名' : '文件名'),
-                  },
-                  {
-                    key: 'copy-path',
-                    label: '复制完整路径',
-                    icon: <Copy size={13} />,
-                    onClick: () => copyText(fullPath, '完整路径'),
-                  },
-                  {
-                    key: 'copy-pod',
-                    label: `复制 Pod 实例 (${row.podLabel})`,
-                    icon: <Copy size={13} />,
-                    onClick: () => copyText(row.podLabel, 'Pod 实例名'),
-                  },
-                  { type: 'divider' },
-                  {
-                    key: 'filter-pod',
-                    label: isFilteredToPod ? '取消 Pod 实例筛选' : '仅筛选此 Pod 实例',
-                    icon: <Filter size={13} />,
-                    onClick: () =>
-                      setSelectedInstanceKey(isFilteredToPod ? undefined : row.instance.uniqueKey),
-                  },
-                  {
-                    key: 'refresh',
-                    label: '刷新当前目录',
-                    icon: <RefreshCw size={13} />,
-                    onClick: () => void loadDirectory(app, currentDir),
-                  },
-                ]);
-              }}
+              onRow={handleRowProps}
+              onRowClick={handleRowClick}
+              onRowContextMenu={handleRowContextMenu}
             />
-          </Space>
         </Card>
       </div>
     </div>

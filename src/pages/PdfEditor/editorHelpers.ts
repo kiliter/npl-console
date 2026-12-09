@@ -1,7 +1,8 @@
 import {
-  base64ToBytes,
   bytesToDataUrl,
+  canvasToPngBytesAsync,
   detectImageMime,
+  mapSameSpotRect,
   type CropRectNormalized,
   type PdfAnalyzedPage,
 } from '../../lib/pdfEngine';
@@ -24,7 +25,7 @@ export function createEditorHistory(
 export function commitEditorSnapshot(
   history: EditorHistoryState,
   nextPresent: EditorHistorySnapshot,
-  maxDepth = 40,
+  maxDepth = 25,
 ): EditorHistoryState {
   const nextPast = [...history.past, history.present];
   if (nextPast.length > maxDepth) nextPast.shift();
@@ -83,45 +84,69 @@ export function makeBezierPath(
 }
 
 /**
- * 对 PNG/JPEG 图像字节执行真实像素级水平镜像，返回新的 PNG 字节与 DataURL，
- * 确保预览与最终 pdf-lib 合成导出/上传完全一致。
+ * 对 PNG/JPEG 图像字节执行真实像素级水平镜像，返回新的 PNG 字节与 DataURL：
+ * - 采用 `createImageBitmap(Blob)` 后台解码 + `canvasToPngBytesAsync` 异步编码；
+ * - 在 `finally` 中强制置 `canvas.width = 0; canvas.height = 0` 立即回收离屏位图显存。
  */
 export async function flipPngHorizontally(
   sourceBytes: Uint8Array,
 ): Promise<{ pngBytes: Uint8Array; dataUrl: string }> {
   const mime = detectImageMime(sourceBytes);
-  const srcUrl = bytesToDataUrl(sourceBytes, mime);
-
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('水平镜像失败：无法解码图片'));
-    el.src = srcUrl;
-  });
-
-  const width = Math.max(1, img.naturalWidth || img.width);
-  const height = Math.max(1, img.naturalHeight || img.height);
+  const blob = new Blob([sourceBytes as BlobPart], { type: mime });
   const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('水平镜像失败：无法创建画布');
+  let bitmap: ImageBitmap | null = null;
 
-  ctx.translate(width, 0);
-  ctx.scale(-1, 1);
-  ctx.drawImage(img, 0, 0, width, height);
+  try {
+    if (typeof createImageBitmap === 'function') {
+      bitmap = await createImageBitmap(blob);
+      const width = Math.max(1, bitmap.width);
+      const height = Math.max(1, bitmap.height);
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('水平镜像失败：无法创建画布');
+      ctx.translate(width, 0);
+      ctx.scale(-1, 1);
+      ctx.drawImage(bitmap, 0, 0, width, height);
+    } else {
+      const objUrl = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('水平镜像失败：无法解码图片'));
+          el.src = objUrl;
+        });
+        const width = Math.max(1, img.naturalWidth || img.width);
+        const height = Math.max(1, img.naturalHeight || img.height);
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('水平镜像失败：无法创建画布');
+        ctx.translate(width, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(img, 0, 0, width, height);
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    }
 
-  const dataUrl = canvas.toDataURL('image/png');
-  return {
-    pngBytes: base64ToBytes(dataUrl),
-    dataUrl,
-  };
+    const pngBytes = await canvasToPngBytesAsync(canvas);
+    return {
+      pngBytes,
+      dataUrl: bytesToDataUrl(pngBytes, 'image/png'),
+    };
+  } finally {
+    bitmap?.close?.();
+    canvas.width = 0;
+    canvas.height = 0;
+  }
 }
 
 /**
  * 计算从老单据提取图片后自动落入右侧新单据的目标页与归一化坐标：
  * - 优先落在与老单据相同的页码下标；若目标页数不足，则落在目标末页；
- * - 坐标保持来源同位置，若两页宽高比不同按比例映射并限制在安全边界内。
+ * - 复用公共 `mapSameSpotRect` 保持来源同位置比例映射。
  */
 export function computeAutoTargetPlacement(
   sourcePageIndex: number,
@@ -134,27 +159,19 @@ export function computeAutoTargetPlacement(
 
   const srcPage = sourcePages[sourcePageIndex];
   const dstPage = targetPages[targetPageIndex];
+  const mapped = mapSameSpotRect(
+    sourceRect,
+    srcPage ?? { widthPt: 595, heightPt: 842 },
+    dstPage ?? { widthPt: 595, heightPt: 842 },
+  );
 
-  let mappedX = sourceRect.x;
-  let mappedY = sourceRect.y;
-  let mappedW = sourceRect.width;
-  let mappedH = sourceRect.height;
-
-  if (srcPage && dstPage && srcPage.widthPt > 0 && srcPage.heightPt > 0) {
-    const rx = srcPage.widthPt / Math.max(1, dstPage.widthPt);
-    const ry = srcPage.heightPt / Math.max(1, dstPage.heightPt);
-    mappedX = sourceRect.x * rx;
-    mappedY = sourceRect.y * ry;
-    mappedW = sourceRect.width * rx;
-    mappedH = sourceRect.height * ry;
-  }
-
-  const width = clamp(mappedW, 0.05, 0.86);
-  const height = clamp(mappedH, 0.03, 0.72);
-  const x = clamp(mappedX, 0.01, Math.max(0.01, 1 - width - 0.01));
-  const y = clamp(mappedY, 0.01, Math.max(0.01, 1 - height - 0.01));
-
-  return { pageIndex: targetPageIndex, x, y, width, height };
+  return {
+    pageIndex: targetPageIndex,
+    x: mapped.x,
+    y: mapped.y,
+    width: mapped.width,
+    height: mapped.height,
+  };
 }
 
 /**

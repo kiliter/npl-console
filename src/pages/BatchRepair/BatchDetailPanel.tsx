@@ -10,10 +10,12 @@ import { formatByteSize } from '../../lib/ipc';
 import { copyTextToClipboard } from '../../lib/platform';
 import { isPerfLogEnabled, perfLog } from '../../lib/perfLogger';
 import {
+  BatchComparePane,
   computeWheelZoomNext,
   PdfImageInspectModal,
   PdfOptimizeBadges,
   PdfZoomControl,
+  useBatchSyncScroll,
   usePdfRegionInspector,
 } from '../../components/Pdf';
 import {
@@ -26,10 +28,8 @@ import {
   type RepairItemCandidate,
   type SkippedHistoryDoc,
 } from './batchHelpers';
-import { BatchComparePane } from './BatchComparePane';
 import { BatchDocInfoPopoverContent, BatchHistoryRunView, BatchRepairItemsPopoverContent } from './BatchDetailPopovers';
 import { BatchPatchedImageModal, BatchWorkDetailModal } from './BatchPatchedImageModal';
-import { useBatchSyncScroll } from './useBatchSyncScroll';
 
 interface BatchDetailPanelProps {
   sideTab: 'queue' | 'history';
@@ -260,6 +260,20 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
       setPatchedModalItem(item);
     }, []);
 
+    const handleJumpFromPopover = useCallback(
+      (pageIdx: number) => {
+        setRepairItemsOpen(false);
+        jumpToPage(pageIdx);
+      },
+      [jumpToPage],
+    );
+
+    const handleClosePatchedModal = useCallback(() => setPatchedModalItem(null), []);
+    const handleCloseDocDetailModal = useCallback(
+      () => setDocDetailModal((prev) => ({ ...prev, open: false })),
+      [],
+    );
+
     const handleViewDocDetail = useCallback(
       (doc: AnalyzedPdf, isTarget: boolean, contributedCount: number) => {
         setDocInfoOpen(false);
@@ -422,10 +436,7 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
                   rebuilding={rebuilding}
                   onToggleRepairItem={onToggleRepairItem}
                   onInspectPatchedItem={handleSelectPatchedItem}
-                  onJumpToPage={(pageIdx) => {
-                    setRepairItemsOpen(false);
-                    jumpToPage(pageIdx);
-                  }}
+                  onJumpToPage={handleJumpFromPopover}
                 />
               }
             >
@@ -534,7 +545,7 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
           item={patchedModalItem}
           order={selectedOrder}
           sourceDoc={patchedModalSourceDoc}
-          onClose={() => setPatchedModalItem(null)}
+          onClose={handleClosePatchedModal}
           onSendToWorkQuery={onSendToWorkQuery}
           onSendToEditor={onSendToEditor}
           showToast={showToast}
@@ -547,7 +558,7 @@ export const BatchDetailPanel: React.FC<BatchDetailPanelProps> = React.memo(
           caseNoOverride={docDetailModal.caseNoOverride}
           isTarget={docDetailModal.isTarget}
           contributedCount={docDetailModal.contributedCount}
-          onClose={() => setDocDetailModal((prev) => ({ ...prev, open: false }))}
+          onClose={handleCloseDocDetailModal}
           onSendToWorkQuery={onSendToWorkQuery}
           showToast={showToast}
         />
